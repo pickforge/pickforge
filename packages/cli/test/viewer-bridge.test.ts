@@ -360,7 +360,7 @@ describe("bridge supervision", () => {
       expect(await closedPort(bridge.port)).toBe(true),
     );
   });
-  it.each(["SIGTERM"] as const)(
+  it.each(["SIGTERM", "SIGINT"] as const)(
     "closes on %s without changing the host session",
     async (signal) => {
       const bridge = await start();

@@ -296,7 +296,7 @@ describe("persistent browser profiles", () => {
     await expect(deleteBrowserProfile("ops", env)).rejects.toThrow('browser profile "ops": SingletonLock');
   });
 
-  it.each(["browser"])("recovers a hold when the recorded %s PID was reused", async (leg) => {
+  it.each(["browser", "xvfb"])("recovers a hold when the recorded %s PID was reused", async (leg) => {
     const record = await createSession({ type: "browser", projectDir: tmp }, env);
     await claimBrowserProfile("ops", record.id, env);
     abandonOwner("ops");

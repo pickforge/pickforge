@@ -75,6 +75,21 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
+#[test]
+fn recording_refuses_an_unsupported_layout_version() {
+    let (_temp, project, env, state_dir) = fixture();
+    std::fs::write(
+        state_dir.join("layout.json"),
+        b"{\"layout\":\"pickforge-project-state\",\"layoutVersion\":99}\n",
+    )
+    .unwrap();
+
+    let error = record(&project, &env).unwrap_err();
+    assert!(error.contains("layout version 99"), "{error}");
+    assert!(error.contains("Upgrade Pickforge"), "{error}");
+    assert!(!state_dir.join("runs").exists());
+}
+
 /// An alpha.1/alpha.2 directory has a receipt and no marker. Recording adopts
 /// it in place — the marker appears beside what is already there — and then
 /// writes its run.
