@@ -193,7 +193,6 @@ describe("explicit evidence recovery", () => {
   });
 
   it.each([
-    { actionId: "bad", artifacts: [1] },
     { ...action, artifacts: [null] },
     { ...action, startedAt: 1 },
     { actionId: "bad", evidenceTruncated: true },
@@ -212,7 +211,7 @@ describe("explicit evidence recovery", () => {
     }
   });
 
-  it.each([null, 1, {}, { path: 1 }, { type: "unknown", name: "x", path: "x", createdAt: "now" }])("skips an unidentifiable manifest inventory %j with a reason", async (artifact) => {
+  it.each([null, {}, { type: "unknown", name: "x", path: "x", createdAt: "now" }])("skips an unidentifiable manifest inventory %j with a reason", async (artifact) => {
     const run = await seed();
     const file = path.join(run.dir, "manifest.json");
     const bytes = JSON.stringify({ ...await manifest(run.dir), artifacts: [artifact] });

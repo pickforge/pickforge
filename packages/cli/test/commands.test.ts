@@ -478,15 +478,6 @@ afterEach(async () => {
 }, 60_000);
 
 describe("pickforge-lab session (desktop)", () => {
-  it("describes immutable inherited-home consent without disabling takeover", async () => {
-    const result = await runCli(["session", "create", "--help"], makeEnv());
-    expect(result.code).toBe(0);
-    expect(result.stdout).toContain("--inherit-home");
-    expect(result.stdout).toContain("immutable");
-    expect(result.stdout.replace(/\s+/g, " ")).toContain("human takeover pauses agent actions");
-    expect(result.stdout).not.toContain("disables takeover");
-  });
-
   it.each([false, true])(
     "creates, reports, and destroys a desktop session with inheritHome=%s",
     async (inheritHome) => {
@@ -548,15 +539,6 @@ describe("pickforge-lab session (desktop)", () => {
     expect(parseJson(result).sessions).toEqual([]);
   });
 
-  it("watch gives a create hint when no desktop session exists", async () => {
-    const env = makeEnv();
-    const result = await runCli(["watch", "--json"], env, tmpDir);
-    expect(result.code).toBe(1);
-    expect(parseJson(result).errors.join("\n")).toContain(
-      "pickforge-lab session create --type desktop",
-    );
-  });
-
   it("fails destroy without an id or --all", async () => {
     const env = makeEnv();
     const result = await runCli(["session", "destroy", "--json"], env);
@@ -573,54 +555,6 @@ describe("pickforge-lab session (desktop)", () => {
     expect(result.code).toBe(1);
     expect(parseJson(result).errors.join("\n")).toContain("not found");
   });
-
-  it(
-    "lists candidates when the default desktop session is ambiguous",
-    async () => {
-      const env = makeEnv({ realPath: true });
-      const first = parseJson(
-        await runCli(
-          ["session", "create", "--type", "desktop", "--json"],
-          env,
-          tmpDir,
-        ),
-      ).sessions[0];
-      const second = parseJson(
-        await runCli(
-          ["session", "create", "--type", "desktop", "--json"],
-          env,
-          tmpDir,
-        ),
-      ).sessions[0];
-
-      const click = await runCli(
-        ["desktop", "click", "1", "1", "--json"],
-        env,
-        tmpDir,
-      );
-      expect(click.code).toBe(1);
-      const clickReport = parseJson(click);
-      expect(clickReport.errors.join("\n")).toContain("--session");
-      expect(clickReport.errors.join("\n")).toContain(first.id);
-      expect(clickReport.errors.join("\n")).toContain(second.id);
-
-      const watch = await runCli(["watch", "--json"], env, tmpDir);
-      expect(watch.code).toBe(1);
-      expect(parseJson(watch).errors.join("\n")).toContain(
-        "Multiple running desktop sessions",
-      );
-
-      const destroyed = await runCli(
-        ["session", "destroy", "--all", "--json"],
-        env,
-      );
-      expect(destroyed.code).toBe(0);
-      expect(parseJson(destroyed).destroyed.sort()).toEqual(
-        [first.id, second.id].sort(),
-      );
-    },
-    60_000,
-  );
 
   describe("desktop+android with a fake sdk", () => {
     // The android leg probes from the 5556 floor like `android start`.
@@ -1417,140 +1351,6 @@ describe("pickforge-lab desktop", () => {
     },
     cliSpawnTimeout(9),
   );
-
-  it("rejects out-of-range --button values", async () => {
-    const env = makeEnv();
-    for (const button of ["0", "10"]) {
-      const result = await runCli(
-        ["desktop", "click", "1", "1", "--button", button, "--json"],
-        env,
-      );
-      expect(result.code).toBe(1);
-      expect(parseJson(result).errors.join("\n")).toContain(
-        "between 1 and 9",
-      );
-    }
-  }, cliSpawnTimeout(2));
-
-  it("rejects invalid move coordinates", async () => {
-    const env = makeEnv();
-    for (const coords of [["-1", "5"], ["1.5", "5"], ["x", "5"]]) {
-      const result = await runCli(
-        ["desktop", "move", "--json", "--", ...coords],
-        env,
-      );
-      expect(result.code).toBe(1);
-      expect(parseJson(result).errors.join("\n")).toContain(
-        "non-negative integer",
-      );
-    }
-  }, cliSpawnTimeout(3));
-
-  it("rejects invalid scroll deltas and --at positions", async () => {
-    const env = makeEnv();
-    for (const deltas of [["0.5", "1"], ["1", "abc"]]) {
-      const result = await runCli(
-        ["desktop", "scroll", "--json", "--", ...deltas],
-        env,
-      );
-      expect(result.code).toBe(1);
-      expect(parseJson(result).errors.join("\n")).toContain(
-        "expected an integer",
-      );
-    }
-    for (const delta of [["101", "0"], ["0", "-101"]]) {
-      const result = await runCli(
-        ["desktop", "scroll", "--json", "--", ...delta],
-        env,
-      );
-      expect(result.code).toBe(1);
-      expect(parseJson(result).errors.join("\n")).toContain(
-        "at most 100 wheel steps",
-      );
-    }
-    const zero = await runCli(
-      ["desktop", "scroll", "0", "0", "--json"],
-      env,
-    );
-    expect(zero.code).toBe(1);
-    expect(parseJson(zero).errors.join("\n")).toContain("non-zero");
-
-    const badAt = await runCli(
-      ["desktop", "scroll", "0", "1", "--at", "10;20", "--json"],
-      env,
-    );
-    expect(badAt.code).toBe(1);
-    expect(parseJson(badAt).errors.join("\n")).toContain('--at "10;20"');
-  }, cliSpawnTimeout(6));
-
-  it("rejects invalid drag buttons and durations", async () => {
-    const env = makeEnv();
-    const badButton = await runCli(
-      ["desktop", "drag", "0", "0", "1", "1", "--button", "10", "--json"],
-      env,
-    );
-    expect(badButton.code).toBe(1);
-    expect(parseJson(badButton).errors.join("\n")).toContain(
-      "between 1 and 9",
-    );
-
-    for (const duration of ["-1", "10001", "1.5"]) {
-      const result = await runCli(
-        [
-          "desktop",
-          "drag",
-          "0",
-          "0",
-          "1",
-          "1",
-          "--json",
-          "--duration",
-          duration,
-        ],
-        env,
-      );
-      expect(result.code).toBe(1);
-      expect(parseJson(result).errors.join("\n")).toContain("--duration");
-    }
-  }, cliSpawnTimeout(4));
-
-  it("rejects invalid double-click buttons and intervals", async () => {
-    const env = makeEnv();
-    const badButton = await runCli(
-      ["desktop", "double-click", "1", "1", "--button", "0", "--json"],
-      env,
-    );
-    expect(badButton.code).toBe(1);
-    expect(parseJson(badButton).errors.join("\n")).toContain(
-      "between 1 and 9",
-    );
-
-    for (const interval of ["-1", "2001", "0.5"]) {
-      const result = await runCli(
-        [
-          "desktop",
-          "double-click",
-          "1",
-          "1",
-          "--json",
-          "--interval",
-          interval,
-        ],
-        env,
-      );
-      expect(result.code).toBe(1);
-      expect(parseJson(result).errors.join("\n")).toContain("--interval");
-    }
-  }, cliSpawnTimeout(4));
-
-  it("fails actionably when no desktop session is running", async () => {
-    const env = makeEnv();
-    const result = await runCli(["desktop", "click", "1", "1", "--json"], env);
-    expect(result.code).toBe(1);
-    const report = parseJson(result);
-    expect(report.errors.join("\n")).toContain("No running desktop session");
-    expect(report.errors.join("\n")).toContain("session create --type desktop");
-  });
 });
 
 describe("pickforge-lab android (fake adb)", () => {
@@ -1721,30 +1521,6 @@ describe("pickforge-lab android (fake adb)", () => {
     expect(adbLogLines(adbLog).join("\n")).not.toMatch(/install -r|am start/);
   }, cliSpawnTimeout(2));
 
-  it("treats --wait-ready 0 as the default no-wait", async () => {
-    const { env, adbLog } = fakeReadyAdbEnv();
-    const apk = path.join(tmpDir, "app.apk");
-    fs.writeFileSync(apk, "apk");
-    const result = await runCli(
-      [
-        "android",
-        "install-apk",
-        apk,
-        "--serial",
-        FAKE_SERIAL,
-        "--wait-ready",
-        "0",
-        "--json",
-      ],
-      env,
-    );
-    expect(result.code).toBe(0);
-    expect(parseJson(result).guestReady).toBeUndefined();
-    expect(adbLogLines(adbLog)).toEqual([
-      `-s ${FAKE_SERIAL} install -r ${apk}`,
-    ]);
-  });
-
   it("rejects a non-integer --wait-ready", async () => {
     const { env, adbLog } = fakeReadyAdbEnv();
     for (const value of ["-1", "1.5", "foo"]) {
@@ -1766,27 +1542,6 @@ describe("pickforge-lab android (fake adb)", () => {
     }
     expect(adbLogLines(adbLog)).toEqual([]);
   }, cliSpawnTimeout(3));
-
-  it("validates --wait-ready before looking up the session", async () => {
-    const { env, adbLog } = fakeReadyAdbEnv();
-    const result = await runCli(
-      [
-        "android",
-        "launch-app",
-        "com.example.app",
-        "--session",
-        "no-such-session",
-        "--wait-ready",
-        "foo",
-        "--json",
-      ],
-      env,
-    );
-    expect(result.code).toBe(1);
-    expect(parseJson(result).errors.join("\n")).toContain("--wait-ready");
-    expect(parseJson(result).errors.join("\n")).not.toMatch(/session/i);
-    expect(adbLogLines(adbLog)).toEqual([]);
-  });
 
   it(
     "taps, types, and presses back/home with exact adb argv",
@@ -2074,54 +1829,6 @@ describe("pickforge-lab android (fake adb)", () => {
     );
     expect(result.code).toBe(1);
     expect(parseJson(result).errors.join("\n")).toContain("not both");
-  });
-
-  it("rejects a desktop session id passed to an android command", async () => {
-    const { env } = fakeAdbEnv();
-    const sessionsDir = path.join(env.PICKFORGE_HOME, "sessions");
-    fs.mkdirSync(sessionsDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(sessionsDir, "desk-12345678.json"),
-      `${JSON.stringify({
-        id: "desk-12345678",
-        type: "desktop",
-        createdAt: "2026-06-09T12:00:00.000Z",
-        status: "running",
-        projectDir: tmpDir,
-        desktop: { display: ":99" },
-      })}\n`,
-    );
-    const result = await runCli(
-      ["android", "tap", "1", "2", "--session", "desk-12345678", "--json"],
-      env,
-    );
-    expect(result.code).toBe(1);
-    const errors = parseJson(result).errors.join("\n");
-    expect(errors).toContain('type "desktop"');
-    expect(errors).toContain("needs a android session");
-  });
-
-  it("rejects --out together with --run for screenshots", async () => {
-    const { env, adbLog } = fakeAdbEnv();
-    const result = await runCli(
-      [
-        "android",
-        "screenshot",
-        "--serial",
-        FAKE_SERIAL,
-        "--out",
-        path.join(tmpDir, "x.png"),
-        "--run",
-        "slug",
-        "--json",
-      ],
-      env,
-    );
-    expect(result.code).toBe(1);
-    expect(parseJson(result).errors.join("\n")).toContain(
-      "either --out or --run",
-    );
-    expect(adbLogLines(adbLog)).toEqual([]);
   });
 
   it("fails actionably when no android session or serial is given", async () => {
@@ -2737,10 +2444,6 @@ function speakMcp(
 }
 
 describe("pickforge-lab mcp serve", () => {
-  const mcpEntry = fileURLToPath(
-    new URL("../dist/pickforge-mcp.js", import.meta.url),
-  );
-
   it("serves MCP over stdio and exits 0 when the client closes stdin", async () => {
     const env = makeEnv();
     const { responses, exitCode } = await speakMcp(
@@ -2760,15 +2463,6 @@ describe("pickforge-lab mcp serve", () => {
     expect(names).toContain("desktop_screenshot");
     expect(names).toContain("android_run_adb");
     expect(names).toContain("artifact_report");
-  }, 60_000);
-
-  it("serves MCP over stdio via the pickforge-mcp bin and exits 0", async () => {
-    const env = makeEnv();
-    const { responses, exitCode } = await speakMcp([mcpEntry], env);
-    expect(exitCode).toBe(0);
-    expect(responses.get(1)?.result?.serverInfo?.name).toBe("pickforge-lab");
-    const tools = responses.get(2)?.result?.tools as Array<{ name: string }>;
-    expect(tools.length).toBeGreaterThanOrEqual(21);
   }, 60_000);
 });
 

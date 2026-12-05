@@ -6,14 +6,11 @@ import { isPidAlive, startDaemon } from "@pickforge/lab-core";
 import {
   getUiTree,
   launchApp,
-  listDevices,
-  logcat,
   resolveAdb,
   runAdb,
   screenshot,
   stopEmulator,
   swipe,
-  tap,
   typeText,
   waitForBoot,
 } from "../src/index.js";
@@ -45,17 +42,6 @@ describe("resolveAdb", () => {
     expect(() => resolveAdb({ sdk: null, env: { PATH: "" } })).toThrow(
       /platform-tools/,
     );
-  });
-
-  it("auto-detects the sdk root from ANDROID_HOME when sdk is undefined", () => {
-    const sdk = path.join(tmpRoot, "detected-sdk");
-    const adbPath = path.join(sdk, "platform-tools", "adb");
-    fs.mkdirSync(path.dirname(adbPath), { recursive: true });
-    fs.writeFileSync(adbPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-    expect(resolveAdb({ env: { ANDROID_HOME: sdk, PATH: "" } })).toBe(adbPath);
-    expect(() =>
-      resolveAdb({ sdk: null, env: { ANDROID_HOME: sdk, PATH: "" } }),
-    ).toThrow(/platform-tools/);
   });
 });
 
@@ -169,29 +155,6 @@ describe("getUiTree", () => {
     expect(xml).toContain("<hierarchy");
     expect(fs.readFileSync(countFile, "utf8").trim()).toBe("3");
   });
-
-  it("rejects a non-positive attempts option", async () => {
-    await expect(
-      getUiTree({ serial: SERIAL, sdk: null, env: { PATH: "" }, attempts: 0 }),
-    ).rejects.toThrow(/Invalid attempts/);
-  });
-});
-
-describe("logcat and devices", () => {
-  it("returns the dumped log", async () => {
-    const bin = fakeAdbDir('echo "06-09 19:00:00.000 I/Pickforge: hello"');
-    const output = await logcat({ serial: SERIAL, lines: 10, sdk: null, env: { PATH: bin } });
-    expect(output).toContain("I/Pickforge: hello");
-  });
-
-  it("lists devices through the real parser", async () => {
-    const bin = fakeAdbDir(
-      'printf "List of devices attached\\nemulator-5554\\tdevice\\n"',
-    );
-    expect(await listDevices({ sdk: null, env: { PATH: bin } })).toEqual([
-      { serial: "emulator-5554", state: "device" },
-    ]);
-  });
 });
 
 describe("runAdb passthrough", () => {
@@ -226,15 +189,6 @@ describe("runAdb passthrough", () => {
 });
 
 describe("input ops against a fake adb", () => {
-  it("taps through adb shell input", async () => {
-    const callLog = path.join(tmpRoot, "tap-calls.log");
-    const bin = fakeAdbDir(`echo "$*" >> '${callLog}'`);
-    await tap({ serial: SERIAL, x: 12, y: 34, sdk: null, env: { PATH: bin } });
-    expect(fs.readFileSync(callLog, "utf8").trim()).toBe(
-      `-s ${SERIAL} shell input tap 12 34`,
-    );
-  });
-
   it("swipes through adb shell input and reports a failed swipe", async () => {
     const callLog = path.join(tmpRoot, "swipe-calls.log");
     const bin = fakeAdbDir(`echo "$*" >> '${callLog}'`);

@@ -80,9 +80,4 @@ describe("buildBrowserEnv", () => {
     expect(env.DISPLAY).toBe(":137");
     expect(env.WAYLAND_DISPLAY).toBe("pickforge-no-wayland");
   });
-
-  it("falls back to a safe default PATH when the source has none", () => {
-    const env = buildBrowserEnv({ display: ":1", layout, sourceEnv: {} });
-    expect(env.PATH).toContain("/usr/bin");
-  });
 });

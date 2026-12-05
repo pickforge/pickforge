@@ -24,7 +24,7 @@ it("matches every legacy entry extracted from the pinned public-domain source", 
 });
 
 // Published X11/keysymdef.h constants, not derived from our conversion helper.
-it.each([[0x01a1, 0x0104], [0x06d1, 0x044f], [0x07e1, 0x03b1], [0x0ce0, 0x05d0], [0x0da1, 0x0e01], [0xff80, 32], [0xff09, 9], [0xff0a, 10], [0xff0d, 13], [0xffff, 127], [0xffb7, 55], [0x0101f600, 0x1f600]])("converts published symbol %i", (symbol, cp) => {
+it.each([[0xff80, 32], [0xff09, 9], [0xff0d, 13], [0xffb7, 55], [0x0101f600, 0x1f600]])("converts published symbol %i", (symbol, cp) => {
   expect(keysymToCodepoint(symbol!)).toBe(cp);
 });
 

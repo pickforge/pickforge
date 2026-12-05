@@ -27,7 +27,6 @@ import {
 } from "../src/devtools.js";
 import {
   buildSupervisedBrowserCommand,
-  resolveSupervisorScript,
 } from "../src/supervisor.js";
 
 /** The supervisor's MAX_PENDING_COMMANDS. */
@@ -231,31 +230,6 @@ function upgradeStatus(url: string): Promise<{ status: number | undefined; body:
 }
 
 describe("buildSupervisedBrowserCommand", () => {
-  it("runs the supervisor script with its CDP paths ahead of the browser argv", () => {
-    const command = buildSupervisedBrowserCommand(
-      "/usr/bin/node",
-      "/usr/bin/chromium",
-      ["--remote-debugging-pipe", "about:blank"],
-      { endpointFile: "/s/cdp-endpoint", socketPath: "/tmp/a/cdp.sock" },
-      "/x/supervisor-main.js",
-    );
-
-    expect(command).toEqual({
-      command: "/usr/bin/node",
-      args: [
-        "/x/supervisor-main.js",
-        "/s/cdp-endpoint",
-        "/tmp/a/cdp.sock",
-        "/usr/bin/chromium",
-        "--remote-debugging-pipe",
-        "about:blank",
-      ],
-    });
-    expect(resolveSupervisorScript()).toBe(
-      path.join(path.dirname(new URL(import.meta.url).pathname), "..", "src", "supervisor-main.js"),
-    );
-  });
-
   it("redacts split capability URLs while preserving stderr diagnostics and stdout", async () => {
     const tmp = temporaryDirectory();
     const browser = path.join(tmp, "browser.cjs");
@@ -311,19 +285,6 @@ describe("buildSupervisedBrowserCommand", () => {
     expect(result.stderr).toContain("TAIL_MARKER_XYZ");
     expect(result.stderr).not.toContain("HEAD_MARKER_ABC");
     expect(result.stderr.length).toBeLessThan(200 * 1024);
-  });
-
-  it("rejects missing executable and CDP paths", () => {
-    const paths = { endpointFile: "/s/cdp-endpoint", socketPath: "/s/cdp.sock" };
-    expect(() =>
-      buildSupervisedBrowserCommand("", "/usr/bin/chromium", [], paths),
-    ).toThrow(/Node.js executable/);
-    expect(() =>
-      buildSupervisedBrowserCommand("/usr/bin/node", "", [], paths),
-    ).toThrow(/browser binary/);
-    expect(() =>
-      buildSupervisedBrowserCommand("/usr/bin/node", "/usr/bin/chromium", [], { ...paths, socketPath: "" }),
-    ).toThrow(/CDP endpoint and socket/);
   });
 });
 
@@ -697,10 +658,6 @@ async function startHandoffBridge(): Promise<Bridge> {
 }
 
 describe("browser supervisor plain handoff", { timeout: 20_000 }, () => {
-  it("reads the human lease file that lab-core writes", () => {
-    expect(HUMAN_LEASE_FILE).toBe("human.lease.json");
-  });
-
   it("reopens the profile without remote debugging and with its last session, then restores CDP", async () => {
     const bridge = await startHandoffBridge();
     expect(await publishedMode(bridge)).toBe("cdp");

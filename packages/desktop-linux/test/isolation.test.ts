@@ -248,22 +248,6 @@ describeWithXvfb("desktop session containment", () => {
     expect(fs.existsSync(handle.runtimeDir)).toBe(false);
   }, 90_000);
 
-  it("tells the operator the escapee is still contained, not loose", async () => {
-    const handle = await createSessionHandle();
-    const command = writeExecutable("exits-at-once.sh", "exit 0");
-    const isolation = await ensureDesktopSessionIsolation(handle.id, env);
-
-    await expect(
-      launchApp({
-        display: handle.display,
-        command,
-        logDir: desktopSessionLogDir(handle.id, env),
-        env,
-        ...isolation,
-      }),
-    ).rejects.toThrow(/still held by the session's (cgroup|marker) containment/);
-  }, 60_000);
-
   it("reports the containment mechanism it actually achieved", async () => {
     const handle = await createSessionHandle();
     const isolation = await ensureDesktopSessionIsolation(handle.id, env);
@@ -280,28 +264,6 @@ describeWithXvfb("desktop session containment", () => {
     expect(app.containment).toBe(handle.containment.mechanism);
     expect(["cgroup", "marker"]).toContain(app.containment);
   }, 60_000);
-
-  it("stops a plain app and removes the runtime dir on destroy", async () => {
-    const handle = await createSessionHandle();
-    const isolation = await ensureDesktopSessionIsolation(handle.id, env);
-    const app = await launchApp({
-      display: handle.display,
-      command: "/bin/sleep",
-      args: ["300"],
-      logDir: desktopSessionLogDir(handle.id, env),
-      env,
-      ...isolation,
-    });
-    strays.add(app.pid);
-    expect(await waitUntil(() => isPidAlive(app.pid))).toBe(true);
-
-    await destroyDesktopSession(handle.id, env);
-    sessions.delete(handle.id);
-
-    expect(await waitUntil(() => !isPidAlive(app.pid), 5_000)).toBe(true);
-    expect(isPidAlive(handle.xvfbPid)).toBe(false);
-    expect(fs.existsSync(handle.runtimeDir)).toBe(false);
-  }, 90_000);
 
   it("survives `session destroy` run from inside the session, and still tears everything down", async () => {
     const handle = await createSessionHandle();

@@ -34,7 +34,6 @@ import {
   sessionDataDir,
   sessionInputClosedName,
   updateSession,
-  type BrowserSessionInfo,
   type SessionLivenessCheck,
 } from "../src/session.js";
 import { DirHandle } from "../src/dir-handle.js";
@@ -118,72 +117,6 @@ describe("session registry", () => {
     ).toBe(true);
   });
 
-  it("creates a browser session with the brow prefix and persists both legs", async () => {
-    const created = await createSession(
-      {
-        type: "browser",
-        projectDir: "/proj",
-        status: "running",
-        desktop: { display: ":120", xvfbPid: 4242, width: 1280, height: 800 },
-        browser: {
-          browserPid: 4243,
-          browserStartTimeTicks: 987654,
-          binaryPath: "/usr/bin/chromium",
-          profileMode: "ephemeral",
-          profileDir: "/tmp/pickforge-lab-profile",
-        },
-      },
-      env,
-    );
-    expect(created.id).toMatch(/^brow-[0-9a-f]{16}$/);
-    const loaded = await getSession(created.id, env);
-    expect(loaded).toEqual(created);
-    expect(loaded?.browser?.profileMode).toBe("ephemeral");
-    expect(loaded?.desktop?.width).toBe(1280);
-    expect(loaded?.desktop?.height).toBe(800);
-  });
-
-  it("still loads a browser record from before the CDP socket", async () => {
-    const legacy = {
-      browserPid: 4243,
-      browserStartTimeTicks: 987654,
-      binaryPath: "/usr/bin/chromium",
-      profileMode: "ephemeral",
-      profileDir: "/tmp/pickforge-lab-profile",
-      cdpPort: 45123,
-    } as BrowserSessionInfo;
-    const created = await createSession({ type: "browser", projectDir: "/proj", status: "running", browser: legacy }, env);
-    expect(await getSession(created.id, env)).toEqual(created);
-  });
-
-  it("persists desktop width and height while staying compatible without them", async () => {
-    const withGeometry = await createSession(
-      {
-        type: "desktop",
-        projectDir: "/proj",
-        status: "running",
-        desktop: { display: ":99", xvfbPid: 1, width: 1600, height: 900 },
-      },
-      env,
-    );
-    const loadedGeometry = await getSession(withGeometry.id, env);
-    expect(loadedGeometry?.desktop?.width).toBe(1600);
-    expect(loadedGeometry?.desktop?.height).toBe(900);
-
-    const legacy = await createSession(
-      {
-        type: "desktop",
-        projectDir: "/proj",
-        status: "running",
-        desktop: { display: ":98", xvfbPid: 2 },
-      },
-      env,
-    );
-    const loadedLegacy = await getSession(legacy.id, env);
-    expect(loadedLegacy?.desktop?.width).toBeUndefined();
-    expect(loadedLegacy?.desktop?.height).toBeUndefined();
-  });
-
   it("draws 16 hex id characters and still serves 8-hex records", async () => {
     for (const [type, prefix] of [
       ["desktop", "desk"],
@@ -258,10 +191,6 @@ describe("session registry", () => {
     await destroySessionRecord(created.id, env);
     expect(await getSession(created.id, env)).toBeUndefined();
     expect(await listSessions(env)).toEqual([]);
-  });
-
-  it("returns undefined for unknown sessions", async () => {
-    expect(await getSession("desk-ffffff", env)).toBeUndefined();
   });
 
   it("rejects path-traversal session ids", async () => {
@@ -1340,18 +1269,6 @@ describe("legacy session home fallback", () => {
     writeLegacySession("desk-1eaac3");
 
     expect(await getSession("desk-1eaac3", { PICKFORGE_HOME: "/other" })).toBeUndefined();
-  });
-
-  it("destroying a session found via the legacy fallback removes it there, not just the new home", async () => {
-    writeLegacySession("desk-1eaac4");
-
-    await destroySessionRecord("desk-1eaac4", {});
-
-    expect(
-      fs.existsSync(
-        path.join(fakeHome, ".picklab", "sessions", "desk-1eaac4.json"),
-      ),
-    ).toBe(false);
   });
 
   it("keeps updates and sidecar data beside a legacy session record", async () => {

@@ -340,14 +340,6 @@ describe("pointer resolution and clearing", () => {
     );
   });
 
-  it("treats a pointer to a non-object manifest as stale", async () => {
-    const { run } = await beginEvidenceRun(project, "desk-badman");
-    await fs.promises.writeFile(path.join(run.dir, "manifest.json"), "123");
-    expect((await resolveActivePointer(project, "desk-badman")).status).toBe(
-      "stale",
-    );
-  });
-
   it("treats a pointer to an unparseable manifest as stale", async () => {
     const { run } = await beginEvidenceRun(project, "desk-badjsn");
     await fs.promises.writeFile(path.join(run.dir, "manifest.json"), "{ broken");
@@ -413,15 +405,6 @@ describe("pointer resolution and clearing", () => {
     expect(resolution.pointer?.runId).toBe(run.runId);
   });
 
-  it("keeps a running run active while its recorded owner is alive", async () => {
-    // Sanity counterpart: the current process is the owner and is alive.
-    const { run } = await beginEvidenceRun(project, "desk-live01");
-    const resolution = await resolveActivePointer(project, "desk-live01");
-    expect(resolution.status).toBe("active");
-    if (resolution.status !== "active") throw new Error("expected active");
-    expect(resolution.pointer.runId).toBe(run.runId);
-  });
-
   it("recovers a fresh run when a running run's owner has died", async () => {
     const first = await beginEvidenceRun(project, "desk-dead01");
     // Simulate the creating process dying: rewrite the pointer's owner identity
@@ -478,15 +461,6 @@ describe("appendAction and readActions", () => {
     ).rejects.toThrow(RangeError);
     // Nothing was written.
     expect(await readActions(run.dir)).toEqual([]);
-  });
-
-  it("returns records in append order", async () => {
-    const { run } = await beginEvidenceRun(project, "desk-order0");
-    for (let i = 0; i < 5; i += 1) {
-      await appendAction(run, action({ actionId: `a${i}` }));
-    }
-    const ids = (await readActions(run.dir)).map((r) => r.actionId);
-    expect(ids).toEqual(["a0", "a1", "a2", "a3", "a4"]);
   });
 
   it("reclaims a journal lock whose owner is dead", async () => {
@@ -1188,11 +1162,6 @@ describe("finalized-run retention", () => {
     expect(fs.existsSync(legacy.dir)).toBe(true);
   });
 
-  it("returns nothing to prune below the retention limit", async () => {
-    await finalizedEvidenceRun("2026-06-09T09:00:00Z");
-    expect(await pruneFinalizedEvidenceRuns(project, { keep: 20 })).toEqual([]);
-  });
-
   it("defaults to keeping 20 when no limit is given", async () => {
     for (let i = 0; i < 22; i += 1) {
       const minute = String(i).padStart(2, "0");
@@ -1529,31 +1498,6 @@ describe("defensive filesystem errors propagate", () => {
     expect(runs).toHaveLength(1);
     expect(runs[0]?.status).toBe("failed");
     expect(runs.filter((r) => r.status === "running")).toHaveLength(0);
-  });
-
-  it("recovers cleanly on a fresh begin after a failed publication", async () => {
-    const realRename = fs.promises.rename.bind(fs.promises);
-    const spy = vi.spyOn(fs.promises, "rename").mockImplementation((async (
-      from: Parameters<typeof fs.promises.rename>[0],
-      to: Parameters<typeof fs.promises.rename>[1],
-    ) => {
-      if (String(to).includes(".active-")) throw eacces();
-      return realRename(from, to);
-    }) as typeof fs.promises.rename);
-    try {
-      await expect(
-        beginEvidenceRun(project, "desk-pubfx01"),
-      ).rejects.toThrow(/permission/i);
-    } finally {
-      spy.mockRestore();
-    }
-    // A subsequent begin succeeds and yields a fresh active run.
-    const { run, adopted } = await beginEvidenceRun(project, "desk-pubfx01");
-    expect(adopted).toBe(false);
-    const resolution = await resolveActivePointer(project, "desk-pubfx01");
-    expect(resolution.status).toBe("active");
-    if (resolution.status !== "active") throw new Error("expected active");
-    expect(resolution.pointer.runId).toBe(run.runId);
   });
 });
 

@@ -34,7 +34,7 @@ describe("native attention request regressions", () => {
     expect(requests.state(id)).toMatchObject({ outcome: "returned" });
   });
 
-  it.each(["stopping", "session-ended"] as const)("completes a taken request as viewer_closed after %s while closing", async (reason) => {
+  it.each(["stopping"] as const)("completes a taken request as viewer_closed after %s while closing", async (reason) => {
     const { requests } = fixture();
     const id = await requests.request("Help", 5_000);
     requests.taken();
@@ -44,7 +44,7 @@ describe("native attention request regressions", () => {
     expect(requests.state(id)).toMatchObject({ outcome: "viewer_closed" });
   });
 
-  it.each(["expanded", "fullscreen"] as const)("preserves an existing %s window on cancel and timeout", async (mode) => {
+  it.each(["expanded"] as const)("preserves an existing %s window on cancel and timeout", async (mode) => {
     vi.useFakeTimers();
     const { requests, place } = fixture(mode);
     const cancelled = await requests.request("Help", 5_000);

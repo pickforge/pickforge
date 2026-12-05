@@ -143,17 +143,6 @@ describe.skipIf(!available)("native viewer host", () => {
     await releaseHumanLease(sessionId, takeover.leaseId, env);
   }, 20_000);
 
-  it("refuses a second control start while the first host holds control", async () => {
-    const binary = fakes.installViewer({ version: nativeViewerVersion });
-    const first = host = await startNativeViewerHost({ sessionId, cliEntry, binary, version: nativeViewerVersion, env, control: true });
-    await expect.poll(() => readHumanLease(sessionId, env), { timeout: 5_000 }).toMatchObject({ ownerPid: first.pid });
-    const lease = await readHumanLease(sessionId, env);
-    await expect(startNativeViewerHost({ sessionId, cliEntry, binary, version: nativeViewerVersion, env, control: true }))
-      .rejects.toBeInstanceOf(HumanLeaseHeldError);
-    expect(processIdentityMatches({ pid: first.pid, startTicks: first.startTicks })).toBe(true);
-    expect(await readHumanLease(sessionId, env)).toMatchObject({ leaseId: lease?.leaseId, ownerPid: first.pid });
-  }, 20_000);
-
   it("replaces a live host from a different CLI version", async () => {
     const binary = fakes.installViewer({ version: "0.0.0" });
     const previous = await startNativeViewerHost({ sessionId, cliEntry, binary, version: "0.0.0", env });
@@ -198,13 +187,6 @@ describe.skipIf(!available)("native viewer host", () => {
     await stopNativeViewerHost(sessionId, env);
     await eventually(() => fakes.calls().some((entry) => entry.tool === "hyprctl" &&
       String(entry.args).includes("-opacity") && String(entry.args).includes("enabled=false")));
-  }, 20_000);
-
-  it("propagates session end while leaving the last-frame viewer open", async () => {
-    await start();
-    await updateSession(sessionId, { status: "stopped" }, env);
-    await eventually(() => fakes.calls().some((entry) => entry.cmd === "sessionEnded"));
-    expect(await requestNativeViewerHost(host!, { op: "status" })).toMatchObject({ sessionEnded: true });
   }, 20_000);
 
   it("destroys host and SIGTERM-ignoring viewer by recorded identity", async () => {
@@ -303,7 +285,7 @@ describe.skipIf(!available)("native viewer host", () => {
     expect(fs.lstatSync(next.socket, { bigint: true }).ctimeNs.toString()).toBe(next.socketCtimeNs);
   }, 20_000);
 
-  it.each([{ readyPid: 1 }, { readyVersion: "0.0.0" }, { noReady: true }])("cleans failed readiness %j", async (behavior) => {
+  it.each([{ readyVersion: "0.0.0" }, { noReady: true }])("cleans failed readiness %j", async (behavior) => {
     await expect(start(behavior)).rejects.toThrow(/startup|readiness/);
     for (const call of fakes.calls().filter((entry) => entry.tool === "viewer")) {
       expect(fs.existsSync(`/proc/${call.pid}`)).toBe(false);

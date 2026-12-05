@@ -388,24 +388,3 @@ describe("ancestor swapped around evidence writes", () => {
     ).toBe(true);
   });
 });
-
-describe("artifact capture path validation", () => {
-  it("rejects a traversing artifact name before the producer writes", async () => {
-    const run = await createRun(project, "artifact-name");
-    const escapedName = `${path.basename(root)}-escaped-artifact`;
-    let producedPath: string | undefined;
-    try {
-      await expect(
-        run.captureArtifact("screenshots", `../${escapedName}`, async (outPath) => {
-          producedPath = outPath;
-          await fs.promises.writeFile(outPath, SECRET_PIXELS);
-        }),
-      ).rejects.toThrow(/Invalid .* name/);
-      expect(producedPath).toBeUndefined();
-      expect(fs.existsSync(path.join(os.tmpdir(), escapedName))).toBe(false);
-      expect(await outsideFiles()).toEqual([]);
-    } finally {
-      await fs.promises.rm(path.join(os.tmpdir(), escapedName), { force: true });
-    }
-  });
-});

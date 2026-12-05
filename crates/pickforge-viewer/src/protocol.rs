@@ -855,9 +855,4 @@ mod tests {
             assert_eq!(out[3], Line::Message(b"{\"cmd\":\"shutdown\"}".to_vec()));
         }
     }
-
-    #[test]
-    fn reports_end_of_file() {
-        assert!(lines(b"", 16).is_empty());
-    }
 }

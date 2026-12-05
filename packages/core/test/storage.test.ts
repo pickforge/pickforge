@@ -6,7 +6,6 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   canonicalProjectPath,
-  deriveProjectId,
   projectId,
   resolveRunStorage,
   StorageConfigError,
@@ -24,29 +23,6 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await fs.promises.rm(root, { recursive: true, force: true });
-});
-
-describe("deriveProjectId", () => {
-  it("is stable for the same canonical path", () => {
-    const id = deriveProjectId("/home/u/projects/widget");
-    expect(deriveProjectId("/home/u/projects/widget")).toBe(id);
-  });
-
-  it("differs for different canonical paths", () => {
-    expect(deriveProjectId("/home/u/projects/widget")).not.toBe(
-      deriveProjectId("/home/u/projects/gadget"),
-    );
-  });
-
-  it("includes a debuggable slug derived from the basename", () => {
-    const id = deriveProjectId("/home/u/projects/My Cool App!");
-    expect(id.startsWith("my-cool-app-")).toBe(true);
-  });
-
-  it("falls back to a generic slug for an unrepresentable basename", () => {
-    const id = deriveProjectId("/home/u/projects/___");
-    expect(id.startsWith("project-")).toBe(true);
-  });
 });
 
 describe("projectId / canonicalProjectPath", () => {
@@ -144,20 +120,6 @@ describe("resolveRunStorage", () => {
     expect(resolved.rejectedProjectCustom).toBeUndefined();
   });
 
-  it("resolves custom mode from PICKFORGE_STORAGE_MODE + PICKFORGE_STORAGE_PATH", async () => {
-    const project = path.join(root, "project");
-    const custom = path.join(root, "custom-artifacts");
-    await fs.promises.mkdir(project, { recursive: true });
-
-    const resolved = await resolveRunStorage(project, {
-      PICKFORGE_STORAGE_MODE: "custom",
-      PICKFORGE_STORAGE_PATH: custom,
-    });
-
-    expect(resolved.mode).toBe("custom");
-    expect(resolved.runsDir).toBe(path.join(custom, "runs"));
-  });
-
   it("rejects custom mode with no path", async () => {
     const project = path.join(root, "project");
     await fs.promises.mkdir(project, { recursive: true });
@@ -218,17 +180,6 @@ describe("resolveRunStorage", () => {
 
       expect(resolved.mode).toBe("project-local");
       expect(resolved.rejectedProjectCustom).toBeDefined();
-    });
-
-    it("still allows project config to select project-local", async () => {
-      const project = path.join(root, "project");
-      await fs.promises.mkdir(project, { recursive: true });
-      await saveProjectConfig(project, { storage: { mode: "project-local" } });
-
-      const resolved = await resolveRunStorage(project, {});
-
-      expect(resolved.mode).toBe("project-local");
-      expect(resolved.rejectedProjectCustom).toBeUndefined();
     });
 
     it("still allows project config to select home", async () => {

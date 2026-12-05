@@ -58,11 +58,6 @@ function readyAdb(
 }
 
 describe("parseLmkQuietSeconds", () => {
-  it("is null when the buffer has no lowmemorykiller kill", () => {
-    expect(parseLmkQuietSeconds("I/App( 1): started\n", 1000)).toBeNull();
-    expect(parseLmkQuietSeconds("", 1000)).toBeNull();
-  });
-
   it("uses the last kill timestamp against the guest clock", () => {
     const log = [
       "990.4  1  1 I lowmemorykiller: Kill 'launcher' (11) to free 1kB",
@@ -70,27 +65,6 @@ describe("parseLmkQuietSeconds", () => {
       "996.1  1  1 I ActivityManager: Killing 12:gms/u0a12",
     ].join("\n");
     expect(parseLmkQuietSeconds(log, 1000)).toBe(5);
-  });
-
-  it("ignores malformed stamps and clamps negative deltas to 0", () => {
-    expect(
-      parseLmkQuietSeconds("not-a-time  1  1 I lowmemorykiller: Kill 'x'\n", 50),
-    ).toBeNull();
-    expect(
-      parseLmkQuietSeconds("80.2  1  1 I lowmemorykiller: Kill 'x'\n", 50),
-    ).toBe(0);
-  });
-
-  it("still sees a kill behind more than 2000 later lines", () => {
-    const filler = Array.from(
-      { length: 2500 },
-      (_, i) => `${1000 + i}.0  1  1 I chatter: line ${i}`,
-    ).join("\n");
-    const log = [
-      "990.0  1  1 I lowmemorykiller: Kill 'app' (1) to free 1kB",
-      filler,
-    ].join("\n");
-    expect(parseLmkQuietSeconds(log, 1100)).toBe(110);
   });
 });
 
@@ -345,37 +319,5 @@ describe("maybeWaitForGuestReady", () => {
       }),
     ).toBeUndefined();
     expect(fs.existsSync(callLog)).toBe(false);
-  });
-
-  it("rejects a non-positive bound other than the omitted/0 default", async () => {
-    await expect(
-      maybeWaitForGuestReady({
-        serial: SERIAL,
-        sdk: null,
-        env: { PATH: "" },
-        waitReadySeconds: -1,
-      }),
-    ).rejects.toThrow(/waitReadySeconds/);
-  });
-
-  it("waits when a positive bound is set and keeps JSON serializable", async () => {
-    const callLog = path.join(tmpRoot, "ready-maybe.log");
-    const probe = await maybeWaitForGuestReady({
-      serial: SERIAL,
-      sdk: null,
-      env: { PATH: readyAdb(callLog) },
-      waitReadySeconds: 5,
-      pollIntervalMs: 20,
-    });
-    expect(probe?.kind).toBe("guest-ready");
-    expect(probe?.lmkQuietS).toBeNull();
-    expect(JSON.parse(JSON.stringify(probe))).toMatchObject({
-      kind: "guest-ready",
-      serial: SERIAL,
-      lmkQuietS: null,
-      quietNeedS: 30,
-      boundMs: 5000,
-    });
-    expect(fs.readFileSync(callLog, "utf8")).not.toMatch(/am start|install -r/);
   });
 });

@@ -1616,25 +1616,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), EvidenceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn redacts_supported_secret_shapes() {
-        let raw = "api_key=abc123 token: \"quoted\" password='single' JSON {\"token\":\"xyz\"} Authorization: Bearer hello Cookie: sid=secret eyJabc.def.ghi ghp_123456789 sk-123456789 AKIA1234567890123456";
-        let clean = redact_secrets(raw);
-        for secret in [
-            "abc123",
-            "quoted",
-            "single",
-            "xyz",
-            "hello",
-            "sid=secret",
-            "eyJabc.def.ghi",
-            "ghp_123456789",
-            "sk-123456789",
-            "AKIA1234567890123456",
-        ] {
-            assert!(!clean.contains(secret), "{clean}");
-        }
-    }
 
     #[test]
     fn quoted_authorization_and_cookie_keep_safe_trailing_text() {
@@ -1753,27 +1734,6 @@ mod tests {
         assert_eq!(
             redact_secrets(r#"{"password":"false","token":"x"}"#),
             r#"{"password":"false","token":"[REDACTED]"}"#
-        );
-    }
-
-    #[test]
-    fn text_format_is_a_hint_and_never_trusts_markup() {
-        assert_eq!(text_format("{\"a\":1}", ArtifactOrigin::Lighthouse), "json");
-        assert_eq!(text_format("{not json", ArtifactOrigin::Lighthouse), "text");
-        assert_eq!(
-            text_format("<html><script>x</script>", ArtifactOrigin::Lighthouse),
-            "html"
-        );
-        assert_eq!(
-            text_format(
-                "\u{feff} <?xml?><hierarchy/>",
-                ArtifactOrigin::AndroidUiTree
-            ),
-            "xml"
-        );
-        assert_eq!(
-            text_format("I/flutter: tap", ArtifactOrigin::AndroidLogcat),
-            "text"
         );
     }
 

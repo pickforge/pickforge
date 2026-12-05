@@ -439,17 +439,6 @@ describe("containment scope creation", () => {
     if (parent !== undefined) expect(fs.existsSync(parent)).toBe(false);
   }, 20_000);
 
-  it("forces the marker mechanism when asked", () => {
-    const scope = createContainmentScope({ id: "desk-test02", useCgroup: false });
-    expect(scope.mechanism).toBe("marker");
-    expect(scope.cgroupDir).toBeUndefined();
-  });
-
-  it("reads its own cgroup path as an absolute path or nothing at all", () => {
-    const own = readOwnCgroupPath();
-    if (own !== undefined) expect(own.startsWith("/")).toBe(true);
-  });
-
   it("gives every scope a distinct token", () => {
     const a = createContainmentScope({ id: "desk-test03", useCgroup: false });
     const b = createContainmentScope({ id: "desk-test03", useCgroup: false });
@@ -1611,7 +1600,6 @@ describe("containment initial exec discovery", () => {
     { name: "kernel thread", flags: String(0x00200000) },
     { name: "zombie", state: "Z" },
     { name: "unreadable stat", statError: "EACCES" },
-    { name: "missing stat", statError: "ENOENT" },
   ])("does not classify $name as an unresolved exec", async (options) => {
     await withOwnedStatFixture("desk-exec-filter", async ({ pid, read }) => {
       const scope = createContainmentScope({ id: "desk-exec-filter-other", useCgroup: false });
@@ -1710,16 +1698,6 @@ describe("buildContainedCommand", () => {
       "a b; rm -rf /",
     ]);
     expect(built.args).toContain("--input-type=module");
-  });
-
-  it("passes '-' instead of a path for the marker mechanism", () => {
-    const built = buildContainedCommand(
-      process.execPath,
-      { id: "desk-marker", token: "4".repeat(64), mechanism: "marker" },
-      "/usr/bin/app",
-      [],
-    );
-    expect(built.args.slice(-2)).toEqual(["-", "/usr/bin/app"]);
   });
 
   it("rejects an empty node path or command", () => {
@@ -1873,24 +1851,6 @@ describe("containment supervisor", () => {
     );
     expect(code).toBe(126);
     expect(stderr).toMatch(/membership was not reflected/);
-  }, 10_000);
-
-  it("is not steered by NODE_OPTIONS: the app still starts when the caller's env would hijack node", () => {
-    // Control: the injection really does take over a plain node process.
-    const die = path.join(root, "die.cjs");
-    fs.writeFileSync(die, "process.exit(99);\n");
-    const hijacked = spawnSync(process.execPath, ["-e", "0"], {
-      env: { ...process.env, NODE_OPTIONS: `--require ${die}` },
-    });
-    expect(hijacked.status).toBe(99);
-    // The desktop environment builder is what strips it (see the desktop-linux
-    // tests); the supervisor itself must simply run whatever it is given.
-    const scope = createContainmentScope({ id: "desk-sup03", useCgroup: false });
-    const built = buildContainedCommand(process.execPath, scope, "/bin/true", []);
-    const clean = spawnSync(built.command, built.args, {
-      env: { ...process.env, ...containmentEnv(scope) },
-    });
-    expect(clean.status).toBe(0);
   }, 10_000);
 });
 

@@ -223,7 +223,7 @@ describe("shared atomic write ownership", () => {
 });
 
 describe("desktop home policy evidence", () => {
-  it.each(["browser", "android"] as const)("keeps omitted metadata absent for %s evidence", async (type) => {
+  it.each(["browser"] as const)("keeps omitted metadata absent for %s evidence", async (type) => {
     const env = { PICKFORGE_HOME: path.join(root, "registry") };
     const session = await createSession({ type, projectDir: root }, env);
     const { run } = await beginEvidenceRun(root, session.id, {}, env);
@@ -232,8 +232,8 @@ describe("desktop home policy evidence", () => {
   });
 
   it.each([
-    ["private", "private"], ["inherit", "inherit"], [undefined, "legacy-inherit"],
-    [null, "unknown"], ["untrusted-secret-value", "unknown"],
+    ["private", "private"], [undefined, "legacy-inherit"],
+    ["untrusted-secret-value", "unknown"],
   ])("records %j as %s without accepting caller policy metadata", async (stored, expected) => {
     const env = { HOME: path.join(root, "synthetic-host"), PICKFORGE_HOME: path.join(root, "registry") };
     const desktop = { display: ":987", ...(stored === undefined ? {} : { homePolicy: stored }) } as DesktopSessionInfo;

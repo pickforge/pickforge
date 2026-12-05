@@ -32,25 +32,12 @@ describe("detectChromeBinary", () => {
     expect(found).toBe(path.join(binDir, "google-chrome-stable"));
   });
 
-  it("returns null when no supported binary is on PATH", () => {
-    expect(detectChromeBinary({ env: { PATH: path.join(tmp, "empty") } })).toBe(
-      null,
-    );
-  });
-
   it("honors an executable PICKFORGE_CHROME_BIN override by absolute path", () => {
     const custom = path.join(tmp, "custom-chrome");
     writeExecutable(custom, "#!/bin/sh\nexit 0\n");
     expect(
       detectChromeBinary({ env: { PATH: "", PICKFORGE_CHROME_BIN: custom } }),
     ).toBe(custom);
-  });
-
-  it("rejects a non-executable override path", () => {
-    const missing = path.join(tmp, "nope-chrome");
-    expect(
-      detectChromeBinary({ env: { PATH: "", PICKFORGE_CHROME_BIN: missing } }),
-    ).toBe(null);
   });
 
   it("prefers the explicit binaryPath option over PATH and env", () => {

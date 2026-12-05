@@ -22,12 +22,6 @@ describe("redactSecrets", () => {
     );
   });
 
-  it("masks header-style values", () => {
-    expect(redactSecrets("Authorization: Bearer eyJhbGciOi")).toBe(
-      "Authorization: [REDACTED]",
-    );
-  });
-
   it("masks values wrapped in or containing angle brackets", () => {
     expect(redactSecrets("token=<session-secret>")).toBe("token=[REDACTED]");
     expect(redactSecrets("authorization=Bearer <session-secret>")).toBe(

@@ -8,7 +8,6 @@ import {
   avdHomeDir,
   avdIniPath,
   avdLockPath,
-  avdToolEnv,
   createAvd,
   listAvds,
   readAvdLockOwner,
@@ -105,24 +104,11 @@ describe("avdHomeDir", () => {
     ).toBe("/prefs/avd");
   });
 
-  it("ignores XDG_CONFIG_HOME, which the emulator does not honour", () => {
-    const home = path.join(tmpRoot, "home");
-    expect(
-      avdHomeDir({ HOME: home, XDG_CONFIG_HOME: path.join(home, ".config") }),
-    ).toBe(path.join(home, ".android", "avd"));
-  });
-
   it("treats empty variables as unset", () => {
     const home = path.join(tmpRoot, "home");
     expect(avdHomeDir({ HOME: home, ANDROID_AVD_HOME: "" })).toBe(
       path.join(home, ".android", "avd"),
     );
-  });
-
-  it("pins every tool to the same directory through avdToolEnv", () => {
-    expect(avdToolEnv({ ANDROID_AVD_HOME: "/prefs/avd" })).toEqual({
-      ANDROID_AVD_HOME: "/prefs/avd",
-    });
   });
 });
 

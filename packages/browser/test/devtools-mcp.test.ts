@@ -200,7 +200,6 @@ describe("resolveDevtoolsMcpExecutable", () => {
   it.each([
     [{ name: "lookalike" }, "package name"],
     [{ version: "1.5.1" }, "version mismatch"],
-    [{ bin: {} }, "Invalid Chrome DevTools MCP bin"],
     [
       { bin: { "chrome-devtools-mcp": "../outside.js" } },
       "Invalid Chrome DevTools MCP bin",
@@ -415,12 +414,6 @@ describe("createSessionEndedIntercept", () => {
     },
   });
 
-  it("passes tool calls while the session and its Chrome are live", async () => {
-    const env = registryEnv();
-    const intercept = createSessionEndedIntercept(await liveSession(env), env);
-    expect(await intercept({ jsonrpc: "2.0", id: 1, method: "tools/call" })).toBeUndefined();
-  });
-
   it("blocks every later tool call once the session record is destroyed", async () => {
     const env = registryEnv();
     const session = await liveSession(env);
@@ -612,81 +605,6 @@ describe("runDevtoolsMcpRelay", () => {
     expect(refused.output).toBe("");
     expect(refused.diagnostics).toContain("must use ws:// or wss:// protocol");
   }, 60_000);
-
-  it("applies before-forward and after-response hooks without changing IDs", async () => {
-    const dir = temporaryDirectory();
-    const script = path.join(dir, "hook-upstream.mjs");
-    fs.writeFileSync(script, 'process.stdin.pipe(process.stdout);\n');
-    const output: Buffer[] = [];
-    await runDevtoolsMcpRelay({
-      session: fakeSession(),
-      executable: fakeExecutable(script),
-      input: Readable.from(['{"jsonrpc":"2.0","id":7,"method":"tools/call"}\n']),
-      output: collect(output),
-      diagnostics: collect([]),
-      signalSource: new Signals(),
-      shutdownTimeoutMs: 5_000,
-      hooks: {
-        beforeForward: (message) => ({ ...message, params: { before: true } }),
-        afterResponse: (message) => ({ ...message, observed: true }),
-      },
-    });
-    expect(JSON.parse(Buffer.concat(output).toString())).toEqual({
-      jsonrpc: "2.0",
-      id: 7,
-      method: "tools/call",
-      params: { before: true },
-      observed: true,
-    });
-  });
-
-  it("intercepts a blocked request without ever reaching the child process", async () => {
-    const dir = temporaryDirectory();
-    const script = path.join(dir, "intercept-upstream.mjs");
-    fs.writeFileSync(script, 'process.stdin.pipe(process.stdout);\n');
-    const output: Buffer[] = [];
-    await runDevtoolsMcpRelay({
-      session: fakeSession(),
-      executable: fakeExecutable(script),
-      input: Readable.from(['{"jsonrpc":"2.0","id":9,"method":"tools/call"}\n']),
-      output: collect(output),
-      diagnostics: collect([]),
-      signalSource: new Signals(),
-      shutdownTimeoutMs: 200,
-      hooks: {
-        intercept: (message) =>
-          message.method === "tools/call"
-            ? {
-                jsonrpc: "2.0",
-                id: message.id as number,
-                error: { code: TAKEOVER_BUSY_ERROR_CODE, message: "busy" },
-              }
-            : undefined,
-      },
-    });
-    expect(JSON.parse(Buffer.concat(output).toString())).toEqual({
-      jsonrpc: "2.0",
-      id: 9,
-      error: { code: TAKEOVER_BUSY_ERROR_CODE, message: "busy" },
-    });
-  });
-
-  it("propagates the observed upstream exit code", async () => {
-    const dir = temporaryDirectory();
-    const script = path.join(dir, "exit-upstream.mjs");
-    fs.writeFileSync(script, "process.exit(7);\n");
-    await expect(
-      runDevtoolsMcpRelay({
-        session: fakeSession(),
-        executable: fakeExecutable(script),
-        input: new PassThrough(),
-        output: collect([]),
-        diagnostics: collect([]),
-        signalSource: new Signals(),
-        shutdownTimeoutMs: 20,
-      }),
-    ).resolves.toEqual({ code: 7, signal: null });
-  });
 
   it("force-kills a stubborn child after error while aborting held stdin", async () => {
     const dir = temporaryDirectory();

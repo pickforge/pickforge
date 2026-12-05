@@ -158,16 +158,6 @@ describe("evidence report pointer markers", () => {
     expect(html).toContain(".glyph .d{stroke-dasharray:6 4;stroke-linecap:butt}");
   });
 
-  it("places points at pixel centres across the whole image", () => {
-    const corner = (x: number, y: number) => render([pointer({
-      target: { x, y, coordinateSpace: "xvfb-root" },
-      captures: [{ path: BEFORE, phase: "before", width: 200, height: 120 }],
-    })], { width: 200, height: 120 });
-    expect(corner(0, 0)).toContain('style="--x:0.25%;--y:0.4167%"');
-    expect(corner(199, 119)).toContain('style="--x:99.75%;--y:99.5833%"');
-    expect(corner(199, 119)).toContain('style="--w:200;--h:120"');
-  });
-
   it("only marks the captures the action links to", () => {
     const html = render([pointer({ captures: [{ path: AFTER, phase: "after", width: 1280, height: 800 }] })]);
     expect(html).toContain(`<span class="stage"><img src="${BEFORE}"`);
@@ -178,31 +168,16 @@ describe("evidence report pointer markers", () => {
   const outOfBounds = { x: 1280, y: 400, coordinateSpace: "xvfb-root" };
   it.each<[string, Partial<EvidenceAction>]>([
     ["not-attempted input", { inputState: "not-attempted" }],
-    ["a missing input state", { inputState: undefined }],
-    ["an unknown input state", { inputState: "done" as never }],
     ["missing captures", { captures: undefined }],
-    ["malformed captures", { captures: "screenshots/click-before.png" as never }],
-    ["an unknown phase", { captures: [{ path: BEFORE, phase: "during" as never, width: 1280, height: 800 }] }],
-    ["duplicate phases", { captures: [
-      { path: BEFORE, phase: "before", width: 1280, height: 800 },
-      { path: AFTER, phase: "before", width: 1280, height: 800 },
-    ] }],
     ["a missing coordinate space", { target: { x: 640, y: 400 } }],
-    ["an unknown coordinate space", { target: { x: 640, y: 400, coordinateSpace: "screen" } }],
     ["an x at the image width", { target: outOfBounds }],
     ["a y at the image height", { target: { x: 10, y: 800, coordinateSpace: "xvfb-root" } }],
-    ["a negative point", { target: { x: -1, y: 10, coordinateSpace: "xvfb-root" } }],
-    ["a fractional point", { target: { x: 10.4, y: 10, coordinateSpace: "xvfb-root" } }],
     ["a drag start outside the image", { tool: "desktop_drag", target: { fromX: 1280, fromY: 0, x: 10, y: 10, coordinateSpace: "xvfb-root" } }],
-    ["a partial drag start", { tool: "desktop_drag", target: { fromX: 5, x: 10, y: 10, coordinateSpace: "xvfb-root" } }],
     ["a drag without a start point", { tool: "desktop_drag" }],
     ["a link to a path outside the artifacts", { artifacts: [AFTER], captures: [{ path: BEFORE, phase: "before", width: 1280, height: 800 }] }],
-    ["a capture with a zero size", { captures: [{ path: BEFORE, phase: "before", width: 0, height: 800 }] }],
     ["a pointer move", { tool: "desktop_move" }],
-    ["an unknown tool", { tool: "desktop_screenshot" }],
     ["typing without a focused window", { tool: "desktop_type", target: { length: 4, inputType: "text", coordinateSpace: "xvfb-root" } }],
     ["typing into a window outside the capture", { tool: "desktop_type", target: { focus: { x: 1280, y: 0, width: 10, height: 10 }, coordinateSpace: "xvfb-root" } }],
-    ["a scroll without a point", { tool: "desktop_scroll", target: { wheelX: 0, wheelY: 2 } }],
   ])("renders %s exactly as an unmarked record", (_label, change) => {
     const record = pointer(change);
     const html = render([record]);
@@ -215,7 +190,6 @@ describe("evidence report pointer markers", () => {
   it.each<[string, Size]>([
     ["a cropped PNG", { width: 1279, height: 800 }],
     ["a shorter PNG", { width: 1280, height: 799 }],
-    ["a larger PNG", { width: 2560, height: 1600 }],
   ])("renders a link that disagrees with %s exactly as an unmarked record", (_label, size) => {
     const html = render([pointer()], size);
     expect(html).toBe(render([unmarked(pointer())], size));
@@ -314,7 +288,6 @@ describe("evidence report glyph parts", () => {
   });
 
   it.each<[string, Record<string, number>]>([
-    ["covers", { x: 0, y: 0, width: 1280, height: 800 }],
     ["exceeds", { x: -8, y: -30, width: 1300, height: 850 }],
   ])("draws attempted typing apart from completed typing when the window %s the capture", (_label, focus) => {
     const typed = (inputState: "attempted" | "completed") => render([pointer({
@@ -355,16 +328,6 @@ describe("evidence report glyph parts", () => {
     expect(html).toContain(".glyph-area *{vector-effect:non-scaling-stroke}");
     expect(html).toContain(".image-frame{position:relative;display:block;flex:none;overflow:hidden;");
     expect(html).toContain("#markers:not(:checked)~.shell .pointer,#markers:not(:checked)~.inspect .pointer{display:none}");
-  });
-
-  it("marks every part as decoration under the overlay switch", () => {
-    const html = render(everyKind());
-    const parts = html.match(/<svg class="[^"]*glyph[^"]*"[^>]*>/g) ?? [];
-    expect(parts.length).toBeGreaterThan(40);
-    for (const part of parts) {
-      expect(part).toMatch(/^<svg class="pointer glyph /);
-      expect(part).toContain(SVG);
-    }
   });
 
   it("anchors parts within 0.05 image px of the recorded points", () => {

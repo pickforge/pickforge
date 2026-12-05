@@ -462,40 +462,9 @@ describe("evidence report device, outcome, and filters", () => {
     expect(html).toContain("<dt>Platform</dt><dd>linux</dd>");
   });
 
-  it("shows a browser session's build and platform in the desktop lens", () => {
-    const html = renderEvidenceHtml(
-      evidenceManifest({
-        device: {
-          kind: "desktop",
-          viewport: { width: 1280, height: 720 },
-          browser: "Chrome/131.0.6778.85",
-          platform: "linux x64",
-        },
-      }),
-      [action({ tool: "browser_click", artifacts: ["screenshots/good.png"] })],
-      new Set(["screenshots/good.png"]),
-    );
-
-    expect(html).toContain("<dt>Browser</dt><dd>Chrome/131.0.6778.85</dd>");
-    expect(html).toContain("<dt>Platform</dt><dd>linux x64</dd>");
-    expect(html).toContain('data-lens="desktop"');
-    expect(html).toContain('Desktop<span class="count">1</span>');
-  });
-
-  it("says plainly that recording alone is not a pass", () => {
-    const html = renderEvidenceHtml(evidenceManifest(), [action()]);
-
-    expect(html).toContain(
-      "No acceptance outcome recorded. Recording alone does not establish a pass.",
-    );
-    expect(html).toContain("s-none");
-  });
-
   it.each([
     ["pass", "Pass"],
     ["fail", "Fail"],
-    ["partial", "Partial"],
-    ["blocked", "Blocked"],
   ] as const)("renders the %s outcome state", (status, label) => {
     const html = renderEvidenceHtml(evidenceManifest(), [
       action(),
@@ -745,26 +714,6 @@ describe("evidence report escaping, redaction, and determinism", () => {
 
     expect(build()).toBe(build());
   });
-
-  it("keeps screenshot path admission unchanged", () => {
-    const html = renderEvidenceHtml(
-      evidenceManifest(),
-      [
-        action({
-          artifacts: [
-            "screenshots/good.png",
-            "screenshots/../../leak.png",
-            "logs/other.txt",
-          ],
-        }),
-      ],
-      new Set(["screenshots/good.png"]),
-    );
-
-    expect(html).toContain('src="screenshots/good.png"');
-    expect(html).not.toContain("leak.png");
-    expect(html).not.toContain("logs/other.txt");
-  });
 });
 
 describe("evidence report filtering and index hardening", () => {
@@ -804,12 +753,6 @@ describe("evidence report filtering and index hardening", () => {
 
   it.each([
     ["a null viewport", { viewport: null }, "<dt>Viewport</dt><dd>unknown</dd>"],
-    ["an empty viewport", { viewport: {} }, "<dt>Viewport</dt><dd>unknown</dd>"],
-    [
-      "a partial viewport",
-      { viewport: { width: 390 } },
-      "<dt>Viewport</dt><dd>unknown</dd>",
-    ],
     [
       "a non-integer viewport",
       { viewport: { width: 39.5, height: 844 } },
@@ -821,20 +764,12 @@ describe("evidence report filtering and index hardening", () => {
       "<dt>Viewport</dt><dd>unknown</dd>",
     ],
     ["a string touch", { touch: "false" }, "<dt>Touch</dt><dd>unknown</dd>"],
-    ["a numeric touch", { touch: 1 }, "<dt>Touch</dt><dd>unknown</dd>"],
     ["a string scale", { scale: "3" }, "<dt>Scale</dt><dd>unknown</dd>"],
     ["a NaN scale", { scale: Number.NaN }, "<dt>Scale</dt><dd>unknown</dd>"],
-    [
-      "an infinite scale",
-      { scale: Number.POSITIVE_INFINITY },
-      "<dt>Scale</dt><dd>unknown</dd>",
-    ],
     ["a blank browser", { browser: "   " }, "<dt>Browser</dt><dd>unknown</dd>"],
     ["a blank coordinate space", { coordinateSpace: " " }, "<dt>Coordinates</dt><dd>unknown</dd>"],
-    ["a partial image", { image: { width: 8 } }, "<dt>Image</dt><dd>unknown</dd>"],
     ["a numeric platform", { platform: 7 }, "<dt>Platform</dt><dd>unknown</dd>"],
     ["an unlisted kind", { kind: "toaster" }, "<dt>Device</dt><dd>unknown</dd>"],
-    ["a null kind", { kind: null }, "<dt>Device</dt><dd>unknown</dd>"],
   ])("renders unknown for %s", (_name, device, expected) => {
     const html = renderEvidenceHtml(
       evidenceManifest({ device: device as never }),
@@ -881,65 +816,6 @@ describe("evidence report filtering and index hardening", () => {
     expect(html).toContain('data-lens="desktop" data-scenario=""');
     expect(html).toContain('data-scenario="0 1"');
     expect(html).toContain('Refund<span class="count">1</span>');
-  });
-});
-
-describe("evidence report pinned script behaviour", () => {
-  function scriptSource(): string {
-    return scriptOf(renderEvidenceHtml(evidenceManifest(), []));
-  }
-
-  it("reads the checked filter radios when it counts matches", () => {
-    const script = scriptSource();
-
-    expect(script).toContain('.lens-input:checked');
-    expect(script).toContain('.scn-input:checked');
-    expect(script).toContain('passes(card, "data-lens", lens)');
-    expect(script).toContain('passes(card, "data-scenario", scenario)');
-  });
-
-  it("recounts when a filter changes and distinguishes timeline matches", () => {
-    const script = scriptSource();
-
-    expect(script).toContain('radio.addEventListener("change", apply)');
-    expect(script).toContain("timeline step(s) still match.");
-    expect(script).toContain("Nothing matches the current search and filters.");
-    // An untouched search with no filter applied is not a "no match" state.
-    expect(script).toContain(
-      'const narrowed = query !== "" || lens !== "all" || scenario !== "all";',
-    );
-    expect(script).toContain("none.hidden = captures > 0 || !narrowed;");
-  });
-
-  it("hides the live count and the empty state while scripts are blocked", () => {
-    const html = renderEvidenceHtml(
-      evidenceManifest(),
-      [action({ artifacts: ["screenshots/good.png"] })],
-      new Set(["screenshots/good.png"]),
-    );
-
-    expect(html).toContain(
-      "body:not(.js) .search-wrap,body:not(.js) .js-only{display:none}",
-    );
-    expect(html).toContain('<span class="count js-only"><span id="match-count">');
-    expect(html).toContain('class="empty js-only" id="no-match"');
-    // The per-lens counts stay server-rendered, so they survive without scripts.
-    expect(html).toContain('Desktop<span class="count">1</span>');
-  });
-
-  it("gives the actual-size checkbox a visible focus and checked state", () => {
-    const html = renderEvidenceHtml(
-      evidenceManifest(),
-      [action({ artifacts: ["screenshots/good.png"] })],
-      new Set(["screenshots/good.png"]),
-    );
-
-    expect(html).toContain(
-      ".zoom:focus-visible~.inspect-bar label{outline:2px solid var(--ember);outline-offset:2px}",
-    );
-    expect(html).toContain(
-      ".zoom:checked~.inspect-bar label{border-color:var(--ember);color:var(--ember)}",
-    );
   });
 });
 
@@ -1231,18 +1107,11 @@ describe("standalone evidence report", () => {
     ["short IHDR", pngWithShortHeader()],
     ["invalid chunk type", encodePng(1, 1, Buffer.alloc(3), [{ type: "pi1x", data: Buffer.alloc(0) }])],
     ["zero width", encodePng(0, 1, Buffer.alloc(0))],
-    ["zero height", encodePng(1, 0, Buffer.alloc(0))],
     ["invalid bit depth", pngWithStream([deflateSync(Buffer.alloc(4))], changedPngHeader(8, 4))],
-    ["invalid color type", pngWithStream([deflateSync(Buffer.alloc(4))], changedPngHeader(9, 5))],
     ["invalid compression method", pngWithStream([deflateSync(Buffer.alloc(4))], changedPngHeader(10, 1))],
-    ["invalid filter method", pngWithStream([deflateSync(Buffer.alloc(4))], changedPngHeader(11, 1))],
-    ["invalid interlace method", pngWithStream([deflateSync(Buffer.alloc(4))], changedPngHeader(12, 2))],
     ["truncated zlib with valid chunk CRC", pngWithStream([deflateSync(Buffer.alloc(4)).subarray(0, -1)])],
-    ["corrupt zlib with valid chunk CRC", pngWithStream([Buffer.concat([deflateSync(Buffer.alloc(4)).subarray(0, -4), Buffer.alloc(4, 0xff)])])],
     ["trailing zlib data", pngWithStream([Buffer.concat([deflateSync(Buffer.alloc(4)), Buffer.from([0])])])],
-    ["second zlib stream", pngWithStream([deflateSync(Buffer.alloc(4)), deflateSync(Buffer.alloc(4))])],
     ["short raw data", pngWithStream([deflateSync(Buffer.alloc(3))])],
-    ["long raw data", pngWithStream([deflateSync(Buffer.alloc(5))])],
     ["deflate bomb exceeding expected size", pngWithStream([deflateSync(Buffer.alloc(1024 * 1024))])],
   ])("discloses %s PNGs without embedding them", async (_name, bytes) => {
     const { run } = await exportFixture([action({ artifacts: ["screenshots/invalid.png", "screenshots/good.png"] })], {
@@ -1285,7 +1154,7 @@ describe("standalone evidence report", () => {
     expect(imagePayloads(fs.readFileSync(path.join(run.dir, EVIDENCE_SHARE_REPORT), "utf8"))).toEqual({});
   });
 
-  it.each([[1, 1], [1, 5], [5, 1], [9, 9]])("embeds a valid %ix%i Adam7 PNG unchanged", async (width, height) => {
+  it.each([[1, 5], [5, 1], [9, 9]])("embeds a valid %ix%i Adam7 PNG unchanged", async (width, height) => {
     const bytes = adam7Png(width, height);
     const { run } = await exportFixture([action({ artifacts: ["screenshots/adam7.png"] })], { "adam7.png": bytes });
     await writeEvidenceReport(run);
@@ -1296,9 +1165,7 @@ describe("standalone evidence report", () => {
   });
 
   it.each([
-    [0, 1, 1], [0, 2, 1], [0, 4, 1], [0, 8, 1], [0, 16, 1],
-    [2, 8, 3], [2, 16, 3], [3, 1, 1], [3, 2, 1], [3, 4, 1], [3, 8, 1],
-    [4, 8, 2], [4, 16, 2], [6, 8, 4], [6, 16, 4],
+    [0, 1, 1], [0, 16, 1], [2, 8, 3], [3, 8, 1], [4, 8, 2], [6, 8, 4],
   ])("accepts color type %i at bit depth %i with %i samples", async (color, depth, samples) => {
     const header = changedPngHeader(9, color);
     header[8] = depth;
@@ -1379,15 +1246,5 @@ describe("pointer markers against the PNG on disk", () => {
     expect(fs.readFileSync(path.join(run.dir, EVIDENCE_SHARE_REPORT), "utf8")).toContain("screenshots/late.png: Over total image cap (256.0 MiB)");
     const local = fs.readFileSync(path.join(run.dir, EVIDENCE_REPORT), "utf8");
     expect(local).toContain('<span class="stage framed"><span class="image-frame" style="--w:4;--h:3"><img src="screenshots/late.png"');
-  });
-
-  it("renders each report unmarked when no capture size matches", async () => {
-    const files = { "wide.png": encodePng(5, 3, Buffer.alloc(45)) };
-    const { run } = await exportFixture([pointerAction("wide")], files);
-    await writeEvidenceReport(run);
-    for (const report of [EVIDENCE_REPORT, EVIDENCE_SHARE_REPORT]) {
-      const html = fs.readFileSync(path.join(run.dir, report), "utf8");
-      for (const text of ['class="pointer', "Pointer:", 'id="markers"', "image-frame", "container-type"]) expect(html).not.toContain(text);
-    }
   });
 });

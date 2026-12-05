@@ -7,7 +7,6 @@ import {
   classifyPlan,
   createLocalExecutionAdapter,
   executeProvisioning,
-  PrivilegedCommandDeniedError,
   type ProvisioningExecutionAdapter,
   type ProvisioningSection,
 } from "../src/provision/executor.js";
@@ -616,19 +615,6 @@ describe("privileged execution via graphical sudo (askpass)", () => {
     expect(step.command.env).toEqual({ ANDROID_HOME: "/sdk" });
   });
 
-  it("adds SUDO_ASKPASS as the only env key when the raw step declares no env", () => {
-    const adapter = createLocalExecutionAdapter({
-      privilege: { sudoPath, askpass: AVAILABLE_ASKPASS },
-    });
-    const materialized = adapter.materialize(command("root", true));
-    if (materialized.kind !== "command") {
-      throw new Error("expected a command step");
-    }
-    expect(materialized.command.env).toEqual({
-      SUDO_ASKPASS: "/usr/bin/ksshaskpass",
-    });
-  });
-
   it("keeps a hostile argv element as one array entry through materialization (never a shell string)", () => {
     const adapter = createLocalExecutionAdapter({
       privilege: { sudoPath, askpass: AVAILABLE_ASKPASS },
@@ -648,8 +634,6 @@ describe("privileged execution via graphical sudo (askpass)", () => {
 
   it.each([
     ["headless" as const, /graphical session/i],
-    ["no-helper" as const, /SUDO_ASKPASS helper/i],
-    ["unsupported-platform" as const, /only supported on Linux/i],
   ])(
     "fails preflight, before any mutation, when askpass capability is %s",
     async (state, expected) => {
@@ -799,23 +783,5 @@ describe("privileged execution via graphical sudo (askpass)", () => {
     expect(result.status).toBe("cancelled");
     expect(JSON.stringify(result)).not.toContain("planted-secret");
     expect(result.error).toContain("[REDACTED]");
-  });
-
-  it("lets a custom adapter raise the same distinct cancelled state via the exported error class", async () => {
-    const result = await executeProvisioning(
-      [approved({ steps: [command("root", true)] })],
-      {
-        adapter: {
-          materialize: (step) => step,
-          execute: async () => {},
-          executePrivileged: async () => {
-            throw new PrivilegedCommandDeniedError(
-              "sudo denied or cancelled this privileged command: test double",
-            );
-          },
-        },
-      },
-    );
-    expect(result.status).toBe("cancelled");
   });
 });

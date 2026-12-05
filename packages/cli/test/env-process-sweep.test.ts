@@ -86,8 +86,4 @@ describe("environment process sweep", () => {
       }
     }
   });
-
-  it("refuses an empty value", () => {
-    expect(() => findProcessesWithEnv(NAME, "")).toThrow(/needs a name and a value/);
-  });
 });

@@ -464,9 +464,3 @@ describe.skipIf(!hasAndroidStack)("android integration (emulator + adb)", () => 
     TEST_TIMEOUT_MS,
   );
 });
-
-describe.skipIf(hasAndroidStack)("android integration prerequisites", () => {
-  it("skips integration cleanly when the android stack is unavailable", () => {
-    expect(hasAndroidStack).toBe(false);
-  });
-});

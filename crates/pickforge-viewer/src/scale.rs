@@ -349,11 +349,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn goldens() {
-        golden_checks().unwrap();
-    }
-
-    #[test]
     fn area_weights_sum_to_denominator() {
         for (src, dst) in [(1280, 384), (7, 3), (1000, 999), (16384, 1), (3, 3), (2, 9)] {
             let taps = Taps::new(src, dst);

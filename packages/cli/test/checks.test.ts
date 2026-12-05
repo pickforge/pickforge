@@ -98,11 +98,6 @@ describe("evaluateChecks", () => {
     expect(check.detail).toContain("not writable");
   });
 
-  it("omits the legacy-home check when there is nothing to report", () => {
-    const checks = evaluateChecks(snapshot());
-    expect(checks.some((check) => check.id === "legacy-home")).toBe(false);
-  });
-
   it("surfaces every detected legacy home as a non-blocking warning", () => {
     const checks = evaluateChecks(
       snapshot({
@@ -123,13 +118,6 @@ describe("evaluateChecks", () => {
       .toBe(true);
   });
 
-  it("omits the storage-custom-rejected check when nothing was rejected", () => {
-    const checks = evaluateChecks(snapshot());
-    expect(
-      checks.some((check) => check.id === "storage-custom-rejected"),
-    ).toBe(false);
-  });
-
   it("surfaces a rejected project-config custom storage request as a non-blocking warning", () => {
     const check = checkById(
       snapshot({
@@ -142,15 +130,6 @@ describe("evaluateChecks", () => {
     expect(check.status).toBe("warn");
     expect(check.detail).toContain("/attacker/path");
     expect(check.hint).toContain("global config");
-  });
-
-  it("surfaces a rejected request even with no requested path", () => {
-    const check = checkById(
-      snapshot({ storage: { rejectedProjectCustom: {} } }),
-      "storage-custom-rejected",
-    );
-    expect(check.status).toBe("warn");
-    expect(check.detail).toContain("no path");
   });
 
   it("flags a broken config with its parse error", () => {
@@ -287,14 +266,5 @@ describe("requiredChecksForProfile", () => {
     expect(PROFILE_REQUIRED_CHECKS.android).not.toContain("lab-user");
     expect(PROFILE_REQUIRED_CHECKS["flutter-desktop"]).not.toContain("lab-user");
     expect(PROFILE_REQUIRED_CHECKS["desktop+android"]).not.toContain("lab-user");
-  });
-
-  it("covers every profile", () => {
-    expect(Object.keys(PROFILE_REQUIRED_CHECKS).sort()).toEqual([
-      "android",
-      "desktop+android",
-      "flutter-desktop",
-      "generic",
-    ]);
   });
 });

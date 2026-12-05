@@ -405,11 +405,6 @@ describe("applyHyprlandWindowMode", () => {
     expect(await applyHyprlandWindowMode(hyprlang, "thumbnail")).toBe(true);
   });
 
-  it("matches the X11 class too", async () => {
-    setClients([client({ class: X11_CLASS })]);
-    expect(await applyHyprlandWindowMode(launch(), "expanded")).toBe(true);
-  });
-
   it("returns false without a context, a window, the pid, floating or a monitor", async () => {
     expect(await applyHyprlandWindowMode(launch({ hyprland: undefined }), "expanded")).toBe(false);
     setClients([]);

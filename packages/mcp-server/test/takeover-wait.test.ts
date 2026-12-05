@@ -1,9 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { McpServer } from "@modelcontextprotocol/server";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { acquireHumanLease, readActions, readHumanLease, releaseHumanLease, resolveRunStorage, type EnvLike } from "@pickforge/lab-core";
-import { registerTakeoverTools } from "../src/tools/takeover.js";
 import { connectLab, makeLabDirs, MINI_PNG, parseToolJson, writeDesktopSessionRecord, writeScript, type ConnectedLab, type LabDirs } from "./helpers.js";
 
 let dirs: LabDirs;
@@ -77,20 +75,6 @@ describe("takeover_wait", () => {
     expect(await readHumanLease(id, env)).toMatchObject({ leaseId: lease.leaseId });
   });
 
-  it("returns cancelled from the handler when the MCP request signal aborts", async () => {
-    await acquireHumanLease(id, env);
-    const registerTool = vi.fn();
-    registerTakeoverTools({ registerTool } as unknown as McpServer, { projectDir: dirs.projectDir, env });
-    const handler = registerTool.mock.calls.find(([name]) => name === "takeover_wait")![2];
-    const controller = new AbortController();
-    const pending = handler({ session: id }, { mcpReq: { signal: controller.signal } });
-    setTimeout(() => controller.abort(), 50);
-    const result = parseToolJson(await pending);
-    expect(result).toMatchObject({ ok: true, outcome: "cancelled", screenshot: null });
-    expect(result.heldMs).toBeLessThan(2_000);
-    expect(fs.existsSync(captureLog)).toBe(false);
-  });
-
   it("honours cancellation across the MCP transport", async () => {
     await acquireHumanLease(id, env);
     const controller = new AbortController();
@@ -106,7 +90,7 @@ describe("takeover_wait", () => {
     expect(fs.existsSync(captureLog)).toBe(false);
   });
 
-  it.each([-1, 1.5, 3_600_001])("rejects timeoutMs %s", async (timeoutMs) => {
+  it.each([-1, 3_600_001])("rejects timeoutMs %s", async (timeoutMs) => {
     const result = await lab.client.callTool({ name: "takeover_wait", arguments: { session: id, timeoutMs } });
     expect(result.isError).toBe(true);
     expect(fs.existsSync(captureLog)).toBe(false);

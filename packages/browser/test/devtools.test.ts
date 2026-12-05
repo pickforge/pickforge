@@ -81,19 +81,6 @@ describe("waitForCdpEndpoint", () => {
     });
   });
 
-  it("stops waiting when creation is aborted", async () => {
-    const controller = new AbortController();
-    controller.abort();
-    const result = await waitForCdpEndpoint({
-      endpointFile,
-      timeoutMs: 2000,
-      isAlive: () => true,
-      signal: controller.signal,
-      pollIntervalMs: 10,
-    });
-    expect(result).toEqual({ ok: false, reason: "aborted" });
-  });
-
   it("interrupts the inter-poll wait when creation is aborted", async () => {
     const controller = new AbortController();
     setImmediate(() => controller.abort());

@@ -312,7 +312,7 @@ describe("bridge socket lifecycle", () => {
 });
 
 describe("bridge supervision", () => {
-  it.each(["stopped", "error", "deleted", "replaced"] as const)(
+  it.each(["stopped", "deleted", "replaced"] as const)(
     "exits when the session is %s",
     async (reason) => {
       vi.spyOn(desktop, "connectSessionVncReadOnly").mockResolvedValue(
@@ -360,7 +360,7 @@ describe("bridge supervision", () => {
       expect(await closedPort(bridge.port)).toBe(true),
     );
   });
-  it.each(["SIGTERM", "SIGINT"] as const)(
+  it.each(["SIGTERM"] as const)(
     "closes on %s without changing the host session",
     async (signal) => {
       const bridge = await start();

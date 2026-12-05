@@ -77,6 +77,8 @@ const commands = [
   ["key", () => runDesktopKey("ctrl+s", opts()), "desktop_key", { length: 6, inputType: "other" }, ["input"]],
   ["type", () => runDesktopType(MARKER, opts()), "desktop_type", { length: MARKER.length, inputType: "text", focus: FOCUS, ...ROOT }, ["verify", "focus", "input", "verify"]],
 ] as const;
+// The failure paths share one wrapper, so a pointer and the text command cover them.
+const failureCommands = [commands[0], commands[5]] as const;
 
 it.each(commands)("%s appends one completed record with the MCP target", async (_name, run, tool, target, order) => {
   expect(await run()).toBe(0);
@@ -88,27 +90,27 @@ it.each(commands)("%s appends one completed record with the MCP target", async (
   expect(recorded[0]!.durationMs).toEqual(expect.any(Number));
 });
 
-it.each(commands)("%s records attempted input and the error when the input fails", async (_name, run, tool) => {
+it.each(failureCommands)("%s records attempted input and the error when the input fails", async (_name, run, tool) => {
   state.fail = true;
   expect(await run()).toBe(1);
   expect(state.order).toContain("input");
   expect(await actions()).toMatchObject([{ tool, status: "error", inputState: "attempted", error: expect.stringContaining("synthetic") }]);
 });
 
-it.each(commands)("%s records not-attempted when human control refuses input", async (_name, run, tool) => {
+it.each(failureCommands)("%s records not-attempted when human control refuses input", async (_name, run, tool) => {
   await acquireHumanLease(session, env);
   expect(await run()).toBe(1);
   expect(state.order).not.toContain("input");
   expect(await actions()).toMatchObject([{ tool, status: "error", inputState: "not-attempted", error: expect.stringContaining("human control is active") }]);
 });
 
-it.each(commands)("%s records not-attempted when the session display is not verified", async (_name, run, tool) => {
+it.each(failureCommands)("%s records not-attempted when the session display is not verified", async (_name, run, tool) => {
   state.unowned = true;
   expect(await run()).toBe(1);
   expect(await actions()).toMatchObject([{ tool, status: "error", inputState: "not-attempted", error: expect.stringContaining("no input was sent") }]);
 });
 
-it.each(commands)("%s records not-attempted when the session's permit storage is gone", async (_name, run, tool) => {
+it.each(failureCommands)("%s records not-attempted when the session's permit storage is gone", async (_name, run, tool) => {
   fs.mkdirSync(path.join(env.PICKFORGE_HOME!, "sessions", session));
   fs.writeFileSync(path.join(env.PICKFORGE_HOME!, "sessions", session, "permits"), "blocked");
   expect(await run()).toBe(1);

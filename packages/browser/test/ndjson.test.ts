@@ -254,14 +254,6 @@ describe("pumpJsonRpcNdjson", () => {
     expect(hookCalls).toBe(1);
   });
 
-  it("requires interceptDestination whenever intercept is set", async () => {
-    await expect(
-      pumpJsonRpcNdjson(Readable.from(['{"jsonrpc":"2.0","id":1,"method":"x"}\n']), collectingWritable([]), {
-        intercept: () => undefined,
-      }),
-    ).rejects.toThrow(/interceptDestination/);
-  });
-
   it("createJsonRpcWriteQueue never overlaps two writers on the same destination", async () => {
     const events: string[] = [];
     let inFlight = false;

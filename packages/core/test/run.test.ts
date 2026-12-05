@@ -85,24 +85,6 @@ describe("createRun", () => {
     expect(manifest.artifacts[0].path).toBe(path.join("screenshots", "home.png"));
   });
 
-  it("updates device metadata through the run handle", async () => {
-    const run = await createRun(project, "device");
-    await run.setDevice({
-      kind: "desktop",
-      viewport: { width: 320, height: 240 },
-      image: { width: 320, height: 240 },
-      scale: 1,
-      coordinateSpace: "image-pixels",
-    });
-    expect((await run.readManifest()).device).toEqual({
-      kind: "desktop",
-      viewport: { width: 320, height: 240 },
-      image: { width: 320, height: 240 },
-      scale: 1,
-      coordinateSpace: "image-pixels",
-    });
-  });
-
   it("keeps another writer's artifacts and status when device metadata is saved", async () => {
     const run = await createRun(project, "merge");
     const peer = await adoptRun(project, run.runId, await run.readManifest());

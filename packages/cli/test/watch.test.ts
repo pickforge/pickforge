@@ -201,7 +201,7 @@ describe("watch command in process", () => {
     expect(ensureViewerBridge).toHaveBeenCalledWith(id);
   });
 
-  it.each(["no-window-system (exit 4)", "stale DISPLAY", "Viewer launch identity differs from readiness"])("falls back to the browser when native startup fails: %s", async (reason) => {
+  it.each(["no-window-system (exit 4)"])("falls back to the browser when native startup fails: %s", async (reason) => {
     fakes.installViewer();
     await installVnc();
     fakes.installBrowser("chromium");

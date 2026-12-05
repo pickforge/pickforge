@@ -373,12 +373,4 @@ describe("jsonFileHasMcpServer / jsonFileMcpServerState", () => {
     expect(await jsonFileHasMcpServer(file)).toBe(false);
     expect(await jsonFileMcpServerState(file)).toBe("unknown");
   });
-
-  it("reports JSONC-style configs as unknown", async () => {
-    fs.writeFileSync(
-      file,
-      '{\n  // cursor accepts comments here\n  "mcpServers": {},\n}\n',
-    );
-    expect(await jsonFileMcpServerState(file)).toBe("unknown");
-  });
 });

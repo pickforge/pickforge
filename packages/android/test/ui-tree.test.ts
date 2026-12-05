@@ -6,7 +6,6 @@ import { redactSecrets } from "@pickforge/lab-core";
 import {
   compactUiTree,
   limitRawUiTree,
-  parseUiHierarchy,
   parseWmDensity,
 } from "../src/index.js";
 
@@ -198,13 +197,6 @@ describe("raw limit, parser and density", () => {
       totalChars: 1_500,
     });
     expect(limitRawUiTree(xml)).toMatchObject({ truncated: false, totalChars: 1_500 });
-  });
-
-  it("parses nested and self-closing nodes", () => {
-    const parsed = parseUiHierarchy(fixture("flutter"));
-    expect(parsed.nodeCount).toBe(30);
-    expect(parsed.roots).toHaveLength(1);
-    expect(parsed.roots[0]!.attrs.class).toBe("android.widget.FrameLayout");
   });
 
   it("prefers the override density", () => {

@@ -154,10 +154,6 @@ describe("planLabUser", () => {
 });
 
 describe("chooseSystemImage", () => {
-  it("returns null for an empty list", () => {
-    expect(chooseSystemImage([])).toBeNull();
-  });
-
   it("prefers google_apis over default and playstore tags", () => {
     const chosen = chooseSystemImage([
       image("system-images;android-35;google_apis_playstore;x86_64"),

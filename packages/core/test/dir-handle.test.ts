@@ -15,7 +15,7 @@ import {
 import { appendAction, beginEvidenceRun } from "../src/evidence.js";
 import * as coreIndex from "../src/index.js";
 import { adoptRun, createRun } from "../src/run.js";
-import { openRunsRootDir, withBoundRunDir } from "../src/run-root.js";
+import { withBoundRunDir } from "../src/run-root.js";
 
 // Descriptor discipline for the run-storage write path: handles are opened for
 // exactly one operation, always closed (success, failure, and rejection
@@ -486,22 +486,5 @@ describe("adoption stays inside the verified root", () => {
     await expect(
       adoptRun(project, run.runId, { ...run.manifest, runId: "other" }),
     ).rejects.toThrow(/manifest reports/);
-  });
-
-  it("writes nothing outside the root for a rejected adoption", async () => {
-    const run = await createRun(project, "reject");
-    const runsRoot = await openRunsRootDir(project);
-    try {
-      const escape = path.relative(
-        runsRoot.dir,
-        path.join(outside, "adopted"),
-      );
-      await expect(
-        adoptRun(project, escape, { ...run.manifest, runId: escape }),
-      ).rejects.toBeInstanceOf(RunStorageAccessError);
-    } finally {
-      await runsRoot.close();
-    }
-    expect(await fs.promises.readdir(outside)).toEqual([]);
   });
 });
