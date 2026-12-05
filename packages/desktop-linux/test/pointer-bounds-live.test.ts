@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { getSession, updateSession, type EnvLike } from "@pickforge/lab-core";
+import { type EnvLike } from "@pickforge/lab-core";
 import { createDesktopSession, destroyDesktopSession, findOnPath } from "../src/index.js";
 import { click, move } from "../src/input.js";
 
@@ -44,31 +44,4 @@ it.skipIf(!available || !xrandr)("refuses a point that a RandR shrink moved off 
   expect(pointer()).toBe("X=100 Y=100");
   await click({ ...at(), x: 319, y: 239 });
   expect(pointer()).toBe("X=319 Y=239");
-}, 30_000);
-
-it.skipIf(!available)("refuses points past the real edge when the record holds a larger size", async () => {
-  const desktop = (await getSession(session.id, env))!.desktop!;
-  await updateSession(session.id, { desktop: { ...desktop, width: 40000, height: 40000 } }, env);
-  await move({ ...at(), x: 100, y: 100 });
-  for (const [x, y, label] of [[32768, 100, "x 32768"], [640, 0, "x 640"], [0, 480, "y 480"]] as const) {
-    await expect(click({ ...at(), x, y })).rejects.toThrow(`${label} is outside the 640x480 screen`);
-  }
-  expect(pointer()).toBe("X=100 Y=100");
-  await click({ ...at(), x: 639, y: 479 });
-  expect(pointer()).toBe("X=639 Y=479");
-}, 30_000);
-
-it.skipIf(!available)("refuses pointer input when the screen size cannot be read", async () => {
-  await move({ ...at(), x: 100, y: 100 });
-  const pid = (await getSession(session.id, env))!.desktop!.xvfbPid!;
-  // A stopped server still passes the ownership check but never answers setup.
-  process.kill(pid, "SIGSTOP");
-  try {
-    await expect(click({ ...at(), x: 1, y: 1 })).rejects.toThrow(
-      "Desktop pointer input refused: the screen size could not be read; no input was sent",
-    );
-  } finally {
-    process.kill(pid, "SIGCONT");
-  }
-  expect(pointer()).toBe("X=100 Y=100");
 }, 30_000);

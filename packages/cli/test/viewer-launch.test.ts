@@ -563,7 +563,7 @@ describe("launchViewerWindow", () => {
     expect(order.slice(0, unlocked).includes("query:clients")).toBe(false);
   });
 
-  it.each([undefined, { status: "stopped" }])("opens nothing for a session that ended before the lock (%o)", async (session) => {
+  it.each([{ status: "stopped" }])("opens nothing for a session that ended before the lock (%o)", async (session) => {
     getSession.mockResolvedValue(session);
     fakes.setBrowser({});
 

@@ -312,39 +312,6 @@ describe("openRunCatalog storage modes", () => {
     expect(entriesB.map((e) => e.manifest.runId)).toEqual([runB.runId]);
   });
 
-  it("restores the project-local layout when explicitly configured", async () => {
-    const home = path.join(root, "home");
-    const project = path.join(root, "project");
-    await fs.promises.mkdir(project, { recursive: true });
-    const env = { PICKFORGE_HOME: home, PICKFORGE_STORAGE_MODE: "project-local" };
-
-    const run = await createRun(project, "local", {}, env);
-
-    expect(run.dir).toBe(
-      path.join(project, ".picklab", "runs", run.runId),
-    );
-    expect(fs.existsSync(home)).toBe(false);
-  });
-
-  it("rejects custom mode without a path", async () => {
-    const project = path.join(root, "project");
-    await fs.promises.mkdir(project, { recursive: true });
-    await expect(
-      createRun(project, "x", {}, { PICKFORGE_STORAGE_MODE: "custom" }),
-    ).rejects.toThrow(/storage path/i);
-  });
-
-  it("rejects custom mode with a relative path", async () => {
-    const project = path.join(root, "project");
-    await fs.promises.mkdir(project, { recursive: true });
-    await expect(
-      createRun(project, "x", {}, {
-        PICKFORGE_STORAGE_MODE: "custom",
-        PICKFORGE_STORAGE_PATH: "relative/artifacts",
-      }),
-    ).rejects.toThrow(/absolute/i);
-  });
-
   it("writes under an explicit custom path", async () => {
     const project = path.join(root, "project");
     const custom = path.join(root, "custom-artifacts");

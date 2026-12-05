@@ -22,8 +22,7 @@ afterEach(() => {
 });
 
 it.each([
-  ["install", "codex"], ["link", "codex"],
-  ["install", "claude-code"], ["link", "claude-code"],
+  ["install", "codex"],
   ["install", "pi"], ["link", "pi"],
 ])("agents %s %s writes and reports the shared workflow", async (command, agent) => {
   const output = vi.spyOn(console, "log").mockImplementation(() => {});

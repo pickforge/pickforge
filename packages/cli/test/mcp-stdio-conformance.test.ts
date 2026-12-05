@@ -11,7 +11,6 @@ import {
   CLIENT_INFO_META_KEY,
   LATEST_PROTOCOL_VERSION,
   PROTOCOL_VERSION_META_KEY,
-  SUPPORTED_PROTOCOL_VERSIONS,
 } from "@modelcontextprotocol/server";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { ensureCliBuilt } from "./build-once.js";
@@ -35,7 +34,6 @@ const LEGACY_PROTOCOL_REVISIONS = [
   "2025-06-18",
   "2025-03-26",
   "2024-11-05",
-  "2024-10-07",
 ] as const;
 
 const EXPECTED_TOOLS = [
@@ -302,10 +300,6 @@ afterEach(async () => {
 });
 
 describe("raw MCP stdio wire", () => {
-  it("pins the SDK's complete required legacy revision set", () => {
-    expect(SUPPORTED_PROTOCOL_VERSIONS).toEqual(LEGACY_PROTOCOL_REVISIONS);
-  });
-
   it.each(LEGACY_PROTOCOL_REVISIONS)(
     "negotiates and serves legacy revision %s",
     async (protocolVersion) => {

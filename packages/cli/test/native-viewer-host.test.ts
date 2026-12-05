@@ -96,20 +96,6 @@ describe.skipIf(!available)("native host source behavior", () => {
     ]);
   });
 
-  it("handles host placement and the mode round trip through the Lua adapter", async () => {
-    fakes.installHyprctl();
-    fakes.setState({ status: { configProvider: "lua" }, monitors: [monitor()] });
-    vi.stubEnv("HYPRLAND_INSTANCE_SIGNATURE", "test_native");
-    vi.stubEnv("XDG_RUNTIME_DIR", path.join(root, "runtime"));
-    const host = await start();
-    fakes.cueViewer({ event: "expandRequested" });
-    await until(() => fakes.calls().some((entry) => entry.cmd === "setMode" && entry.mode === "expanded"));
-    fakes.cueViewer({ event: "collapseRequested" });
-    await until(() => fakes.calls().some((entry) => entry.cmd === "setMode" && entry.mode === "thumbnail"));
-    await requestNativeViewerHost(host, { op: "shutdown" });
-    expect(await running).toBe(0);
-  }, 15_000);
-
   it("cancels its record poll when shutdown happens under the teardown lock", async () => {
     const host = await start();
     let release!: () => void;

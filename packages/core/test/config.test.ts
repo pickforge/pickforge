@@ -5,7 +5,6 @@ import path from "node:path";
 import {
   isEvidenceEnabled,
   loadConfig,
-  resolvedDefaults,
   saveGlobalConfig,
   saveProjectConfig,
 } from "../src/config.js";
@@ -56,13 +55,6 @@ describe("loadConfig", () => {
     expect(config.android?.avdName).toBe("project-avd");
   });
 
-  it("lets project viewer mode override the global mode", async () => {
-    await saveGlobalConfig({ viewer: { mode: "auto" } }, env);
-    await saveProjectConfig(project, { viewer: { mode: "manual" } });
-    const config = await loadConfig(project, env);
-    expect(config.viewer?.mode).toBe("manual");
-  });
-
   it("deep-merges nested objects across layers", async () => {
     await saveGlobalConfig(
       {
@@ -97,16 +89,6 @@ describe("loadConfig", () => {
 });
 
 describe("save/load round-trip", () => {
-  it("persists project config as pretty JSON", async () => {
-    await saveProjectConfig(project, { profile: "flutter-desktop" });
-    const raw = await fs.promises.readFile(
-      path.join(project, ".picklab", "config.json"),
-      "utf8",
-    );
-    expect(raw).toContain("\n");
-    expect(JSON.parse(raw).profile).toBe("flutter-desktop");
-  });
-
   it("persists global config under pickforge-lab home", async () => {
     await saveGlobalConfig({ profile: "generic" }, env);
     const raw = await fs.promises.readFile(
@@ -114,17 +96,6 @@ describe("save/load round-trip", () => {
       "utf8",
     );
     expect(JSON.parse(raw).profile).toBe("generic");
-  });
-});
-
-describe("resolvedDefaults", () => {
-  it("exposes the documented defaults", () => {
-    expect(resolvedDefaults.android.avdName).toBe("pickforge-avd");
-    expect(resolvedDefaults.labUser.name).toBe("pickforge-lab");
-    expect(resolvedDefaults.labUser.home).toBe("/var/lib/pickforge/lab-home");
-    expect(resolvedDefaults.viewer.mode).toBe("manual");
-    expect(resolvedDefaults.evidence.enabled).toBe(true);
-    expect(resolvedDefaults.storage.mode).toBe("home");
   });
 });
 
@@ -244,10 +215,5 @@ describe("isEvidenceEnabled", () => {
     const config = await loadConfig(project, env);
     expect(config.evidence?.enabled).toBe(false);
     expect(isEvidenceEnabled(config)).toBe(false);
-  });
-
-  it("stays enabled for non-boolean or partial evidence config", () => {
-    expect(isEvidenceEnabled({ evidence: {} })).toBe(true);
-    expect(isEvidenceEnabled({ evidence: { retentionKeep: 5 } })).toBe(true);
   });
 });

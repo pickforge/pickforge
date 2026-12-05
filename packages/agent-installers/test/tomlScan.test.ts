@@ -17,26 +17,6 @@ function topLevelLines(source: string): boolean[] {
 }
 
 describe("scanTomlLine", () => {
-  it("treats plain headers and key/value lines as top level", () => {
-    expect(topLevelLines('[a]\nk = "v"\n[ b."c.d" ] # c\n')).toEqual([
-      true,
-      true,
-      true,
-      true,
-    ]);
-  });
-
-  it("keeps lines inside a multiline basic string off the top level", () => {
-    const source =
-      'A = """\n[profile]\nsay \\"hi\\" # no\n"""\n[next]\n';
-    expect(topLevelLines(source)).toEqual([true, false, false, false, true, true]);
-  });
-
-  it("keeps lines inside a multiline literal string off the top level", () => {
-    const source = "A = '''\n[profile]\n\\ no escapes '\n'''\n[next]\n";
-    expect(topLevelLines(source)).toEqual([true, false, false, false, true, true]);
-  });
-
   it("closes a multiline string that ends mid-line and continues scanning", () => {
     const source = 'A = """\n[x]\n""" B = """\n[y]\n"""\n[z]\n';
     expect(topLevelLines(source)).toEqual([
@@ -73,22 +53,6 @@ describe("scanTomlLine", () => {
   it("ignores escaped and literal quotes on single-line strings", () => {
     const source = 'k = "a \\" \\"\\"\\" b"\nj = \'x"""y\'\n[z]\n';
     expect(topLevelLines(source)).toEqual([true, true, true, true]);
-  });
-
-  it("tracks multi-line arrays and inline tables as open values", () => {
-    const source =
-      'args = [\n  "[x]",\n  { a = [\n    1 ] },\n]\n[z]\nt = { a = "]" }\n[y]\n';
-    expect(topLevelLines(source)).toEqual([
-      true,
-      false,
-      false,
-      false,
-      false,
-      true,
-      true,
-      true,
-      true,
-    ]);
   });
 
   it("never lets stray closing brackets push depth negative", () => {

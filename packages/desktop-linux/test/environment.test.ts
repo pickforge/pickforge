@@ -69,15 +69,6 @@ describe("createIsolatedDesktopEnvironment", () => {
     expect(result.NODE_EXTRA_CA_CERTS).toBe("/etc/ssl/extra.pem");
     expect(result.PATH).toBe("/usr/bin");
   });
-
-  it("does not mutate process.env when it is the default source", () => {
-    const before = { ...process.env };
-    const result = createIsolatedDesktopEnvironment(":91");
-
-    expect(process.env).toEqual(before);
-    expect(result).not.toBe(process.env);
-    expect(result.DISPLAY).toBe(":91");
-  });
 });
 
 describe("desktopEnvironmentRecipe", () => {

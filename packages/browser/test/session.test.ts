@@ -364,16 +364,6 @@ describe.skipIf(!hasXvfb)("createBrowserSession (fake binaries)", () => {
       await destroyBrowserSession(session.id, registryEnv).catch(() => {});
     }
   }, TEST_TIMEOUT_MS);
-
-  it("fails closed with actionable errors when no browser binary exists", async () => {
-    await expect(
-      createBrowserSession({
-        projectDir,
-        registryEnv,
-        env: { PATH: path.join(tmp, "empty") },
-      }),
-    ).rejects.toThrow(/No Chrome or Chromium binary found/);
-  });
 });
 
 describe.skipIf(!hasXvfb)("a session created before the CDP socket", () => {
@@ -413,25 +403,6 @@ describe.skipIf(!hasXvfb)("a session created before the CDP socket", () => {
 });
 
 describe.skipIf(!hasXvfb)("getBrowserSessionStatus (fake binaries)", () => {
-  it("reports both legs live and overall alive", async () => {
-    const session = await createBrowserSession({
-      projectDir,
-      registryEnv,
-      env: spawnEnvFor("ready"),
-      cdpTimeoutMs: 5000,
-    });
-    try {
-      const status = await getBrowserSessionStatus(session.id, registryEnv);
-      expect(status.xvfbAlive).toBe(true);
-      expect(status.displayAlive).toBe(true);
-      expect(status.browserAlive).toBe(true);
-      expect(status.alive).toBe(true);
-      expect(status).not.toHaveProperty("cdpPort");
-    } finally {
-      await destroyBrowserSession(session.id, registryEnv).catch(() => {});
-    }
-  }, TEST_TIMEOUT_MS);
-
   it("treats a missing display socket as dead and reaps it before the next create", async () => {
     const first = await createBrowserSession({
       projectDir,

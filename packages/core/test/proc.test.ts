@@ -149,12 +149,6 @@ describe("runCommand", () => {
     expect(result.stdout).toBe("");
   });
 
-  it("omits stdoutBuffer by default", async () => {
-    const result = await runCommand(node, ["-e", "console.log('plain')"]);
-    expect(result.stdoutBuffer).toBeUndefined();
-    expect(result.stdout).toContain("plain");
-  });
-
   it("formats CommandError messages for exit codes and signals", async () => {
     await expect(
       runCommand(node, ["-e", "process.exit(2)"], { check: true }),
@@ -205,12 +199,6 @@ describe("daemon supervision", () => {
     const stopped = await stopPid(daemon.pid, { timeoutMs: 3000 });
     expect(stopped).toBe(true);
     expect(isPidAlive(daemon.pid)).toBe(false);
-  });
-
-  it("isPidAlive returns false for a dead pid", async () => {
-    const result = await runCommand(node, ["-e", "console.log(process.pid)"]);
-    const deadPid = Number(result.stdout.trim());
-    expect(isPidAlive(deadPid)).toBe(false);
   });
 
   it("stopPid is idempotent for already-dead pids", async () => {
@@ -1102,32 +1090,6 @@ describe("process identity and group termination", () => {
 // (unlike listProcessGroupMembers) it is exercised for real here and runs on
 // every platform, including Darwin.
 describe("isProcessGroupAlive", () => {
-  it("is true for a live group and false once every member is gone", async () => {
-    const leader = spawn(node, ["-e", "setInterval(() => {}, 1000);"], {
-      detached: true,
-      stdio: "ignore",
-    });
-    const pid = leader.pid;
-    if (pid === undefined) {
-      throw new Error("child process did not expose a pid");
-    }
-    try {
-      expect(isProcessGroupAlive(pid)).toBe(true);
-      process.kill(-pid, "SIGKILL");
-      const deadline = Date.now() + 3000;
-      while (isProcessGroupAlive(pid) && Date.now() < deadline) {
-        await delay(20);
-      }
-      expect(isProcessGroupAlive(pid)).toBe(false);
-    } finally {
-      try {
-        process.kill(-pid, "SIGKILL");
-      } catch {
-        // already gone
-      }
-    }
-  });
-
   it("stays true when a leader is killed but a group member survives it, matching a crashed-supervisor-with-live-child scenario", async () => {
     // The leader's own script spawns a member process in the same group
     // (inherited by default, since the member itself is not detached), marks

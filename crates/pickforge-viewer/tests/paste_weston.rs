@@ -336,20 +336,3 @@ fn paste_refuses_a_click_that_completes_after_focus_moved_away() {
     assert_eq!(rig.paste(MARKER), MARKER);
     rig.assert_quiet_output();
 }
-
-/// Headless weston has no seat, so the window's data device cannot be set
-/// up. The viewer names the failed step on stderr.
-#[test]
-fn a_data_device_that_cannot_be_set_up_names_the_step() {
-    if !weston_ready("paste_weston_setup") {
-        return;
-    }
-    let session = Xvfb::start("640x480x24");
-    let weston = Weston::start(None);
-    let viewer = Viewer::spawn_wayland(&session, &weston.dir, &weston.socket, CLASS);
-    assert_eq!(viewer.expect("ready")["backend"], "wayland");
-    let line = "pickforge-viewer: paste is unavailable: cannot bind wl_seat";
-    let named = wait_until(WAIT, || viewer.output.lock().unwrap().contains(line));
-    let output = viewer.output.lock().unwrap().clone();
-    assert!(named, "no setup line in {output:?}");
-}

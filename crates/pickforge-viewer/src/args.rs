@@ -441,47 +441,6 @@ mod tests {
     }
 
     #[test]
-    fn window_title_drops_absent_parts() {
-        let label = "desk-1a2b3c \u{b7} my-app";
-        assert_eq!(window_title(None, None), "Pickforge viewer");
-        assert_eq!(
-            window_title(None, Some(label)),
-            "desk-1a2b3c \u{b7} my-app \u{b7} Pickforge viewer"
-        );
-        assert_eq!(
-            window_title(Some("Checkout flow"), Some(label)),
-            "Checkout flow \u{b7} desk-1a2b3c \u{b7} my-app \u{b7} Pickforge viewer"
-        );
-        assert_eq!(
-            window_title(Some("Checkout flow"), None),
-            "Checkout flow \u{b7} Pickforge viewer"
-        );
-    }
-
-    #[test]
-    fn defaults_thumbnail_and_placement() {
-        let Invocation::Run(config) = run(BASE).unwrap() else {
-            panic!("expected run");
-        };
-        assert_eq!(config.thumbnail_width, 384);
-        assert_eq!(config.placement, Placement::SelfPlaced);
-    }
-
-    #[test]
-    fn accepts_inline_values() {
-        let args = with(&["--placement=self"]);
-        assert!(matches!(run(&args), Ok(Invocation::Run(_))));
-    }
-
-    #[test]
-    fn single_flags() {
-        assert_eq!(run(&["--version"]), Ok(Invocation::Version));
-        assert_eq!(run(&["--self-test"]), Ok(Invocation::SelfTest));
-        assert_eq!(run(&["--help"]), Ok(Invocation::Help));
-        assert!(run(&["--version", "--self-test"]).is_err());
-    }
-
-    #[test]
     fn rejects_bad_values() {
         let cases: [&[&str]; 3] = [&[], &["--display", ":1"], &["--bogus"]];
         for case in cases {

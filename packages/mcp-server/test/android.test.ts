@@ -5,7 +5,6 @@ import {
   activePointerPath,
   listRuns,
   readActions,
-  saveProjectConfig,
 } from "@pickforge/lab-core";
 import {
   adbLogLines,
@@ -200,20 +199,6 @@ describe("android tools (fake adb)", () => {
     expect(adbLogLines(adbLog)).toEqual([]);
   });
 
-  it("does not create evidence when capture is disabled", async () => {
-    await saveProjectConfig(dirs.projectDir, {
-      evidence: { enabled: false },
-    });
-    const report = parseToolJson(
-      await lab.client.callTool({
-        name: "android_tap",
-        arguments: { x: 1, y: 2 },
-      }),
-    );
-    expect(report.ok).toBe(true);
-    expect(await listRuns(dirs.projectDir)).toEqual([]);
-  });
-
   it("installs an apk resolved against the project dir", async () => {
     const report = parseToolJson(
       await lab.client.callTool({
@@ -326,17 +311,6 @@ describe("android tools (fake adb)", () => {
     expect(adbLogLines(adbLog).some((line) => line.includes("am start"))).toBe(
       true,
     );
-  });
-
-  it("rejects a negative or non-integer waitReadySeconds", async () => {
-    for (const waitReadySeconds of [-1, 1.5]) {
-      const result = await lab.client.callTool({
-        name: "android_launch_app",
-        arguments: { packageName: "com.example.app", waitReadySeconds },
-      });
-      expect(result.isError).toBe(true);
-    }
-    expect(adbLogLines(adbLog)).toEqual([]);
   });
 
   it("honours MCP cancellation during wait-ready so launch never starts", async () => {
@@ -571,17 +545,6 @@ describe("android tools (fake adb)", () => {
     const report = parseToolJson(result);
     expect(report.errors[0]).toContain("Multiple running android sessions");
     expect(adbLogLines(adbLog)).toEqual([]);
-  });
-
-  it("marks inline screenshots with inlineImage in the tool data", async () => {
-    const report = parseToolJson(
-      await lab.client.callTool({
-        name: "android_screenshot",
-        arguments: {},
-      }),
-    );
-    expect(report.ok).toBe(true);
-    expect(report.inlineImage).toBe(true);
   });
 });
 

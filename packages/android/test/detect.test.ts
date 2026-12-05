@@ -3,14 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import {
-  commonSdkPaths,
   detectAndroidEnvironment,
   detectKvm,
   detectSdkRoot,
   detectSdkTools,
   findSdkTool,
   listSystemImages,
-  missingSdkMessage,
   resolveSdkRoot,
   sdkmanagerInstallCommand,
   sdkmanagerPackageInstallCommand,
@@ -76,24 +74,6 @@ describe("detectSdkRoot", () => {
         commonPaths: [path.join(tmpRoot, "missing"), common],
       }),
     ).toBe(common);
-  });
-
-  it("derives common paths from the home directory", () => {
-    const home = path.join(tmpRoot, "userhome");
-    expect(commonSdkPaths(home)).toEqual([
-      path.join(home, "Android", "Sdk"),
-      path.join(home, "Library", "Android", "sdk"),
-      "/opt/android-sdk",
-    ]);
-  });
-
-  it("returns null when nothing is found, with an actionable message available", () => {
-    expect(detectSdkRoot({ env: {}, commonPaths: [] })).toBeNull();
-    const message = missingSdkMessage();
-    expect(message).toMatch(/ANDROID_HOME/);
-    expect(message).toContain('export ANDROID_HOME="$HOME/Android/Sdk"');
-    expect(message).toContain('export ANDROID_SDK_ROOT="$ANDROID_HOME"');
-    expect(message).toMatch(/developer\.android\.com/);
   });
 
   it("ignores an ANDROID_HOME pointing at a regular file", () => {

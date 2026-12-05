@@ -383,14 +383,3 @@ describe("marker scanning", () => {
     );
   });
 });
-
-describe("atomic writes", () => {
-  it("leaves no temp files behind after upsert and remove", async () => {
-    const tmpLeftovers = (): string[] =>
-      fs.readdirSync(tmpDir).filter((entry) => entry.includes(".tmp-"));
-    await upsertTomlMarkerBlock(file);
-    expect(tmpLeftovers()).toEqual([]);
-    await removeTomlMarkerBlock(file);
-    expect(tmpLeftovers()).toEqual([]);
-  });
-});

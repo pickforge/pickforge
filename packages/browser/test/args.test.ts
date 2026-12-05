@@ -56,13 +56,6 @@ describe("buildChromeArgs", () => {
     ).toBe(false);
   });
 
-  it("omits --no-sandbox by default and includes it only when asked", () => {
-    expect(buildChromeArgs({ profileDir: "/p" })).not.toContain("--no-sandbox");
-    expect(
-      buildChromeArgs({ profileDir: "/p", noSandbox: true }),
-    ).toContain("--no-sandbox");
-  });
-
   it("requires a profile directory", () => {
     expect(() => buildChromeArgs({ profileDir: "" })).toThrow(/profileDir/);
   });

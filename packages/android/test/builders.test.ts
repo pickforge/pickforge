@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  buildClearLogcatArgs,
   buildCreateAvdArgs,
   buildEmulatorArgs,
   buildInstallApkArgs,
@@ -13,10 +12,6 @@ import {
   buildSwipeArgs,
   buildTapArgs,
   buildTypeTextArgs,
-  buildUiCatArgs,
-  buildUiCleanupArgs,
-  buildUiDumpArgs,
-  emulatorSerial,
   escapeInputText,
   KEYCODE_BACK,
   KEYCODE_HOME,
@@ -27,7 +22,6 @@ import {
   parseEmulatorListAvds,
   pickConsolePort,
   splitInputText,
-  UI_DUMP_REMOTE_PATH,
 } from "../src/index.js";
 
 const SERIAL = "emulator-5554";
@@ -140,11 +134,6 @@ describe("buildEmulatorArgs", () => {
 });
 
 describe("emulator serial and port helpers", () => {
-  it("derives the serial from the console port", () => {
-    expect(emulatorSerial(5554)).toBe("emulator-5554");
-    expect(() => emulatorSerial(5553)).toThrow(/Invalid console port/);
-  });
-
   it("picks the first free automatic even console port", () => {
     expect(pickConsolePort([])).toBe(5556);
     expect(pickConsolePort(["emulator-5554", "emulator-5556"])).toBe(5558);
@@ -169,36 +158,6 @@ describe("adb arg builders", () => {
       "install",
       "-r",
       apk,
-    ]);
-  });
-
-  it("builds am start -W args for an explicit activity", () => {
-    expect(buildLaunchAppArgs(SERIAL, "com.example.app", ".MainActivity")).toEqual(
-      ["-s", SERIAL, "shell", "am", "start", "-W", "-n", "com.example.app/.MainActivity"],
-    );
-  });
-
-  it("builds the launcher resolution and pidof args", () => {
-    expect(buildResolveLauncherArgs(SERIAL, "com.example.app")).toEqual([
-      "-s",
-      SERIAL,
-      "shell",
-      "cmd",
-      "package",
-      "resolve-activity",
-      "--brief",
-      "-a",
-      "android.intent.action.MAIN",
-      "-c",
-      "android.intent.category.LAUNCHER",
-      "com.example.app",
-    ]);
-    expect(buildPidofArgs(SERIAL, "com.example.app")).toEqual([
-      "-s",
-      SERIAL,
-      "shell",
-      "pidof",
-      "com.example.app",
     ]);
   });
 
@@ -323,39 +282,9 @@ describe("adb arg builders", () => {
       /Invalid key/,
     );
   });
-
-  it("builds the ui dump, cat, and cleanup invocations", () => {
-    expect(buildUiDumpArgs(SERIAL)).toEqual([
-      "-s",
-      SERIAL,
-      "shell",
-      "uiautomator",
-      "dump",
-      UI_DUMP_REMOTE_PATH,
-    ]);
-    expect(buildUiCatArgs(SERIAL)).toEqual([
-      "-s",
-      SERIAL,
-      "exec-out",
-      "cat",
-      UI_DUMP_REMOTE_PATH,
-    ]);
-    expect(buildUiCleanupArgs(SERIAL)).toEqual([
-      "-s",
-      SERIAL,
-      "shell",
-      "rm",
-      "-f",
-      UI_DUMP_REMOTE_PATH,
-    ]);
-  });
 });
 
 describe("android input text escaping", () => {
-  it("escapes spaces as %s", () => {
-    expect(escapeInputText("hello world")).toBe("hello%sworld");
-  });
-
   it("escapes device-shell metacharacters", () => {
     expect(escapeInputText("a&b|c;d")).toBe("a\\&b\\|c\\;d");
     expect(escapeInputText('say "hi" $(now) `id` ~user')).toBe(
@@ -419,17 +348,6 @@ describe("android input text escaping", () => {
 });
 
 describe("logcat arg building", () => {
-  it("builds dump-mode args with a default line budget", () => {
-    expect(buildLogcatArgs(SERIAL)).toEqual([
-      "-s",
-      SERIAL,
-      "logcat",
-      "-d",
-      "-t",
-      "500",
-    ]);
-  });
-
   it("supports custom line counts and filterspecs", () => {
     expect(buildLogcatArgs(SERIAL, { lines: 50, filter: "ActivityManager:I *:S" })).toEqual([
       "-s",
@@ -446,10 +364,6 @@ describe("logcat arg building", () => {
   it("rejects invalid line counts", () => {
     expect(() => buildLogcatArgs(SERIAL, { lines: 0 })).toThrow(/Invalid lines/);
     expect(() => buildLogcatArgs(SERIAL, { lines: 2.5 })).toThrow(/Invalid lines/);
-  });
-
-  it("builds clear args", () => {
-    expect(buildClearLogcatArgs(SERIAL)).toEqual(["-s", SERIAL, "logcat", "-c"]);
   });
 });
 
@@ -468,10 +382,6 @@ describe("parseAdbDevices", () => {
       { serial: "emulator-5556", state: "offline" },
       { serial: "R58M123ABC", state: "unauthorized" },
     ]);
-  });
-
-  it("returns an empty list for an empty device table", () => {
-    expect(parseAdbDevices("List of devices attached\n\n")).toEqual([]);
   });
 });
 

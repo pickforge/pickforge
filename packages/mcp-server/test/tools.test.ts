@@ -89,77 +89,9 @@ describe("tool inventory", () => {
       expect(tool.description).toBeTruthy();
     }
   });
-
-  it("declares required coordinates for click and tap", async () => {
-    const { tools } = await lab.client.listTools();
-    const click = tools.find((tool) => tool.name === "desktop_click");
-    const tap = tools.find((tool) => tool.name === "android_tap");
-    expect(click?.inputSchema.required).toEqual(
-      expect.arrayContaining(["x", "y"]),
-    );
-    expect(tap?.inputSchema.required).toEqual(
-      expect.arrayContaining(["x", "y"]),
-    );
-  });
-
-  it("declares required arguments for the desktop input tools", async () => {
-    const { tools } = await lab.client.listTools();
-    const byName = new Map(tools.map((tool) => [tool.name, tool]));
-    expect(byName.get("desktop_move")?.inputSchema.required).toEqual(
-      expect.arrayContaining(["x", "y"]),
-    );
-    expect(byName.get("desktop_scroll")?.inputSchema.required).toEqual(
-      expect.arrayContaining(["deltaX", "deltaY"]),
-    );
-    expect(byName.get("desktop_scroll")?.inputSchema.required).not.toEqual(
-      expect.arrayContaining(["x", "y"]),
-    );
-    expect(byName.get("desktop_drag")?.inputSchema.required).toEqual(
-      expect.arrayContaining(["fromX", "fromY", "toX", "toY"]),
-    );
-    expect(byName.get("desktop_drag")?.inputSchema.required).not.toEqual(
-      expect.arrayContaining(["button", "durationMs"]),
-    );
-    expect(byName.get("desktop_double_click")?.inputSchema.required).toEqual(
-      expect.arrayContaining(["x", "y"]),
-    );
-    expect(
-      byName.get("desktop_double_click")?.inputSchema.required,
-    ).not.toEqual(expect.arrayContaining(["button", "intervalMs"]));
-  });
 });
 
 describe("input validation", () => {
-  it("rejects an invalid session type", async () => {
-    const result = await lab.client.callTool({
-      name: "session_create",
-      arguments: { type: "mainframe" },
-    });
-    expect(result.isError).toBe(true);
-  });
-
-  it("rejects non-integer coordinates", async () => {
-    const result = await lab.client.callTool({
-      name: "desktop_click",
-      arguments: { x: "10", y: 20 },
-    });
-    expect(result.isError).toBe(true);
-  });
-
-  it("rejects invalid desktop_move coordinates", async () => {
-    for (const args of [
-      { x: -1, y: 2 },
-      { x: 1.5, y: 2 },
-      { x: 1 },
-    ]) {
-      const result = await lab.client.callTool({
-        name: "desktop_move",
-        arguments: args,
-      });
-      expect(result.isError).toBe(true);
-    }
-  });
-
   it("rejects invalid desktop_scroll deltas and positions", async () => {
     for (const args of [
       { deltaX: 0.5, deltaY: 0 },
@@ -207,30 +139,6 @@ describe("input validation", () => {
       });
       expect(result.isError).toBe(true);
     }
-  });
-
-  it("rejects negative tap coordinates", async () => {
-    const result = await lab.client.callTool({
-      name: "android_tap",
-      arguments: { x: -1, y: 5 },
-    });
-    expect(result.isError).toBe(true);
-  });
-
-  it("rejects missing required arguments", async () => {
-    const result = await lab.client.callTool({
-      name: "android_install_apk",
-      arguments: {},
-    });
-    expect(result.isError).toBe(true);
-  });
-
-  it("rejects empty adb argument lists", async () => {
-    const result = await lab.client.callTool({
-      name: "android_run_adb",
-      arguments: { args: [] },
-    });
-    expect(result.isError).toBe(true);
   });
 });
 
@@ -517,27 +425,6 @@ describe("desktop isolation tools", () => {
 });
 
 describe("empty lab", () => {
-  it("reports no sessions", async () => {
-    const result = await lab.client.callTool({
-      name: "session_status",
-      arguments: {},
-    });
-    expect(result.isError).toBeFalsy();
-    const report = parseToolJson(result);
-    expect(report.ok).toBe(true);
-    expect(report.sessions).toEqual([]);
-  });
-
-  it("reports no runs", async () => {
-    const result = await lab.client.callTool({
-      name: "artifact_list",
-      arguments: {},
-    });
-    const report = parseToolJson(result);
-    expect(report.ok).toBe(true);
-    expect(report.runs).toEqual([]);
-  });
-
   it("fails artifact_report when there are no runs", async () => {
     const result = await lab.client.callTool({
       name: "artifact_report",

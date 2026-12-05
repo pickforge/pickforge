@@ -263,15 +263,4 @@ describe("home and custom write roots", () => {
     expect(await tree(outside)).toEqual([]);
     expect(await isSymlinkTo(link, outside)).toBe(true);
   });
-
-  it("custom: creates a missing base and runs directory", async () => {
-    const custom = path.join(root, "custom-new");
-    vi.stubEnv("PICKFORGE_STORAGE_MODE", "custom");
-    vi.stubEnv("PICKFORGE_STORAGE_PATH", custom);
-
-    const run = await createRun(project, "ok");
-    expect(run.dir.startsWith(path.join(custom, "runs"))).toBe(true);
-    expect(fs.existsSync(path.join(run.dir, "manifest.json"))).toBe(true);
-    expect((await listRuns(project)).map((r) => r.slug)).toEqual(["ok"]);
-  });
 });

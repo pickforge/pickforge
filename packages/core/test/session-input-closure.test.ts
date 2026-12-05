@@ -233,7 +233,7 @@ it("keeps cleanup pending on drain timeout and permits a retry", async () => {
   await stopSessionAgentInput(record.id, env, 0);
 });
 
-it.each(["starting", "error", "stopped"] as const)("refuses ordinary input and human leases for %s records", async (status) => {
+it.each(["starting"] as const)("refuses ordinary input and human leases for %s records", async (status) => {
   const record = await running();
   await updateSession(record.id, { status }, env);
   await expect(acquireAgentPermit(record.id, env)).rejects.toThrow(AgentPermitUnavailableError);

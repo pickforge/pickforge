@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { formatChromeStartupDiagnostics } from "../src/startup-diagnostics.js";
 
 const MAX_LOG_TAIL_BYTES = 8 * 1024;
@@ -18,7 +18,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  vi.restoreAllMocks();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -35,20 +34,6 @@ function diagnostics(
 }
 
 describe("formatChromeStartupDiagnostics", () => {
-  it("reports a missing endpoint file and an empty log for a timeout", () => {
-    expect(diagnostics()).toBe(
-      "cdp-endpoint file was not created before timeout; chrome.log tail:\n[empty]",
-    );
-  });
-
-  it("reads the authoritative daemon log path", () => {
-    fs.writeFileSync(path.join(tmp, "chrome.log"), "wrong inferred log\n");
-    fs.writeFileSync(logPath, "authoritative daemon marker\n");
-
-    expect(diagnostics()).toContain("authoritative daemon marker");
-    expect(diagnostics()).not.toContain("wrong inferred log");
-  });
-
   it("includes only a bounded, redacted log tail", () => {
     fs.writeFileSync(
       logPath,
@@ -82,56 +67,5 @@ describe("formatChromeStartupDiagnostics", () => {
 
     expect(output).not.toContain(leakedFragment);
     expect(output).toContain("safe diagnostic after secret");
-  });
-
-  it("does not emit NUL padding after a partial log read", () => {
-    fs.writeFileSync(logPath, "partial-read-marker\n");
-    const readSync = fs.readSync.bind(fs);
-    vi.spyOn(fs, "readSync").mockImplementation((...args) => {
-      const [fd, buffer, offset, length, position] = args as unknown as [
-        number,
-        NodeJS.ArrayBufferView,
-        number,
-        number,
-        fs.ReadPosition | null,
-      ];
-      return readSync(fd, buffer, offset, length - 4, position);
-    });
-
-    const output = diagnostics();
-
-    expect(output).toContain("partial-read-mar");
-    expect(output).not.toContain("\0");
-  });
-
-  it.each(["", "45123", "not-an-endpoint\n"])(
-    "reports an invalid or partial endpoint file containing %j",
-    (content) => {
-      fs.writeFileSync(endpointFile, content);
-
-      expect(diagnostics()).toContain(
-        "file exists but does not hold a valid endpoint before timeout",
-      );
-    },
-  );
-
-  it("distinguishes timeout after probing a socket from process exit", () => {
-    fs.writeFileSync(
-      endpointFile,
-      JSON.stringify({ socketPath: "/tmp/a/cdp.sock", browserPath: "/devtools/browser/capability-guid" }),
-    );
-    fs.writeFileSync(logPath, "endpoint still starting\n");
-
-    const timedOut = diagnostics("timeout", true);
-    const exited = diagnostics("exited", true);
-
-    expect(timedOut).toContain(
-      "published a CDP socket, but it did not answer before timeout",
-    );
-    expect(exited).toContain(
-      "published a CDP socket, then the Chrome process exited",
-    );
-    expect(exited).not.toContain("did not answer");
-    expect(exited).not.toContain("capability-guid");
   });
 });

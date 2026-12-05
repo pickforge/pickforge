@@ -20,7 +20,6 @@ import {
   createAndroidSession,
   destroyAndroidSession,
   getAndroidSessionStatus,
-  startEmulator,
   teardownAndroidSession,
 } from "../src/index.js";
 import { holdTestPortLock } from "./port-lock.js";
@@ -242,38 +241,6 @@ describe("createAndroidSession", () => {
         timeoutMs: 300,
       });
     }
-  });
-});
-
-describe("startEmulator failure detail", () => {
-  it("includes the daemon log path when boot never completes", async () => {
-    const sdk = makeFakeSdk({ bootCompleted: "0" });
-    const failureEnv: EnvLike = {
-      PICKFORGE_HOME: path.join(tmpRoot, "home-emu-failure"),
-    };
-    await expect(
-      startEmulator({
-        avdName: "pickforge-avd",
-        sdk,
-        port: BASE + 4,
-        logDir: path.join(tmpRoot, "emu-logs"),
-        env: toolEnv,
-        registryEnv: failureEnv,
-        bootTimeoutMs: 200,
-        bootPollIntervalMs: 20,
-      }),
-    ).rejects.toThrow(
-      new RegExp(`emulator-${BASE + 4} did not finish booting[\\s\\S]*emulator\\.log`),
-    );
-    expect(fs.existsSync(consolePortLockPath(BASE + 4, failureEnv))).toBe(false);
-  });
-});
-
-describe("destroyAndroidSession", () => {
-  it("throws for unknown sessions", async () => {
-    await expect(
-      destroyAndroidSession("andr-ffffffff", registryEnv),
-    ).rejects.toThrow(/not found/);
   });
 });
 

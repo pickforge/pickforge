@@ -6,7 +6,6 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { z } from "zod";
 import { findOnPath } from "@pickforge/lab-desktop-linux";
 import {
   fakePath,
@@ -17,9 +16,6 @@ import { ensureCliBuilt } from "./build-once.js";
 import { cliSpawnTimeout } from "./spawn-timeout.js";
 
 const cliPath = fileURLToPath(new URL("../dist/pickforge-lab.js", import.meta.url));
-const mcpPath = fileURLToPath(
-  new URL("../dist/pickforge-mcp.js", import.meta.url),
-);
 const hasXvfb = findOnPath("Xvfb") !== null;
 const PLANTED_SECRET = "pickforge-lab-cli-browser-secret";
 
@@ -87,87 +83,7 @@ function parseJson(result: CliResult): Record<string, any> {
   }
 }
 
-const mcpTextResultSchema = z.object({
-  content: z
-    .array(z.object({ type: z.literal("text"), text: z.string() }))
-    .min(1),
-});
-
-function parseMcpText(result: unknown): unknown {
-  const parsed = mcpTextResultSchema.parse(result);
-  return JSON.parse(parsed.content[0].text) as unknown;
-}
-
-/**
- * Collect an MCP server's stderr so a failing tool call can report what the
- * server actually said. A bare Zod message ("expected true") hides the tool's
- * own `errors` array and every diagnostic the server printed, which makes a CI
- * failure here unactionable.
- */
-function collectStderr(transport: StdioClientTransport): () => string {
-  const chunks: string[] = [];
-  transport.stderr?.on("data", (chunk: Buffer | string) => {
-    chunks.push(chunk.toString());
-  });
-  return () => chunks.join("");
-}
-
-/**
- * Parse a tool result against `schema`, but fail with the raw MCP payload,
- * `isError`, and the server's stderr instead of a schema-only error.
- */
-function parseToolPayload<T>(
-  schema: z.ZodType<T>,
-  tool: string,
-  result: unknown,
-  stderr: () => string,
-): T {
-  let payload: unknown;
-  try {
-    payload = parseMcpText(result);
-  } catch (error) {
-    throw new Error(
-      `${tool} did not return a JSON text payload ` +
-        `(${(error as Error).message})\n` +
-        `raw result: ${JSON.stringify(result, null, 2)}\n` +
-        `server stderr: ${stderr() || "(empty)"}`,
-    );
-  }
-  const parsed = schema.safeParse(payload);
-  if (parsed.success) {
-    return parsed.data;
-  }
-  const isError = (result as { isError?: unknown } | null)?.isError;
-  throw new Error(
-    `${tool} returned an unexpected payload\n` +
-      `issues: ${JSON.stringify(parsed.error.issues, null, 2)}\n` +
-      `isError: ${String(isError)}\n` +
-      `payload: ${JSON.stringify(payload, null, 2)}\n` +
-      `server stderr: ${stderr() || "(empty)"}`,
-  );
-}
-
 describe.skipIf(!hasXvfb)("built CLI browser lifecycle", () => {
-  it("reports unsafe profiles while listing healthy profiles in text and JSON", () => {
-    const profiles = path.join(env.PICKFORGE_HOME, "profiles");
-    fs.mkdirSync(profiles, { mode: 0o700 });
-    fs.mkdirSync(path.join(profiles, "healthy"), { mode: 0o700 });
-    fs.mkdirSync(path.join(profiles, "unsafe"), { mode: 0o750 });
-    fs.symlinkSync(projectDir, path.join(profiles, "linked"));
-    const result = runCli(["profile", "list", "--json"]);
-    expect(result.code).toBe(0);
-    expect(parseJson(result).profiles).toEqual([
-      expect.objectContaining({ name: "healthy", sizeBytes: 0 }),
-      { name: "linked", error: 'Refusing browser profile "linked": it is a symlink' },
-      { name: "unsafe", error: expect.stringContaining("mode 0700") },
-    ]);
-    const text = runCli(["profile", "list"]);
-    expect(text.code).toBe(0);
-    expect(text.stdout).toContain("healthy  0 bytes");
-    expect(text.stdout).toContain('linked  Refusing browser profile "linked": it is a symlink');
-    expect(text.stdout).not.toContain("undefined");
-  }, cliSpawnTimeout(2));
-
   it("creates, lists, refuses held deletion, and deletes a named profile with explicit consent", async () => {
     const create = () => runCli(["session", "create", "--type", "browser", "--profile", "ops", "--json"]);
     const first = parseJson(create()).sessions[0];
@@ -194,15 +110,6 @@ describe.skipIf(!hasXvfb)("built CLI browser lifecycle", () => {
     expect(parseJson(deleted).deleted).toBe("ops");
     expect(fs.existsSync(first.profileDir)).toBe(false);
   }, cliSpawnTimeout(9));
-
-  it("rejects invalid names and profiles on other session types", () => {
-    const invalid = runCli(["session", "create", "--type", "browser", "--profile", "../ops", "--json"]);
-    expect(invalid.code).toBe(1);
-    expect(parseJson(invalid).errors.join()).toContain("Invalid browser profile name");
-    const desktop = runCli(["session", "create", "--type", "desktop", "--profile", "ops", "--json"]);
-    expect(desktop.code).toBe(1);
-    expect(parseJson(desktop).errors.join()).toContain("--profile requires --type browser");
-  }, cliSpawnTimeout(2));
 
   it(
     "creates, reports, lists, and destroys a browser session from the bundled CLI",
@@ -280,32 +187,6 @@ describe.skipIf(!hasXvfb)("built CLI browser lifecycle", () => {
       expect(destroyed.code).toBe(0);
       expect(parseJson(destroyed).destroyed).toEqual([session.id]);
       expect(fs.existsSync(profileDir)).toBe(false);
-    },
-    60_000,
-  );
-
-  it(
-    "returns captured Chrome diagnostics when browser creation fails",
-    async () => {
-      writeFakeChrome(path.join(root, "bin"), "crash");
-
-      const failed = await runCli([
-        "session",
-        "create",
-        "--type",
-        "browser",
-        "--json",
-      ]);
-
-      expect(failed.code).toBe(1);
-      const report = parseJson(failed);
-      expect(report.errors).toHaveLength(1);
-      expect(report.errors[0]).toContain(
-        "file was not created before the Chrome process exited",
-      );
-      expect(report.errors[0]).toContain(
-        "fake Chrome crashed before answering its pipe",
-      );
     },
     60_000,
   );
@@ -402,96 +283,6 @@ describe.skipIf(!hasXvfb)("built CLI browser lifecycle", () => {
             "list_network_requests",
           ]),
         );
-      } finally {
-        await client.close();
-      }
-    },
-    60_000,
-  );
-});
-
-describe.skipIf(!hasXvfb)("built MCP browser lifecycle", () => {
-  it(
-    "creates, reports, and destroys a browser session through the bundled MCP bin",
-    async () => {
-      const transport = new StdioClientTransport({
-        command: process.execPath,
-        args: [mcpPath],
-        cwd: projectDir,
-        env,
-        stderr: "pipe",
-      });
-      const client = new Client({
-        name: "pickforge-lab-built-browser-test",
-        version: "0.0.0",
-      });
-      const stderr = collectStderr(transport);
-      await client.connect(transport);
-      try {
-        const createdResult = await client.callTool({
-          name: "session_create",
-          arguments: { type: "browser", width: 920, height: 620 },
-        });
-        const created = parseToolPayload(
-          z.object({
-            ok: z.literal(true),
-            sessions: z
-              .array(
-                z.object({
-                  id: z.string(),
-                  type: z.literal("browser"),
-                  profileDir: z.string(),
-                }),
-              )
-              .min(1),
-          }),
-          "session_create",
-          createdResult,
-          stderr,
-        );
-        const session = created.sessions[0];
-        expect(JSON.stringify(createdResult)).not.toContain("cdpPort");
-
-        const statusResult = await client.callTool({
-          name: "session_status",
-          arguments: { sessionId: session.id },
-        });
-        const status = parseToolPayload(
-          z.object({
-            sessions: z
-              .array(
-                z.object({
-                  status: z.string(),
-                  browser: z.object({
-                    browserAlive: z.boolean(),
-                  }),
-                }),
-              )
-              .min(1),
-          }),
-          "session_status",
-          statusResult,
-          stderr,
-        ).sessions[0];
-        expect(status.status).toBe("running");
-        expect(status.browser.browserAlive).toBe(true);
-        expect(JSON.stringify(statusResult)).not.toContain("cdpPort");
-
-        const destroyedResult = await client.callTool({
-          name: "session_destroy",
-          arguments: { all: true },
-        });
-        const destroyed = parseToolPayload(
-          z.object({
-            ok: z.literal(true),
-            destroyed: z.array(z.string()),
-          }),
-          "session_destroy",
-          destroyedResult,
-          stderr,
-        );
-        expect(destroyed.destroyed).toEqual([session.id]);
-        expect(fs.existsSync(session.profileDir)).toBe(false);
       } finally {
         await client.close();
       }

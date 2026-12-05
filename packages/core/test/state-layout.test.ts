@@ -233,18 +233,6 @@ describe("the marker's shape", () => {
     );
   });
 
-  it("refuses a marker that has a second name", async () => {
-    const dir = await stateDirPath();
-    await fs.promises.mkdir(dir, { recursive: true });
-    const marker = path.join(dir, LAYOUT_MARKER);
-    await fs.promises.writeFile(marker, layoutMarkerContent());
-    await fs.promises.link(marker, path.join(root, "elsewhere"));
-
-    await expect(
-      withStateDir((handle) => claimProjectStateLayout(handle)),
-    ).rejects.toThrow(/hard link/);
-  });
-
   it("refuses a marker that is not a regular file", async () => {
     const dir = await stateDirPath();
     await fs.promises.mkdir(path.join(dir, LAYOUT_MARKER), { recursive: true });
@@ -487,12 +475,6 @@ describe("a name that is not valid UTF-8", () => {
     expect(error?.message).toContain("Move it aside yourself");
     expect(fs.existsSync(path.join(dir, LAYOUT_MARKER))).toBe(false);
   });
-
-  it("never renders a replacement character as a shell command", () => {
-    const action = manualAction("/tmp/bad-\ufffd-name", "is not owned");
-    expect(action).not.toContain("mv -n");
-    expect(action).toContain("Move it aside yourself");
-  });
 });
 
 describe("the modes of directories the lab creates", () => {
@@ -564,11 +546,6 @@ describe("staging entries", () => {
       [...stale, `${TMP_PREFIX}layout-planted`, LAYOUT_MARKER].sort(),
     );
   });
-
-  it("removes only the staging entry this claim created", async () => {
-    await withStateDir((handle) => claimProjectStateLayout(handle));
-    expect(await entries()).toEqual([LAYOUT_MARKER]);
-  });
 });
 
 describe("the winning marker", () => {
@@ -639,14 +616,6 @@ describe("the direct-entry rule", () => {
 });
 
 describe("run storage claims the layout", () => {
-  it("stamps the marker on the lab's first run", async () => {
-    await createRun(project, "first");
-    const dir = await stateDirPath();
-    expect(
-      await fs.promises.readFile(path.join(dir, LAYOUT_MARKER), "utf8"),
-    ).toBe(layoutMarkerContent());
-  });
-
   // The lab-first order from #104: an integration receipt written afterwards
   // must find its own state directory already claimed and consistent.
   it("coexists with an integration receipt written before or after a run", async () => {

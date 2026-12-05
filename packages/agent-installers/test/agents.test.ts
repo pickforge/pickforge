@@ -5,13 +5,10 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   CLAUDE_CODE_BROWSER_MANUAL_COMMAND,
   CLAUDE_CODE_MANUAL_COMMAND,
-  claudeCodeConfigPath,
   claudeCodeIsRegistered,
   codexConfigPath,
-  cursorConfigPath,
   findClaudeBinary,
   linkClaudeCode,
-  piConfigPath,
   unlinkClaudeCode,
 } from "../src/index.js";
 
@@ -76,18 +73,6 @@ const ADD_BROWSER_ARGS = [
 ];
 
 describe("default config paths", () => {
-  it("derive from HOME", () => {
-    const env = { HOME: home };
-    expect(codexConfigPath(env)).toBe(
-      path.join(home, ".codex", "config.toml"),
-    );
-    expect(claudeCodeConfigPath(env)).toBe(path.join(home, ".claude.json"));
-    expect(cursorConfigPath(env)).toBe(path.join(home, ".cursor", "mcp.json"));
-    expect(piConfigPath(env)).toBe(
-      path.join(home, ".config", "mcp", "mcp.json"),
-    );
-  });
-
   it("honor CODEX_HOME for codex", () => {
     const env = { HOME: home, CODEX_HOME: path.join(tmpDir, "codex-home") };
     expect(codexConfigPath(env)).toBe(

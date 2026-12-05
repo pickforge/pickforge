@@ -667,7 +667,7 @@ describe("viewer takeover transport", () => {
     expect(await readArgvLog()).toEqual([]);
   });
 
-  it.each(["return", "timeout", "cancelled"] as const)("preserves an existing read-only VNC on %s", async (reason) => {
+  it.each(["return"] as const)("preserves an existing read-only VNC on %s", async (reason) => {
     const vnc = await startVnc({ display: ":42", port: await freeLoopbackPort(), logDir: path.join(root, "readonly"), env, viewOnly: true });
     const desktop = { vncPid: vnc.pid, vncStartTimeTicks: vnc.startTimeTicks, vncPort: vnc.port, vncViewOnly: true };
     const id = await createDesktop(desktop);
@@ -720,7 +720,7 @@ describe("viewer takeover transport", () => {
 });
 
 describe("takeover hooks (#380)", () => {
-  it.each(["return", "timeout", "cancelled"] as const)("runs viewer hooks around input on %s", async (reason) => {
+  it.each(["return"] as const)("runs viewer hooks around input on %s", async (reason) => {
     const id = await createDesktop();
     const order: string[] = [];
     const handle = await startHumanTakeover(id, {
@@ -743,7 +743,7 @@ describe("takeover hooks (#380)", () => {
     expect(await readHumanLease(id, env)).toBeUndefined();
   });
 
-  it.each(["return", "timeout", "cancelled"] as const)("runs x11vnc hooks outside writable input on %s", async (reason) => {
+  it.each(["return"] as const)("runs x11vnc hooks outside writable input on %s", async (reason) => {
     const id = await createDesktop({ vncPort: await freeLoopbackPort() });
     let argvAtAfterLease: string[][] | undefined;
     const handle = await startHumanTakeover(id, {

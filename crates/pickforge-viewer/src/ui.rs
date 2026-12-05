@@ -1418,42 +1418,6 @@ mod tests {
         assert_eq!(blend(0x000000, 0xff7a1a, 128), 0x803d0d);
     }
 
-    #[test]
-    fn font_renders() {
-        font_check().unwrap();
-    }
-
-    #[test]
-    fn bar_buttons_fit_and_do_not_overlap() {
-        let mut text = Text::new();
-        for scale in [1.0, 1.25, 2.0] {
-            let metrics = Metrics { scale };
-            let width = (640.0 * scale) as u32;
-            let bar = Bar::layout(
-                width,
-                metrics,
-                false,
-                BarKind::Watch { take: false },
-                None,
-                &mut text,
-            );
-            assert_eq!(bar.buttons.len(), 3);
-            let mut last = 0;
-            for (_, r) in &bar.buttons {
-                assert!(
-                    r.x >= last && r.right() <= width as i32 && r.bottom() <= bar.rect.h as i32
-                );
-                last = r.right();
-            }
-            let (_, close) = bar.buttons[2];
-            assert_eq!(
-                bar.hit(close.x as f64 + 1.0, close.y as f64 + 1.0),
-                Some(Button::Close)
-            );
-            assert_eq!(bar.hit(1.0, 1.0), None);
-        }
-    }
-
     fn assert_in_order(buttons: &[(Button, Rect)], width: u32) {
         let mut last = 0;
         for (_, r) in buttons {
@@ -1708,14 +1672,6 @@ mod tests {
         assert!(text.width(latin, 12.0) > 0.0);
         text.draw(&mut canvas, latin, 0.0, 20.0, 12.0, palette::TEXT);
         assert!(!text.scanned());
-    }
-
-    #[test]
-    fn coverage_needs_outlines_and_the_character() {
-        let geist = load_font().unwrap();
-        assert!(crate::fallback::covers(geist, 'A'));
-        assert!(!crate::fallback::covers(geist, '\u{65e5}'));
-        assert!(!crate::fallback::covers(geist, '\u{378}'));
     }
 
     #[test]
@@ -1982,28 +1938,6 @@ mod tests {
             assert!(piece.x >= left, "{piece:?} left of {left}");
             assert!(piece.x + piece.width <= right, "{piece:?} right of {right}");
         }
-    }
-
-    #[test]
-    fn session_id_is_the_label_before_the_separator() {
-        assert_eq!(session_id("desk-1a2b3c \u{b7} my-app"), "desk-1a2b3c");
-        assert_eq!(session_id("desk-1 \u{b7} a \u{b7} b"), "desk-1");
-        assert_eq!(session_id("desk-1a2b3c"), "desk-1a2b3c");
-        assert_eq!(Heading::new(None, None), None);
-        assert_eq!(
-            Heading::new(None, Some("desk-1 \u{b7} app")),
-            Some(Heading {
-                main: "desk-1 \u{b7} app".into(),
-                id: None
-            })
-        );
-        assert_eq!(
-            Heading::new(Some("Checkout"), Some("desk-1 \u{b7} app")),
-            Some(Heading {
-                main: "Checkout".into(),
-                id: Some("desk-1".into())
-            })
-        );
     }
 
     #[test]

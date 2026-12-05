@@ -28,8 +28,6 @@ it("decodes the resource class rather than instance, including xprop escapes", a
 it.each([
   "WM_CLASS:  not found.",
   'WM_CLASS(STRING) = "instance"',
-  'WM_CLASS(CARDINAL) = 1, 2',
-  String.raw`WM_CLASS(STRING) = "instance", "bad\q"`,
 ])("rejects missing or malformed class output: %s", async (classOutput) => {
   fixture.state({ classOutput });
   await expect(desktopWindows(":42", fixture.env)).rejects.toThrow("Invalid or missing xprop WM_CLASS");

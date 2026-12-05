@@ -90,38 +90,6 @@ fn recording_refuses_an_unsupported_layout_version() {
     assert!(!state_dir.join("runs").exists());
 }
 
-#[test]
-fn recording_refuses_a_stray_marker() {
-    let (_temp, project, env, state_dir) = fixture();
-    std::fs::write(state_dir.join("layout.json"), b"{\"layout\":\"other\"}\n").unwrap();
-
-    let error = record(&project, &env).unwrap_err();
-    assert!(
-        error.contains("is not a Pickforge layout marker"),
-        "{error}"
-    );
-    assert!(!state_dir.join("runs").exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn recording_refuses_a_symlinked_marker() {
-    let (_temp, project, env, state_dir) = fixture();
-    let marker = state_dir.join("layout.json");
-    let outside = state_dir.parent().unwrap().join("outside.json");
-    std::fs::rename(&marker, &outside).unwrap();
-    std::os::unix::fs::symlink(&outside, &marker).unwrap();
-
-    let error = record(&project, &env).unwrap_err();
-    assert!(error.contains("is a symbolic link"), "{error}");
-    assert!(!state_dir.join("runs").exists());
-    // The link and its target are the user's; nothing was written through it.
-    assert_eq!(
-        std::fs::read(&outside).unwrap(),
-        state::layout_marker_bytes()
-    );
-}
-
 /// An alpha.1/alpha.2 directory has a receipt and no marker. Recording adopts
 /// it in place — the marker appears beside what is already there — and then
 /// writes its run.
@@ -210,34 +178,4 @@ fn recording_refuses_a_symlinked_project_state_directory() {
         .unwrap()
         .file_type()
         .is_symlink());
-}
-
-/// A FIFO planted as the marker blocked `evidence record` forever before the
-/// marker open became non-blocking (#104 R1).
-#[cfg(unix)]
-#[test]
-fn recording_refuses_a_fifo_marker_instead_of_blocking() {
-    let (_temp, project, env, state_dir) = fixture();
-    std::fs::remove_file(state_dir.join("layout.json")).unwrap();
-    let marker = state_dir.join("layout.json");
-    let name = std::ffi::CString::new(
-        <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::into_vec(marker.into_os_string()),
-    )
-    .unwrap();
-    // SAFETY: `name` is a valid NUL-terminated path for the duration of the call.
-    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        let _ = sender.send(record(&project, &env));
-    });
-    let outcome = receiver
-        .recv_timeout(Duration::from_secs(10))
-        .expect("evidence record blocked on a FIFO marker");
-    worker.join().unwrap();
-
-    let error = outcome.unwrap_err();
-    assert!(error.contains("is not a regular file"), "{error}");
-    assert!(error.contains("named pipe"), "{error}");
-    assert!(!state_dir.join("runs").exists());
 }

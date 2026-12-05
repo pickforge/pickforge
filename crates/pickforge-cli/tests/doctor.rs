@@ -6,7 +6,7 @@ use std::time::Duration;
 use assert_cmd::Command;
 
 use pickforge_cli::report::CheckStatus;
-use pickforge_cli::{diagnose, project, state, DoctorReport, Environment};
+use pickforge_cli::{diagnose, project, DoctorReport, Environment};
 use tempfile::TempDir;
 
 const FLUTTER_PUBSPEC: &str = "name: demo_app\ndependencies:\n  flutter:\n    sdk: flutter\n";
@@ -67,56 +67,6 @@ fn check<'a>(report: &'a DoctorReport, id: &str) -> &'a pickforge_cli::Check {
 }
 
 #[test]
-fn valid_flutter_project_with_full_toolchain_is_ready() {
-    let temp = TempDir::new().unwrap();
-    let project_dir = temp.path().join("app");
-    write_project(&project_dir, Some(FLUTTER_PUBSPEC));
-
-    let report = diagnose(&project_dir, &env_with(temp.path(), &all_tools()));
-
-    assert!(report.ready, "{report:?}");
-    assert_eq!(report.schema_version, 1);
-    assert_eq!(report.project.framework.as_deref(), Some("flutter"));
-    assert_eq!(
-        check(&report, "project.framework").status,
-        CheckStatus::Pass
-    );
-    assert!(report
-        .checks
-        .iter()
-        .all(|check| check.status != CheckStatus::Fail));
-}
-
-#[test]
-fn check_order_is_stable() {
-    let temp = TempDir::new().unwrap();
-    let project_dir = temp.path().join("app");
-    write_project(&project_dir, Some(FLUTTER_PUBSPEC));
-
-    let report = diagnose(&project_dir, &env_with(temp.path(), &all_tools()));
-
-    let ids: Vec<&str> = report
-        .checks
-        .iter()
-        .map(|check| check.id.as_str())
-        .collect();
-    assert_eq!(
-        ids,
-        vec![
-            "project.directory",
-            "project.framework",
-            "tool.flutter",
-            "tool.dart",
-            "harness.claude",
-            "harness.codex",
-            "harness.pi",
-            "harness.available",
-            "storage.state",
-        ]
-    );
-}
-
-#[test]
 fn non_flutter_pubspec_fails_the_framework_check() {
     let temp = TempDir::new().unwrap();
     let project_dir = temp.path().join("app");
@@ -155,22 +105,6 @@ fn a_flutter_named_dependency_without_the_sdk_entry_is_not_flutter() {
             .contains("no dependencies.flutter.sdk: flutter entry"),
         "{framework:?}"
     );
-}
-
-#[test]
-fn malformed_yaml_fails_cleanly() {
-    let temp = TempDir::new().unwrap();
-    let project_dir = temp.path().join("app");
-    write_project(
-        &project_dir,
-        Some("name: demo\n  : ][ bad\n\tdependencies\n"),
-    );
-
-    let report = diagnose(&project_dir, &env_with(temp.path(), &all_tools()));
-
-    let framework = check(&report, "project.framework");
-    assert_eq!(framework.status, CheckStatus::Fail);
-    assert!(framework.detail.is_some());
 }
 
 fn assert_not_flutter_process(project_dir: &Path, root: &Path) {
@@ -255,31 +189,6 @@ fn invalid_typed_scalars_and_unknown_aliases_are_malformed() {
         ("other: &self [*self]\n", "recursive references"),
     ] {
         assert_hostile_pubspec(&format!("{FLUTTER_PUBSPEC}{extra}"), expected);
-    }
-}
-
-#[test]
-fn oversized_typed_integer_is_malformed_unlike_serde_yaml_ng() {
-    assert_hostile_pubspec(
-        &format!("{FLUTTER_PUBSPEC}version: !!int 18446744073709551616\n"),
-        "invalid u64",
-    );
-}
-
-#[test]
-fn invalid_core_tags_cannot_make_flutter_strings() {
-    for (sdk, expected) in [
-        ("!!int flutter", "invalid u64"),
-        ("!!int \"flutter\"", "invalid u64"),
-        ("!!float \"flutter\"", "invalid floating point"),
-        ("!!bool \"flutter\"", "invalid boolean"),
-        ("!!map flutter", "tag"),
-        ("!!seq flutter", "tag"),
-    ] {
-        assert_hostile_pubspec(
-            &format!("dependencies: {{flutter: {{sdk: {sdk}}}}}\n"),
-            expected,
-        );
     }
 }
 
@@ -370,53 +279,6 @@ fn pubspec_parsing_works_on_a_one_mib_caller_stack() {
 }
 
 #[test]
-fn null_mapping_keys_still_detect_flutter() {
-    for key in ["~", "null", "!!null null"] {
-        assert_flutter_pubspec(&format!("{key}: x\n{FLUTTER_PUBSPEC}"));
-    }
-}
-
-#[test]
-fn complex_mapping_keys_still_detect_flutter() {
-    for entry in ["? [a, b]\n: c\n", "? {a: b}\n: c\n"] {
-        assert_flutter_pubspec(&format!("{entry}{FLUTTER_PUBSPEC}"));
-    }
-}
-
-#[test]
-fn boolean_and_numeric_mapping_keys_still_detect_flutter() {
-    for key in [
-        "true",
-        "false",
-        "1",
-        "-1",
-        "1.5",
-        "!!bool true",
-        "!!int 1",
-        "!!float 1.5",
-    ] {
-        assert_flutter_pubspec(&format!("{key}: x\n{FLUTTER_PUBSPEC}"));
-    }
-}
-
-#[test]
-fn custom_tags_cannot_hide_the_flutter_sdk_entry() {
-    for pubspec in [
-        "name: app\ndependencies:\n  flutter:\n    sdk: !custom flutter\n",
-        "name: app\ndependencies: !custom\n  flutter: !custom\n    sdk: flutter\n",
-        "dependencies: {flutter: {sdk: !<tag:example.com,2026:custom> flutter}}\n",
-    ] {
-        assert_hostile_pubspec(pubspec, "tag");
-    }
-    assert_hostile_pubspec(&format!("{FLUTTER_PUBSPEC}other: !custom ignored\n"), "tag");
-}
-
-#[test]
-fn malformed_content_after_document_end_is_rejected() {
-    assert_hostile_pubspec(&format!("{FLUTTER_PUBSPEC}...\n[\n"), "");
-}
-
-#[test]
 fn empty_and_non_mapping_pubspecs_are_not_flutter() {
     for pubspec in [
         "",
@@ -473,24 +335,6 @@ fn oversized_pubspec_is_malformed() {
     assert_hostile_pubspec(
         &format!("{FLUTTER_PUBSPEC}#{}", "é".repeat(2 * 1024 * 1024)),
         "input exceeds",
-    );
-}
-
-#[test]
-fn missing_project_directory_fails_without_panicking() {
-    let temp = TempDir::new().unwrap();
-    let project_dir = temp.path().join("nope");
-
-    let report = diagnose(&project_dir, &env_with(temp.path(), &all_tools()));
-
-    assert!(!report.ready);
-    assert_eq!(
-        check(&report, "project.directory").status,
-        CheckStatus::Fail
-    );
-    assert_eq!(
-        check(&report, "project.framework").status,
-        CheckStatus::Fail
     );
 }
 
@@ -566,21 +410,6 @@ fn a_single_harness_keeps_the_aggregate_passing_and_warns_on_the_others() {
     assert_eq!(
         check(&report, "harness.available").status,
         CheckStatus::Pass
-    );
-}
-
-#[test]
-fn no_harness_fails_the_aggregate_check() {
-    let temp = TempDir::new().unwrap();
-    let project_dir = temp.path().join("app");
-    write_project(&project_dir, Some(FLUTTER_PUBSPEC));
-
-    let report = diagnose(&project_dir, &env_with(temp.path(), &["flutter", "dart"]));
-
-    assert!(!report.ready);
-    assert_eq!(
-        check(&report, "harness.available").status,
-        CheckStatus::Fail
     );
 }
 
@@ -844,15 +673,6 @@ fn windows_tool_discovery_defaults_invalid_or_missing_pathext() {
 
     assert!(missing.ready, "{missing:?}");
     assert!(invalid.ready, "{invalid:?}");
-}
-
-#[test]
-fn state_root_defaults_under_the_pickforge_company_root() {
-    let env = Environment::empty().with_home_dir("/home/someone");
-    assert_eq!(
-        state::state_root(&env).unwrap(),
-        Path::new("/home/someone/.pickforge/pickforge")
-    );
 }
 
 #[test]

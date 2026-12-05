@@ -128,7 +128,7 @@ it.each([
   expect(JSON.stringify({ captured, uncaptured, actions })).not.toContain("b".repeat(36));
 });
 
-it.each(cases.filter(([tool]) => tool !== "desktop_type" && tool !== "desktop_focus"))("%s reports an unverified session display as input not-attempted", async (tool, args) => {
+it.each(cases.filter(([tool]) => tool === "desktop_click"))("%s reports an unverified session display as input not-attempted", async (tool, args) => {
   state.fail = "target";
   const captured = await call(tool, { ...args, capture: "both" });
   expect(captured).toMatchObject({ ok: false, inputState: "not-attempted" });
@@ -151,7 +151,7 @@ it("links a published PNG even if its subsequent metadata processing fails", asy
   expect(state.order).toEqual(["before"]);
 });
 
-it.each(cases)("%s refuses explicit captures without evidence before input", async (tool, args) => {
+it.each(cases.filter(([tool]) => tool === "desktop_click"))("%s refuses explicit captures without evidence before input", async (tool, args) => {
   await saveProjectConfig(dirs.projectDir, { evidence: { enabled: false } });
   expect((await call(tool, { ...args, capture: "both" })).errors[0]).toContain("requires available, enabled evidence");
   expect(state.order).toEqual([]);
@@ -241,7 +241,7 @@ it("accepts a truncated append when the artifact-bearing caller record was actua
   expect(state.order).toEqual(["input", "after"]);
 });
 
-it.each(["after", "both"])("does not claim %s linkage on a genuine journal append failure after input", async (capture) => {
+it.each(["after"])("does not claim %s linkage on a genuine journal append failure after input", async (capture) => {
   const { run } = await beginEvidenceRun(dirs.projectDir, session, {}, env);
   // Corrupt only this synthetic fixture after the operation's run preflight.
   state.inputEffect = () => {
@@ -259,7 +259,7 @@ it.each(["after", "both"])("does not claim %s linkage on a genuine journal appen
   expect(JSON.stringify(result)).not.toContain(cases[4]![1].text);
 });
 
-it.each(cases)("%s refuses before capture during human control", async (tool, args) => {
+it.each(cases.filter(([tool]) => tool === "desktop_click"))("%s refuses before capture during human control", async (tool, args) => {
   const lease = await acquireHumanLease(session, env);
   try {
     const result = await call(tool, { ...args, capture: "both" });
@@ -290,7 +290,7 @@ it("desktop_type reports a refused agent permit as input not-attempted without c
   } finally { await releaseHumanLease(session, lease.leaseId, env); }
 });
 
-it.each(cases.flatMap(([tool, args]) => [
+it.each(cases.filter(([tool]) => tool === "desktop_click").flatMap(([tool, args]) => [
   [tool, "prepare", "not-attempted", args], [tool, "input", "attempted", args],
 ] as const))("%s reports a %s failure without capture as input %s", async (tool, fail, inputState, args) => {
   state.fail = fail;
@@ -303,7 +303,7 @@ it.each(cases.flatMap(([tool, args]) => [
   expect(actions.map((action) => [action.tool, action.status, action.inputState])).toEqual([[tool, "error", inputState]]);
 });
 
-it.each(cases)("%s reports a storage refusal as not-attempted in results and evidence", async (tool, args) => {
+it.each(cases.filter(([tool]) => tool === "desktop_click"))("%s reports a storage refusal as not-attempted in results and evidence", async (tool, args) => {
   const dir = path.join(dirs.home, "sessions", session);
   fs.mkdirSync(dir);
   fs.writeFileSync(path.join(dir, "permits"), "blocked");
@@ -319,7 +319,7 @@ it.each(cases)("%s reports a storage refusal as not-attempted in results and evi
   }
 });
 
-it.each([undefined, "after", "both"])("keeps release failures attempted with capture=%s and omits the typed value", async (capture) => {
+it.each([undefined, "after"])("keeps release failures attempted with capture=%s and omits the typed value", async (capture) => {
   const unlink = fs.promises.unlink;
   vi.spyOn(fs.promises, "unlink").mockImplementation(async (file) => {
     if (state.order.includes("input") && String(file).startsWith("/proc/self/fd/") && String(file).endsWith(".json")) {

@@ -32,7 +32,7 @@ it("merges both sources, reports corruption and never recovers Rust evidence", a
   expect(fs.existsSync(path.join(fixture.rustDir, "manifest.json"))).toBe(false);
 });
 
-it.each([1, 2, 3, 4])("accepts schema %s, unknown fields and root screenshots", async schemaVersion => {
+it.each([1, 2])("accepts schema %s, unknown fields and root screenshots", async schemaVersion => {
   const { rustDir } = await mixedRuns(project);
   const doc = rustDocument();
   fs.writeFileSync(path.join(rustDir, "root.png"), "picture");

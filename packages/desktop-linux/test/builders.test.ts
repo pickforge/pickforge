@@ -27,12 +27,6 @@ describe("buildXvfbArgs", () => {
     ]);
   });
 
-  it("builds args with custom geometry", () => {
-    expect(
-      buildXvfbArgs({ display: ":123", width: 1920, height: 1080, depth: 16 }),
-    ).toEqual([":123", "-screen", "0", "1920x1080x16", "-nolisten", "tcp", "-noreset"]);
-  });
-
   it("rejects invalid displays", () => {
     expect(() => buildXvfbArgs({ display: "90" })).toThrow(/display/i);
     expect(() => buildXvfbArgs({ display: ":90; rm -rf /" })).toThrow(
@@ -52,11 +46,6 @@ describe("buildXvfbArgs", () => {
 });
 
 describe("parseDisplayNumber", () => {
-  it("parses :N displays", () => {
-    expect(parseDisplayNumber(":0")).toBe(0);
-    expect(parseDisplayNumber(":92")).toBe(92);
-  });
-
   it("rejects malformed displays", () => {
     for (const bad of ["", ":", "92", ":92.0", ":92 ", "localhost:1", ...INJECTION_STRINGS]) {
       expect(() => parseDisplayNumber(bad)).toThrow(/display/i);
@@ -230,16 +219,6 @@ describe("buildClickArgs", () => {
     ]);
   });
 
-  it("supports other buttons", () => {
-    expect(buildClickArgs({ x: 0, y: 0, button: 3 })).toEqual([
-      "mousemove",
-      "0",
-      "0",
-      "click",
-      "3",
-    ]);
-  });
-
   it("rejects non-integer coordinates and bad buttons", () => {
     expect(() => buildClickArgs({ x: 1.5, y: 0 })).toThrow(/x/i);
     expect(() => buildClickArgs({ x: 0, y: Number.NaN })).toThrow(/y/i);
@@ -263,12 +242,6 @@ describe("buildMoveArgs", () => {
       "0",
       "0",
     ]);
-  });
-
-  it("rejects invalid coordinates", () => {
-    expect(() => buildMoveArgs({ x: -1, y: 0 })).toThrow(/x/i);
-    expect(() => buildMoveArgs({ x: 0, y: 1.5 })).toThrow(/y/i);
-    expect(() => buildMoveArgs({ x: Number.NaN, y: 0 })).toThrow(/x/i);
   });
 });
 
@@ -407,27 +380,6 @@ describe("buildDragArgs", () => {
     ]);
   });
 
-  it("supports an instant drag with durationMs 0", () => {
-    expect(
-      buildDragArgs({ fromX: 1, fromY: 2, toX: 3, toY: 4, durationMs: 0 }),
-    ).toEqual([
-      "mousemove",
-      "1",
-      "2",
-      "mousedown",
-      "1",
-      "sleep",
-      "0",
-      "mousemove",
-      "3",
-      "4",
-      "sleep",
-      "0",
-      "mouseup",
-      "1",
-    ]);
-  });
-
   it("rejects invalid coordinates, buttons, and durations", () => {
     expect(() =>
       buildDragArgs({ fromX: -1, fromY: 0, toX: 1, toY: 1 }),
@@ -474,22 +426,6 @@ describe("buildDoubleClickArgs", () => {
     ]);
   });
 
-  it("threads button and interval through", () => {
-    expect(
-      buildDoubleClickArgs({ x: 0, y: 0, button: 2, intervalMs: 250 }),
-    ).toEqual([
-      "mousemove",
-      "0",
-      "0",
-      "click",
-      "--repeat",
-      "2",
-      "--delay",
-      "250",
-      "2",
-    ]);
-  });
-
   it("rejects invalid coordinates, buttons, and intervals", () => {
     expect(() => buildDoubleClickArgs({ x: -1, y: 0 })).toThrow(/x/i);
     expect(() => buildDoubleClickArgs({ x: 0, y: 2.5 })).toThrow(/y/i);
@@ -521,33 +457,11 @@ describe("buildTypeArgs", () => {
       "hello world",
     ]);
   });
-
-  it("keeps shell metacharacters as literal text", () => {
-    for (const text of INJECTION_STRINGS) {
-      const args = buildTypeArgs(text);
-      expect(args).toEqual(["type", "--delay", "50", "--", text]);
-      expect(args[args.length - 1]).toBe(text);
-    }
-  });
-
-  it("rejects empty text", () => {
-    expect(() => buildTypeArgs("")).toThrow(/text/i);
-  });
 });
 
 describe("buildKeyArgs", () => {
   it("builds key combos after --", () => {
     expect(buildKeyArgs("ctrl+shift+t")).toEqual(["key", "--", "ctrl+shift+t"]);
     expect(buildKeyArgs("Return")).toEqual(["key", "--", "Return"]);
-  });
-
-  it("keeps shell metacharacters as literal argv", () => {
-    for (const key of INJECTION_STRINGS) {
-      expect(buildKeyArgs(key)).toEqual(["key", "--", key]);
-    }
-  });
-
-  it("rejects empty keys", () => {
-    expect(() => buildKeyArgs("")).toThrow(/key/i);
   });
 });

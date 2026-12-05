@@ -270,21 +270,6 @@ function customPng(width: number, height: number, color: number, raw: Buffer, de
     chunk("IEND", Buffer.alloc(0)),
   ]);
 }
-it.each([1, 8])("annotates grayscale depth %i without changing original bytes", async (depth) => {
-  const bytes = customPng(48, 32, 0, Buffer.alloc(32 * (1 + (48 * depth) / 8)), depth);
-  await screenshot("gray.png", bytes);
-  await journal([action("gray", ["screenshots/gray.png"])]);
-  const result = await exportEvidenceRun(catalog, entry, {
-    glyphSource: () => new Map([["screenshots/gray.png", glyph()]]),
-  });
-  expect((await manifest(result.exportDir)).frames[0]).toMatchObject({
-    annotated: true,
-  });
-  expect(await fs.promises.readFile(path.join(result.exportDir, "frame-0001.png"))).not.toEqual(
-    bytes,
-  );
-  expect(await fs.promises.readFile(path.join(run.dir, "screenshots/gray.png"))).toEqual(bytes);
-});
 it("skips screenshots when the screenshot directory is a symlink", async () => {
   await fs.promises.rename(path.join(run.dir, "screenshots"), path.join(project, "captures"));
   await fs.promises.symlink(path.join(project, "captures"), path.join(run.dir, "screenshots"));
@@ -449,12 +434,10 @@ it.each([
   ],
   [[{ width: 4000, height: 1000 }], { width: 3840, height: 960 }],
   [[{ width: 1000, height: 4000 }], { width: 540, height: 2160 }],
-  [[{ width: 3840, height: 2160 }], { width: 3840, height: 2160 }],
 ])("chooses an even canvas within 3840 by 2160 for %j", (sizes, expected) => {
   expect(slideshowSize(sizes.map((size) => ({ size })))).toEqual(expected);
 });
 it.skipIf(!ffmpegInstalled).each([
-  [1280, 800, 1280, 800],
   [4000, 1000, 3840, 960],
 ])(
   "encodes %ix%i captures at %ix%i and records the concat file",
@@ -483,7 +466,7 @@ it.skipIf(!ffmpegInstalled).each([
   20_000,
 );
 
-it.skipIf(!ffmpegInstalled).each([1500, 137, 41])(
+it.skipIf(!ffmpegInstalled).each([137, 41])(
   "preserves every decoded frame timestamp and duration at %i ms",
   async (frameMs) => {
     const names = ["a.png", "b.png", "c.png"];

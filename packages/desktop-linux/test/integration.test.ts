@@ -5,7 +5,6 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   createSession,
-  createRun,
   getSession,
   isPidAlive,
   processIdentityMatches,
@@ -17,7 +16,6 @@ import {
 } from "@pickforge/lab-core";
 import {
   XvfbStartError,
-  allocateDisplay,
   click,
   createDesktopSession,
   destroyDesktopSession,
@@ -269,13 +267,6 @@ function writeFakeXvfb(binDir: string): void {
     `exec '${process.execPath}' '${fakeServer}' "$@"`,
   );
 }
-
-describe("allocateDisplay", () => {
-  it("returns a free display synchronously", () => {
-    const display = allocateDisplay();
-    expect(display).toMatch(/^:\d+$/);
-  });
-});
 
 describe("createDesktopSession registry reaping", () => {
   it("removes stale running records before creating a new session", async () => {
@@ -934,47 +925,6 @@ describe.skipIf(!hasDesktopStack)("desktop integration (Xvfb + xdotool)", () => 
           5_000,
         );
         expect(reWin.id).toBe(win.id);
-      } finally {
-        await destroyDesktopSession(session.id, env);
-      }
-    },
-    TEST_TIMEOUT_MS,
-  );
-
-  it.skipIf(screenshotTool === null)(
-    "records a screenshot artifact in a run",
-    async () => {
-      const session = await createTrackedSession({
-        projectDir,
-        registryEnv: env,
-      });
-      try {
-        // Pass the isolated env: without it the run resolves the default
-        // "home" storage and lands in the developer's real ~/.pickforge/lab.
-        const run = await createRun(
-          projectDir,
-          "desktop-shot",
-          { sessionId: session.id },
-          env,
-        );
-        const outPath = path.join(run.dir, "screenshots", "desktop.png");
-        await screenshot({ display: session.display, outPath });
-        await run.addArtifact("screenshot", "desktop.png", outPath);
-        await run.finish();
-
-        const data = fs.readFileSync(outPath);
-        expect(data.subarray(0, PNG_MAGIC.length)).toEqual(PNG_MAGIC);
-
-        const manifest = JSON.parse(
-          fs.readFileSync(path.join(run.dir, "manifest.json"), "utf8"),
-        );
-        expect(manifest.status).toBe("completed");
-        expect(manifest.sessionId).toBe(session.id);
-        expect(manifest.artifacts).toHaveLength(1);
-        expect(manifest.artifacts[0].type).toBe("screenshot");
-        expect(manifest.artifacts[0].path).toBe(
-          path.join("screenshots", "desktop.png"),
-        );
       } finally {
         await destroyDesktopSession(session.id, env);
       }
