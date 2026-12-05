@@ -8,7 +8,12 @@ floor="$1"
 shift
 status=0
 for binary in "$@"; do
-  needed="$(objdump -T "$binary" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1 || true)"
+  if ! symbols="$(objdump -T "$binary")"; then
+    echo "error: objdump cannot read $binary" >&2
+    status=1
+    continue
+  fi
+  needed="$(printf '%s\n' "$symbols" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1 || true)"
   needed="${needed#GLIBC_}"
   if [ -z "$needed" ]; then
     echo "error: $binary has no versioned glibc symbol to check" >&2
