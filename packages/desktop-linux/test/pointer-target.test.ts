@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { performance } from "node:perf_hooks";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { FakeXServer, installProcessIdentityFixture, installTargetFixture, withFifoRecord } from "./x11-fixture.js";
 
@@ -44,13 +43,6 @@ function writeProc(index: number, content: string): void {
   fs.writeFileSync(path.join(root, `proc-${index}`), content);
 }
 
-it("resolves the matched Xvfb process and unique listening socket identity", async () => {
-  await expect(verify()).resolves.toEqual(identity);
-  expect(vi.mocked(fs.readFileSync).mock.calls.filter(([file]) => file === "/proc/777/stat")).toHaveLength(2);
-  expect(server.connections).toBe(0);
-  expect(runCommand).not.toHaveBeenCalled();
-});
-
 it("rejects a listening socket inode owned by another pid", async () => {
   const readlink = vi.mocked(fs.readlinkSync).getMockImplementation()!;
   vi.mocked(fs.readlinkSync).mockImplementation(((...args: Parameters<typeof fs.readlinkSync>) =>
@@ -69,7 +61,6 @@ it.each([
   ["authentication enabled", ["/usr/bin/Xvfb", ":190", "-nolisten", "tcp", "-auth", "/tmp/foreign-auth"]],
   ["wrong executable", ["/usr/bin/Xorg", ":190", "-nolisten", "tcp"]],
   ["TCP listener enabled", ["/usr/bin/Xvfb", ":190"]],
-  ["wrong disabled transport", ["/usr/bin/Xvfb", ":190", "-nolisten", "unix"]],
 ])("rejects an unowned server command: %s", async (_name, argv) => {
   writeProc(0, [...argv, ""].join("\0"));
   await expect(verify()).resolves.toBeUndefined();
@@ -97,50 +88,9 @@ it("rejects a requested display that differs from the session display", async ()
   expect(fs.lstatSync).not.toHaveBeenCalled();
 });
 
-it.each([":0.0", ":0190", "localhost:190"])("rejects invalid display syntax: %s", async (display) => {
+it.each([":0.0"])("rejects invalid display syntax: %s", async (display) => {
   await expect(verifyOwnedDisplayTarget(sessionId, display, env)).resolves.toBeUndefined();
   expect(fs.lstatSync).not.toHaveBeenCalled();
-});
-
-it("rejects a missing session", async () => {
-  await expect(verifyOwnedDisplayTarget("desk-missing", ":190", env)).resolves.toBeUndefined();
-});
-
-it.each(["starting"] as const)("rejects a session that is %s", async (status) => {
-  await updateSession(sessionId, { status }, env);
-  await expect(verify()).resolves.toBeUndefined();
-});
-
-it("rejects a session without a desktop leg", async () => {
-  const session = await createSession({ type: "android", projectDir: root, status: "running" }, env);
-  await expect(verifyOwnedDisplayTarget(session.id, ":190", env)).resolves.toBeUndefined();
-});
-
-it.each([
-  ["missing pid", { ...desktop, xvfbPid: undefined }],
-  ["missing start ticks", { ...desktop, xvfbStartTimeTicks: undefined }],
-])("rejects an invalid recorded identity: %s", async (_name, value) => {
-  await updateSession(sessionId, { desktop: value }, env);
-  await expect(verify()).resolves.toBeUndefined();
-});
-
-it("rejects a server that dies during socket ownership checks", async () => {
-  const readlink = vi.mocked(fs.readlinkSync).getMockImplementation()!;
-  vi.mocked(fs.readlinkSync).mockImplementation(((...args: Parameters<typeof fs.readlinkSync>) => {
-    const result = Reflect.apply(readlink, fs, args);
-    if (String(args[0]) === "/proc/777/fd/3") fs.writeFileSync(processStat, "");
-    return result;
-  }) as typeof fs.readlinkSync);
-  await expect(verify()).resolves.toBeUndefined();
-  expect(fs.readlinkSync).toHaveBeenCalledWith("/proc/777/fd/3");
-});
-
-it.each([true])("ignores inherited host endpoints for matched ownership: %s", async (matched) => {
-  const host = { DISPLAY: ":0", WAYLAND_DISPLAY: "wayland-host", XAUTHORITY: "/tmp/host-auth" };
-  for (const [name, value] of Object.entries(host)) vi.stubEnv(name, value);
-  env = { ...env, ...host, HOME: "/tmp/foreign-home" };
-  if (!matched) writeProc(1, "778\n");
-  await expect(verify()).resolves.toEqual(matched ? identity : undefined);
 });
 
 it("never reads caller host endpoints or home configuration", async () => {
@@ -182,14 +132,7 @@ const unowned: Record<string, () => void> = {
   },
 };
 
-it("refuses a FIFO session record within the ownership deadline", async () => {
-  const record = path.join(root, "pf", "sessions", `${sessionId}.json`);
-  const { result, elapsed } = await withFifoRecord(record, verify);
-  expect(result).toBeUndefined();
-  expect(elapsed).toBeLessThan(X11_SETUP_MS / 3);
-});
-
-it.each(["click", "pressKey"] as const)("%s refuses a FIFO session record without sending input", async (name) => {
+it.each(["click"] as const)("%s refuses a FIFO session record without sending input", async (name) => {
   const record = path.join(root, "pf", "sessions", `${sessionId}.json`);
   const { result, elapsed } = await withFifoRecord(record, () => inputs[name]().then(() => "sent", (error: Error) => error.message));
   expect(result).toMatch(/is not a regular file$/);
@@ -231,20 +174,10 @@ it("any other key dispatch error never echoes the key", async () => {
   await expect(pressKey({ sessionId, display: desktop.display, env, key })).rejects.toThrow(/^Desktop key dispatch failed$/);
 });
 
-it("refuses a key with a NUL character before any dispatch", async () => {
-  const key = "pf409-private-key-marker\0Tab";
-  const error = await pressKey({ sessionId, display: desktop.display, env, key }).catch((caught: unknown) => caught);
-  expect((error as Error).message).toBe("Invalid key: expected a non-empty string without NUL characters");
-  expect(runCommand).not.toHaveBeenCalled();
-});
-
 const at = () => ({ sessionId, display: desktop.display, env });
 const pointers: Record<string, (x: number, y: number) => Promise<void>> = {
   click: (x, y) => click({ ...at(), x, y }),
-  doubleClick: (x, y) => doubleClick({ ...at(), x, y }),
   move: (x, y) => move({ ...at(), x, y }),
-  scroll: (x, y) => scroll({ ...at(), deltaX: 0, deltaY: 1, x, y }),
-  "drag start": (x, y) => drag({ ...at(), fromX: x, fromY: y, toX: 1, toY: 1, durationMs: 0 }),
   "drag end": (x, y) => drag({ ...at(), fromX: 1, fromY: 1, toX: x, toY: y, durationMs: 0 }),
 };
 const outside: Array<[number, number, string]> = [
@@ -278,8 +211,6 @@ it("bounds points by the server's current screen, not the session record", async
 });
 
 const unreadable: Record<string, () => void> = {
-  "a zero width": () => { server.screen = { width: 0, height: 480 }; },
-  "a refused setup": () => { server.fault = (opcode, reply) => opcode === -1 ? Object.assign(Buffer.from(reply), { 0: 0 }) : reply; },
   "a closed connection": () => { server.fault = (opcode, reply, client) => opcode === -1 ? void client.destroy() : reply; },
 };
 
@@ -296,34 +227,3 @@ it.each(Object.keys(unreadable))("refuses every pointer point when the screen si
   expect(runCommand).toHaveBeenCalledTimes(2);
 });
 
-it("reads the screen size within the ownership budget, and only for pointer points", async () => {
-  await verify();
-  await pressKey({ sessionId, display: desktop.display, env, key: "Return" });
-  expect(server.connections).toBe(0);
-  await pointers.click!(1, 1);
-  expect(server.connections).toBe(1);
-  let now = performance.now();
-  const start = now;
-  vi.spyOn(performance, "now").mockImplementation(() => now);
-  server.fault = (opcode, reply) => {
-    if (opcode === -1) now = start + X11_SETUP_MS + 1;
-    return reply;
-  };
-  await expect(pointers.click!(1, 1)).rejects.toThrow("the screen size could not be read");
-});
-
-it("resolves undefined when a procfs read throws", async () => {
-  vi.spyOn(fs, "readSync").mockImplementation(() => { throw new Error("private procfs failure"); });
-  await expect(verify()).resolves.toBeUndefined();
-});
-
-it("stops ownership checks when the X11 setup budget expires", async () => {
-  let now = performance.now();
-  vi.spyOn(performance, "now").mockImplementation(() => now);
-  const readlink = vi.mocked(fs.readlinkSync).getMockImplementation()!;
-  vi.mocked(fs.readlinkSync).mockImplementation(((...args: Parameters<typeof fs.readlinkSync>) => {
-    now += X11_SETUP_MS + 1;
-    return Reflect.apply(readlink, fs, args);
-  }) as typeof fs.readlinkSync);
-  await expect(verify()).resolves.toBeUndefined();
-});

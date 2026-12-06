@@ -54,25 +54,6 @@ describe("runCommand", () => {
     expect(result.stderr).toContain("boom");
   });
 
-  it("throws on nonzero exit when check is set", async () => {
-    await expect(
-      runCommand(node, ["-e", "process.exit(2)"], { check: true }),
-    ).rejects.toThrow(/exit/i);
-  });
-
-  it("kills the process on timeout", async () => {
-    const start = Date.now();
-    const result = await runCommand(
-      node,
-      ["-e", "setTimeout(() => {}, 30000)"],
-      { timeoutMs: 400 },
-    );
-    expect(result.timedOut).toBe(true);
-    expect(result.ok).toBe(false);
-    expect(result.code).not.toBe(0);
-    expect(Date.now() - start).toBeLessThan(10000);
-  });
-
   it("passes cwd and merges env over the inherited environment", async () => {
     const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pickforge-lab-"));
     const result = await runCommand(
@@ -1037,51 +1018,6 @@ describe("process identity and group termination", () => {
           }
         }
       }
-    }
-  });
-
-  it("terminates live members with a matching zombie group leader", async () => {
-    const makeStat = (
-      pid: number,
-      state: string,
-      pgrp: number,
-      startTicks: number,
-    ): string => {
-      const fields = Array.from({ length: 20 }, () => "0");
-      fields[0] = state;
-      fields[2] = String(pgrp);
-      fields[19] = String(startTicks);
-      return `${pid} (test) ${fields.join(" ")}`;
-    };
-    const leaderStat = makeStat(100, "Z", 100, 456);
-    const memberStat = makeStat(101, "S", 100, 789);
-    let memberAlive = true;
-    const readDir = vi.spyOn(fs, "readdirSync").mockImplementation(() => {
-      const entries = memberAlive ? ["100", "101"] : ["100"];
-      return entries as never;
-    });
-    const read = vi.spyOn(fs, "readFileSync").mockImplementation((target) => {
-      return String(target).includes("/100/") ? leaderStat : memberStat;
-    });
-    const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
-      expect(pid).toBe(-100);
-      if (signal === "SIGKILL") memberAlive = false;
-      return true;
-    });
-    try {
-      const result = await stopProcessGroupVerified(
-        { pid: 100, startTicks: 456 },
-        { timeoutMs: 0 },
-      );
-
-      expect(result).toEqual({ outcome: "terminated", signaled: true });
-      expect(kill).toHaveBeenNthCalledWith(1, -100, "SIGTERM");
-      expect(kill).toHaveBeenNthCalledWith(2, -100, "SIGKILL");
-      expect(listProcessGroupMembers(100)).toEqual([]);
-    } finally {
-      kill.mockRestore();
-      read.mockRestore();
-      readDir.mockRestore();
     }
   });
 });

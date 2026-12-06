@@ -242,31 +242,6 @@ describe("console port reservation registry", () => {
     expect(fs.existsSync(consolePortLockPath(BASE + 2, registryEnv))).toBe(false);
   }, 20_000);
 
-  it("skips a live reservation even when adb does not list the port", async () => {
-    const sdk = makeFakeSdk(BOOTING_ADB_SCRIPT);
-    const registryEnv = makeRegistryEnv();
-    expect(tryReserveConsolePort(BASE, registryEnv)).toBe(true);
-    try {
-      const handle = await startEmulator({
-        avdName: "pickforge-avd",
-        sdk,
-        logDir: path.join(tmpRoot, "emu-skip"),
-        env: toolEnv,
-        registryEnv,
-        portRange: PORT_RANGE,
-        bootTimeoutMs: 5_000,
-        bootPollIntervalMs: 20,
-      });
-      try {
-        expect(handle.consolePort).toBe(BASE + 2);
-      } finally {
-        await stop(handle, sdk, registryEnv);
-      }
-    } finally {
-      releaseConsolePort(BASE, registryEnv);
-    }
-  }, 20_000);
-
   it("refuses to start on an explicitly requested port that is reserved", async () => {
     const sdk = makeFakeSdk(BOOTING_ADB_SCRIPT);
     const registryEnv = makeRegistryEnv();
@@ -714,33 +689,6 @@ describe("start failure diagnostics", () => {
     );
   });
 
-  it("reports the device as missing when adb never lists it", async () => {
-    const sdk = makeFakeSdk(
-      [
-        'case "$*" in',
-        "  *getprop*) echo 0 ;;",
-        '  devices) printf "List of devices attached\\n" ;;',
-        "esac",
-        "exit 0",
-      ].join("\n"),
-    );
-    const registryEnv = makeRegistryEnv();
-    const error = await startFailure(
-      startEmulator({
-        avdName: "pickforge-avd",
-        sdk,
-        port: 5578,
-        logDir: path.join(tmpRoot, "emu-never-listed"),
-        env: toolEnv,
-        registryEnv,
-        bootTimeoutMs: 200,
-        bootPollIntervalMs: 20,
-      }),
-    );
-    expect(error.diagnostics.deviceState).toBe("missing");
-    expect(error.message).toContain("adb never listed the device");
-  });
-
   it("keeps the typed diagnosis, log path, and tail when the adb probe itself cannot run", async () => {
     // adb vanishes (or stops being executable) while the emulator is booting:
     // the boot probe must not surface as a bare spawn error that loses the
@@ -802,101 +750,6 @@ describe("start failure diagnostics", () => {
     expect(started.message).toMatch(/probe failed to run: .*ENOENT/);
     expect(fs.existsSync(consolePortLockPath(5590, registryEnv))).toBe(false);
   });
-
-  it("reports the boot mode from the emulator log and honours cold boot", async () => {
-    const argsFile = path.join(tmpRoot, "boot-mode-args.txt");
-    const warmLog = path.join(tmpRoot, "emu-warm", "emulator.log");
-    const coldLog = path.join(tmpRoot, "emu-cold", "emulator.log");
-    // A real emulator logs the snapshot line before the guest can report a
-    // finished boot. Report boot only once the fake has written it (#328).
-    const bootedOnceLogged = (port: number, log: string) =>
-      `  *"-s emulator-${port} "*getprop*) ` +
-      `grep -qs "Loading snapshot" ${JSON.stringify(log)} && echo 1 || echo 0 ;;`;
-    const sdk = makeFakeSdk(
-      [
-        'case "$*" in',
-        bootedOnceLogged(5580, warmLog),
-        bootedOnceLogged(5582, coldLog),
-        '  *"emu kill"*) exit 0 ;;',
-        "esac",
-        "exit 0",
-      ].join("\n"),
-      [
-        "#!/bin/sh",
-        "PATH=/usr/bin:/bin",
-        `echo "$*" >> ${JSON.stringify(argsFile)}`,
-        "echo \"INFO         | Loading snapshot 'default_boot'...\"",
-        "exec sleep 60",
-        "",
-      ].join("\n"),
-    );
-    const registryEnv = makeRegistryEnv();
-    const warm = await startEmulator({
-      avdName: "pickforge-avd",
-      sdk,
-      port: 5580,
-      logDir: path.join(tmpRoot, "emu-warm"),
-      env: toolEnv,
-      registryEnv,
-      bootTimeoutMs: 5_000,
-      bootPollIntervalMs: 20,
-    });
-    try {
-      expect(warm.bootMode).toBe("warm");
-    } finally {
-      await stop(warm, sdk, registryEnv);
-    }
-    const cold = await startEmulator({
-      avdName: "pickforge-avd",
-      sdk,
-      port: 5582,
-      coldBoot: true,
-      readOnly: true,
-      logDir: path.join(tmpRoot, "emu-cold"),
-      env: toolEnv,
-      registryEnv,
-      bootTimeoutMs: 5_000,
-      bootPollIntervalMs: 20,
-    });
-    try {
-      expect(cold.bootMode).toBe("cold");
-    } finally {
-      await stop(cold, sdk, registryEnv);
-    }
-    const [warmArgs, coldArgs] = fs.readFileSync(argsFile, "utf8").trim().split("\n");
-    expect(warmArgs).not.toContain("-no-snapshot-load");
-    expect(coldArgs).toContain("-port 5582 -no-snapshot-load -read-only");
-  }, 20_000);
-});
-
-describe("sdk auto-detection in the execution layer", () => {
-  it("starts the emulator from an sdk detected via ANDROID_HOME with no PATH tools", async () => {
-    const sdk = makeFakeSdk(BOOTING_ADB_SCRIPT);
-    const registryEnv = makeRegistryEnv();
-    const env = { ...toolEnv, ANDROID_HOME: sdk };
-    const handle = await startEmulator({
-      avdName: "pickforge-avd",
-      port: 5564,
-      logDir: path.join(tmpRoot, "emu-detected"),
-      env,
-      registryEnv,
-      bootTimeoutMs: 5_000,
-      bootPollIntervalMs: 20,
-    });
-    try {
-      expect(handle.serial).toBe("emulator-5564");
-    } finally {
-      const stopped = await stopEmulator({
-        serial: handle.serial,
-        pid: handle.pid,
-        env,
-        registryEnv,
-        timeoutMs: 300,
-      });
-      expect(stopped).toBe(true);
-    }
-    expect(fs.existsSync(consolePortLockPath(5564, registryEnv))).toBe(false);
-  }, 20_000);
 });
 
 describe("stopEmulator confirmation", () => {

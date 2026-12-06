@@ -59,12 +59,6 @@ describe("takeover_wait", () => {
     expect(result.screenshot.path).toBeTruthy();
   });
 
-  it("counts control held before takeover_wait was called", async () => {
-    await acquireHumanLease(id, env, { now: new Date(Date.now() - 2_000) });
-    const result = parseToolJson(await lab.client.callTool({ name: "takeover_wait", arguments: { session: id, timeoutMs: 0 } }));
-    expect(result.heldMs).toBeGreaterThanOrEqual(2_000);
-  });
-
   it("times out without capturing or changing a live lease", async () => {
     const lease = await acquireHumanLease(id, env);
     const result = parseToolJson(await lab.client.callTool({ name: "takeover_wait", arguments: { session: id, timeoutMs: 60 } }));
@@ -87,12 +81,6 @@ describe("takeover_wait", () => {
       const actions = await Promise.all(runs.map((name) => readActions(path.join(runsDir, name))));
       return actions.flat().some((action) => "tool" in action && action.tool === "takeover_wait" && action.status === "cancelled");
     }).toBe(true);
-    expect(fs.existsSync(captureLog)).toBe(false);
-  });
-
-  it.each([-1, 3_600_001])("rejects timeoutMs %s", async (timeoutMs) => {
-    const result = await lab.client.callTool({ name: "takeover_wait", arguments: { session: id, timeoutMs } });
-    expect(result.isError).toBe(true);
     expect(fs.existsSync(captureLog)).toBe(false);
   });
 

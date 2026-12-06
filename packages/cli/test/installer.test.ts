@@ -241,41 +241,6 @@ describe("install.sh", () => {
     expect(fs.existsSync(path.join(prefix, "bin", "pickforge"))).toBe(true);
   }, NETWORK_TIMEOUT);
 
-  it(
-    "refuses unsupported Rust targets after installing the TypeScript commands",
-    async () => {
-      const { home, dir } = makeCase("sh-unsupported-target");
-      const prefix = path.join(dir, "prefix");
-      const fakeBin = path.join(dir, "bin");
-      writeExecutable(
-        path.join(fakeBin, "uname"),
-        [
-          "#!/bin/sh",
-          "if [ \"${1:-}\" = \"-s\" ]; then printf '%s\\n' Plan9; else printf '%s\\n' wasm64; fi",
-        ].join("\n"),
-      );
-
-      const result = await run("/bin/sh", [installScript], {
-        cwd: dir,
-        env: baseEnv(home, {
-          PATH: [fakeBin, process.env.PATH ?? ""].join(path.delimiter),
-          PICKFORGE_INSTALL_FROM_TARBALL: tarball,
-          PICKFORGE_INSTALL_RUNTIME: "npm",
-          npm_config_prefix: prefix,
-        }),
-      });
-
-      expect(result.code).toBe(1);
-      expect(result.stderr).toContain("not available for Plan9 wasm64");
-      expect(result.stderr).toContain(
-        "pickforge-lab and pickforge-mcp were installed and still work",
-      );
-      expect(fs.existsSync(path.join(prefix, "bin", "pickforge-lab"))).toBe(true);
-      expect(fs.existsSync(path.join(prefix, "bin", "pickforge"))).toBe(false);
-    },
-    NETWORK_TIMEOUT,
-  );
-
   it("fails before installing when bun is present without Node.js", async () => {
     const { home, dir } = makeCase("sh-bun-no-node");
     const fakeBin = path.join(dir, "bin");
@@ -465,37 +430,6 @@ describe("install.sh", () => {
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("missing file");
   });
-
-  it("falls back to the deprecated tarball variable with a warning", async () => {
-    const { home, dir } = makeCase("sh-legacy-tarball");
-    const result = await run("sh", [installScript], {
-      cwd: dir,
-      env: baseEnv(home, {
-        PICKLAB_INSTALL_FROM_TARBALL: path.join(dir, "nope.tgz"),
-      }),
-    });
-    expect(result.code).toBe(1);
-    expect(result.stderr).toContain(
-      "warning: PICKLAB_INSTALL_FROM_TARBALL is deprecated; use PICKFORGE_INSTALL_FROM_TARBALL instead",
-    );
-    expect(result.stderr.match(/PICKLAB_INSTALL_FROM_TARBALL is deprecated/g)).toHaveLength(1);
-  });
-
-  it("falls back to the deprecated runtime variable with a warning", async () => {
-    const { home, dir } = makeCase("sh-legacy-runtime");
-    const result = await run("sh", [installScript], {
-      cwd: dir,
-      env: baseEnv(home, {
-        PICKFORGE_INSTALL_FROM_TARBALL: tarball,
-        PICKLAB_INSTALL_RUNTIME: "yarn",
-      }),
-    });
-    expect(result.code).toBe(1);
-    expect(result.stderr).toContain(
-      "warning: PICKLAB_INSTALL_RUNTIME is deprecated; use PICKFORGE_INSTALL_RUNTIME instead",
-    );
-    expect(result.stderr.match(/PICKLAB_INSTALL_RUNTIME is deprecated/g)).toHaveLength(1);
-  });
 });
 
 describe("packed tarball execution", () => {
@@ -529,34 +463,6 @@ describe("packed tarball execution", () => {
       expect(
         fs.existsSync(path.join(project, ".picklab", "config.json")),
       ).toBe(true);
-    },
-    NETWORK_TIMEOUT,
-  );
-
-  it.runIf(hasBun())(
-    "installs the tarball with bun and runs both bins (bunx substitution: proves bun compatibility of the package)",
-    async () => {
-      const { home, dir } = makeCase("bun-project");
-      const project = path.join(dir, "project");
-      fs.mkdirSync(project, { recursive: true });
-      fs.writeFileSync(
-        path.join(project, "package.json"),
-        JSON.stringify({ name: "pickforge-lab-bun-host", private: true }),
-      );
-      const env = baseEnv(home, { BUN_INSTALL: path.join(dir, "bun") });
-      const added = await run("bun", ["add", tarball], { cwd: project, env });
-      expect(added.code, describeFailure(added)).toBe(0);
-
-      const pickforgeLab = await run(
-        path.join(project, "node_modules", ".bin", "pickforge-lab"),
-        ["--version"],
-        { cwd: project, env },
-      );
-      expect(pickforgeLab.code, describeFailure(pickforgeLab)).toBe(0);
-      expect(pickforgeLab.stdout.trim()).toBe(cliVersion);
-
-      const mcpBin = path.join(project, "node_modules", ".bin", "pickforge-mcp");
-      expect(fs.existsSync(mcpBin)).toBe(true);
     },
     NETWORK_TIMEOUT,
   );

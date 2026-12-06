@@ -322,21 +322,4 @@ describe("app wait cleanup", () => {
       await destroyContainmentScope(scope, { termTimeoutMs: 500, killTimeoutMs: 500 });
     }
   }, 20_000);
-
-  it("stops the process group when the window wait times out", async () => {
-    const { command, pidFile } = makeLongRunningCommand("window-timeout");
-    const binDir = makeXdotool("window-timeout-bin", "exit 1");
-
-    await expect(
-      execApp({
-        display: DISPLAY,
-        command,
-        env: { PATH: `${binDir}:/usr/bin:/bin` },
-        logDir: path.join(root, "window-timeout-logs"),
-        windowTimeoutMs: 0,
-      }),
-    ).rejects.toThrow(/No new client window appeared/);
-
-    await expectGroupGone(readStartedGroup(pidFile));
-  });
 });

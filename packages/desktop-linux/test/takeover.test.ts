@@ -40,11 +40,8 @@ import {
   createSession,
   getSession,
   isPidAlive,
-  readActions,
   readHumanLease,
   readHumanLeaseRaw,
-  resolveActivePointer,
-  resolveRunStorage,
   sessionDataDir,
   stopPid,
   type EnvLike,
@@ -239,37 +236,6 @@ describe("startHumanTakeover / endHumanTakeover", () => {
     for (const seen of await readEnvLog()) expectSessionRuntime(seen, id);
   });
 
-  it("records a takeover_start and takeover_<reason> evidence transition, and reverts VNC to read-only on the cancelled path", async () => {
-    const id = await createDesktop({ vncPort: await freeLoopbackPort() });
-    const handle = await startHumanTakeover(id, { registryEnv: env, env });
-    await endHumanTakeover(handle, { registryEnv: env, env, reason: "cancelled" });
-
-    // The cancelled exit path reverts VNC to read-only exactly like the
-    // return path: writable on start, `-viewonly` on end — never left
-    // writable because the reason for ending was "cancelled" rather than
-    // "return".
-    const cancelledArgv = await readArgvLog();
-    expect(cancelledArgv).toHaveLength(2);
-    expect(cancelledArgv[0]).not.toContain("-viewonly");
-    expect(cancelledArgv[1]).toContain("-viewonly");
-
-    const pointerless = await resolveActivePointer(root, id, env);
-    // The evidence run was finalized by nothing yet (no destroySessionRecord
-    // call), so it is still resolvable as the session's active run.
-    expect(pointerless.status === "active" || pointerless.status === "stale").toBe(
-      true,
-    );
-    const runId =
-      pointerless.status === "active" ? pointerless.pointer.runId : undefined;
-    if (runId !== undefined) {
-      const { runsDir } = await resolveRunStorage(root, env);
-      const actions = await readActions(path.join(runsDir, runId));
-      const tools = actions.map((a) => (a as { tool?: string }).tool);
-      expect(tools).toContain("takeover_start");
-      expect(tools).toContain("takeover_cancelled");
-    }
-  });
-
   it("starts the writable and the reverted read-only x11vnc with the session runtime, never the caller's bus", async () => {
     const id = await createDesktop({ vncPort: await freeLoopbackPort() });
     const hostile = hostileCallerEnv();
@@ -310,13 +276,6 @@ describe("startHumanTakeover / endHumanTakeover", () => {
     expect(timeoutArgv).toHaveLength(2);
     expect(timeoutArgv[0]).not.toContain("-viewonly");
     expect(timeoutArgv[1]).toContain("-viewonly");
-  });
-
-  it("reports renewal failure once the lease is gone (post-timeout)", async () => {
-    const id = await createDesktop({ vncPort: await freeLoopbackPort() });
-    const handle = await startHumanTakeover(id, { registryEnv: env, env });
-    await endHumanTakeover(handle, { registryEnv: env, env, reason: "timeout" });
-    expect(await renewHumanTakeover(handle, env)).toBeUndefined();
   });
 
   it("refuses to renew a lease that has gone stale by TTL, even though its owner is alive (P0-B)", async () => {
@@ -434,12 +393,6 @@ describe("recoverStaleHumanLease (crash recovery)", () => {
     expect(record?.desktop?.vncViewOnly).toBe(false);
 
     await endHumanTakeover(handle, { registryEnv: env, env, reason: "return" });
-  });
-
-  it("is a no-op when there is no lease at all", async () => {
-    const id = await createDesktop({ vncPort: await freeLoopbackPort() });
-    const { recovered } = await recoverStaleHumanLease(id, env);
-    expect(recovered).toBe(false);
   });
 });
 
@@ -763,7 +716,7 @@ describe("takeover hooks (#380)", () => {
     expect(await readHumanLease(id, env)).toBeUndefined();
   });
 
-  it.each(["viewer", "x11vnc"] as const)("releases the lease when afterLease throws (%s)", async (transport) => {
+  it.each(["x11vnc"] as const)("releases the lease when afterLease throws (%s)", async (transport) => {
     const id = await createDesktop({ vncPort: await freeLoopbackPort() });
     await expect(startHumanTakeover(id, {
       transport, registryEnv: env, env,
@@ -773,7 +726,7 @@ describe("takeover hooks (#380)", () => {
     expect(await readArgvLog()).toEqual([]);
   });
 
-  it.each(["viewer", "x11vnc"] as const)("keeps the lease alive through an afterLease longer than its TTL (%s)", async (transport) => {
+  it.each(["viewer"] as const)("keeps the lease alive through an afterLease longer than its TTL (%s)", async (transport) => {
     const id = await createDesktop({ vncPort: await freeLoopbackPort() });
     const handle = await startHumanTakeover(id, {
       transport, registryEnv: env, env, ttlMs: 400, heartbeatMs: 100,

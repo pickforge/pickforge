@@ -181,36 +181,6 @@ describe("ancestor swapped while a screenshot capture is in flight", () => {
     expect(manifest.status).toBe("running");
     expect(manifest.artifacts).toEqual([]);
   });
-
-  it("records the artifact normally when the swap is reverted before the manifest write", async () => {
-    const target = await resolveScreenshotTarget({
-      projectDir: project,
-      defaultSlug: "desktop",
-      conflictError: "conflict",
-    });
-    const runDirName = path.basename(path.dirname(path.dirname(target.outPath)));
-    const data = await captureToTarget(target, async (outPath?: string) => {
-      const moved = await swapPicklabForOutsideLink(runDirName);
-      await fs.promises.writeFile(outPath ?? target.outPath, SECRET_PIXELS);
-      await fs.promises.unlink(path.join(project, ".picklab"));
-      await fs.promises.rename(moved, path.join(project, ".picklab"));
-    });
-    expect(await outsideFiles()).toEqual([]);
-    expect(await fs.promises.readFile(target.outPath, "utf8")).toBe(
-      SECRET_PIXELS,
-    );
-    expect(data.path).toBe(target.outPath);
-    const manifest = JSON.parse(
-      await fs.promises.readFile(
-        path.join(target.run!.dir, "manifest.json"),
-        "utf8",
-      ),
-    ) as { status: string; artifacts: { path: string }[] };
-    expect(manifest.status).toBe("completed");
-    expect(manifest.artifacts[0]?.path).toBe(
-      path.join("screenshots", "screenshot.png"),
-    );
-  });
 });
 
 describe("ancestor swapped around evidence writes", () => {

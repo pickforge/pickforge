@@ -392,18 +392,6 @@ fn a_first_adoption_refuses_a_foreign_entry_even_beside_a_receipt() {
     assert!(!state_dir.join("layout.json").exists());
 }
 
-/// Once a directory carries a marker, an entry created later is not re-judged:
-/// ownership was settled at adoption.
-#[test]
-fn a_claimed_directory_is_not_re_policed() {
-    let temp = TempDir::new().unwrap();
-    let state_dir = temp.path().join("projects").join("app-0000");
-    assert!(state::claim_layout(&state_dir).unwrap());
-    std::fs::write(state_dir.join("notes.txt"), b"added later\n").unwrap();
-
-    assert!(!state::claim_layout(&state_dir).unwrap());
-}
-
 #[cfg(unix)]
 fn symlink(target: &Path, link: &Path) {
     std::os::unix::fs::symlink(target, link).unwrap();

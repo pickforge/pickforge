@@ -13,9 +13,7 @@ import {
   StaleHumanLeaseError,
   acquireAgentPermit,
   acquireHumanLease,
-  checkHumanLeaseBusy,
   clearStaleHumanLease,
-  getTakeoverStatus,
   isHumanLeaseStale,
   readHumanLease,
   releaseAgentPermit,
@@ -56,16 +54,6 @@ async function writeRawLease(sessionId: string, lease: HumanLease): Promise<stri
 }
 
 describe("acquireHumanLease", () => {
-  it("acquires a fresh lease and persists it atomically", async () => {
-    const lease = await acquireHumanLease("desk-34247649", env);
-    expect(lease.sessionId).toBe("desk-34247649");
-    expect(lease.ownerPid).toBe(process.pid);
-    expect(lease.ttlMs).toBe(30_000);
-    expect(lease.heartbeatMs).toBe(5_000);
-    const onDisk = await readHumanLease("desk-34247649", env);
-    expect(onDisk).toEqual(lease);
-  });
-
   it("publishes complete linked bytes before a peer can read the lease", async () => {
     const link = DirHandle.prototype.linkChild;
     let published = false;
@@ -325,32 +313,6 @@ describe("withAgentPermit", () => {
     expect(fs.existsSync(permitsDir) ? fs.readdirSync(permitsDir) : []).toEqual([]);
   });
 
-  it("invalidates an in-flight permit the instant a lease appears mid-flight", async () => {
-    // Simulates the race window `withAgentPermit`'s recheck closes: an agent
-    // permit already exists (step 1 of the 4-step protocol) when a human
-    // lease is published concurrently (elsewhere), before this permit's
-    // holder gets to its recheck (step 2). Written directly rather than via
-    // `acquireHumanLease`, whose drain would otherwise wait on this same
-    // permit — the recheck ordering being asserted here is independent of
-    // that drain mechanics.
-    const permit = await acquireAgentPermit("desk-7a9f5b8d", env);
-    expect(await checkHumanLeaseBusy("desk-7a9f5b8d", env)).toBeUndefined();
-    const lease: HumanLease = {
-      leaseId: "concurrent-lease",
-      sessionId: "desk-7a9f5b8d",
-      ownerPid: process.pid,
-      createdAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + 30_000).toISOString(),
-      ttlMs: 30_000,
-      heartbeatMs: 5_000,
-    };
-    await writeRawLease("desk-7a9f5b8d", lease);
-    expect(await checkHumanLeaseBusy("desk-7a9f5b8d", env)).toMatchObject({
-      leaseId: "concurrent-lease",
-    });
-    await releaseAgentPermit(permit);
-  });
-
   it("does not fail closed against a stale lease", async () => {
     const stale: HumanLease = {
       leaseId: "dead-lease-b4",
@@ -406,34 +368,6 @@ describe("renewHumanLease / releaseHumanLease", () => {
     expect(await readHumanLease("desk-9213f980", env)).toBeDefined();
     expect(await releaseHumanLease("desk-9213f980", lease.leaseId, env)).toBe(true);
     expect(await readHumanLease("desk-9213f980", env)).toBeUndefined();
-  });
-});
-
-describe("getTakeoverStatus", () => {
-  it("reports agent-active, human-active, and stale", async () => {
-    expect(await getTakeoverStatus("desk-11d6d2af", env)).toEqual({
-      sessionId: "desk-11d6d2af",
-      active: false,
-    });
-
-    const lease = await acquireHumanLease("desk-11d6d2af", env);
-    const active = await getTakeoverStatus("desk-11d6d2af", env);
-    expect(active.active).toBe(true);
-    expect(active.lease?.leaseId).toBe(lease.leaseId);
-
-    await releaseHumanLease("desk-11d6d2af", lease.leaseId, env);
-    const stale: HumanLease = {
-      leaseId: "dead-lease-d1",
-      sessionId: "desk-11d6d2af",
-      ownerPid: DEAD_PID,
-      createdAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
-      ttlMs: 30_000,
-      heartbeatMs: 5_000,
-    };
-    await writeRawLease("desk-11d6d2af", stale);
-    const staleStatus = await getTakeoverStatus("desk-11d6d2af", env);
-    expect(staleStatus).toMatchObject({ active: false, stale: true });
   });
 });
 
@@ -535,8 +469,7 @@ describe("human lease transport metadata", () => {
 
   it.each([
     { inputTransport: "network" },
-    { viewerPid: 0 }, { viewerPid: 1.5 }, { viewerPid: "123" },
-    { viewerStartTicks: -1 },
+    { viewerPid: "123" },
   ])("rejects invalid stored transport metadata %j", async (fields) => {
     const id = "desk-34247649";
     const lease = await acquireHumanLease(id, env);

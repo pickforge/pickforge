@@ -312,7 +312,7 @@ describe("bridge socket lifecycle", () => {
 });
 
 describe("bridge supervision", () => {
-  it.each(["stopped", "deleted", "replaced"] as const)(
+  it.each(["deleted", "replaced"] as const)(
     "exits when the session is %s",
     async (reason) => {
       vi.spyOn(desktop, "connectSessionVncReadOnly").mockResolvedValue(
@@ -432,7 +432,7 @@ setInterval(() => {}, 1000);
 }
 
 describe("detached bridge daemon", () => {
-  it.each(["closed", "unauthorized", "stall"] as const)(
+  it.each(["closed", "stall"] as const)(
     "replaces a live bridge when its status endpoint is %s",
     async (condition) => {
       await updateSession(

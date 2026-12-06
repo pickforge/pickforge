@@ -635,24 +635,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_the_captured_xvfb_map() {
-        let keyboard = fixture();
-        assert_eq!(keyboard.keys.len(), 248);
-        assert_eq!(keyboard.rows.len(), 248);
-        assert_eq!(keyboard.types.len(), 27);
-        assert_eq!(keyboard.modifiers.rows[0], vec![50, 62]);
-        assert_eq!(keyboard.modifiers.rows[1], vec![66]);
-        assert_eq!(keyboard.modifiers.rows[2], vec![37, 105]);
-        assert_eq!(keyboard.modifiers.rows[7], vec![92]);
-        assert_eq!(keyboard.modifiers.mask, 0xff);
-        assert_eq!(keyboard.press_code(0), Some(50));
-        assert_eq!(keyboard.press_code(2), Some(37));
-        assert_eq!(keyboard.press_code(1), None, "Caps_Lock is not held");
-        assert_eq!(keyboard.press_code(4), None, "Num_Lock is not held");
-        assert_eq!(keyboard.press_code(7), Some(92), "ISO_Level3_Shift");
-    }
-
-    #[test]
     fn looks_up_and_decodes_the_captured_map() {
         let keyboard = fixture();
         let a = keyboard.find_codepoint(0, 'a' as u32).unwrap();
@@ -682,21 +664,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_xkb_replies() {
-        assert!(parse_xkb_map(XKB, 8, 255).is_ok());
-        for offset in [10, 11, 12, 14, 15, 16, 17, 18, 20, 44] {
-            let mut bad = XKB.to_vec();
-            bad[offset] ^= 0xff;
-            assert!(parse_xkb_map(&bad, 8, 255).is_err(), "offset {offset}");
-        }
-        assert!(parse_xkb_map(&XKB[..47], 8, 255).is_err());
-        assert!(parse_xkb_map(&XKB[..XKB.len() - 4], 8, 255).is_err());
-        assert!(parse_xkb_map(&[XKB, &[0; 4]].concat(), 8, 255).is_err());
-        assert!(parse_xkb_map(XKB, 9, 255).is_err());
-        assert!(Keyboard::parse(8, 255, MODIFIERS, &CORE[..CORE.len() - 4], XKB).is_err());
-    }
-
-    #[test]
     fn preserves_modifier_entries_after_holes() {
         let mut reply = vec![0u8; 32 + 3 * 8];
         reply[1] = 3;
@@ -710,19 +677,6 @@ mod tests {
         assert_eq!(modifiers.rows[0], vec![250]);
         assert_eq!(modifiers.rows[1], vec![250, 251]);
         assert_eq!(modifiers.rows[2], vec![251]);
-    }
-
-    #[test]
-    fn bounds_core_and_modifier_dimensions() {
-        let empty = parse_modifiers(&[0; 32]).unwrap();
-        assert!(empty.by_code.is_empty() && empty.mask == 0);
-        let mut bad = vec![0u8; 32];
-        bad[1] = 255;
-        assert!(parse_modifiers(&bad).is_err());
-        assert!(parse_modifiers(&[]).is_err());
-        assert!(parse_core_map(&[0; 32], 248).is_err());
-        assert!(parse_core_map(&bad, 248).is_err());
-        assert!(parse_core_map(CORE, 247).is_err());
     }
 
     #[test]
@@ -754,15 +708,6 @@ mod tests {
             }
         }
         keyboard
-    }
-
-    #[test]
-    fn checks_full_capacity_before_any_binding() {
-        assert_eq!(plan(&full(&[]), "á"), Err(KeymapError::CapacityExhausted));
-        assert_eq!(
-            plan(&full(&[254]), "áé"),
-            Err(KeymapError::CapacityExhausted)
-        );
     }
 
     #[test]

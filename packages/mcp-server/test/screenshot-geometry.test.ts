@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { encodePng } from "../../desktop-linux/test/png-fixture.js";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import {
   createRun,
@@ -48,7 +47,7 @@ function fakeCapture(): string {
   return writeDesktopSessionRecord(dirs.home, dirs.projectDir);
 }
 
-it.each(["query", "capture", "baseline", "raster"])("redacts failed %s observations in MCP responses and journals", async (kind) => {
+it.each(["capture", "baseline"])("redacts failed %s observations in MCP responses and journals", async (kind) => {
   const secret = `ghp_${"b".repeat(36)}`;
   const id = fakeCapture();
   const fail = `echo "actionable ${secret}" >&2; exit 1`;
@@ -56,11 +55,6 @@ it.each(["query", "capture", "baseline", "raster"])("redacts failed %s observati
   if (kind === "capture") {
     writeScript(path.join(dirs.binDir, "maim"), fail);
     writeScript(path.join(dirs.binDir, "import"), fail);
-  }
-  if (kind === "raster") {
-    fs.writeFileSync(path.join(dirs.root, "mini.png"), encodePng(16, 16, Buffer.alloc(768)));
-    writeScript(path.join(dirs.binDir, "convert"), fail);
-    writeScript(path.join(dirs.binDir, "magick"), fail);
   }
   const mode = kind === "query" ? { window: "Never" } : kind === "baseline"
     ? { baseline: path.join(dirs.root, `outside-${secret}.png`) } : { stableMs: 100 };

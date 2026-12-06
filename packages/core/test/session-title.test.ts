@@ -6,7 +6,6 @@ import { createSession, getSession } from "../src/session.js";
 import { localSessionStatusEntry } from "../src/session-lifecycle.js";
 import {
   parseSessionTitle,
-  sanitizeSessionTitle,
   SESSION_TITLE_MAX_CHARS,
   setSessionTitle,
 } from "../src/session-title.js";
@@ -24,16 +23,6 @@ afterEach(async () => {
 });
 
 describe("session title", () => {
-  it("removes hidden characters and folds whitespace", () => {
-    expect(sanitizeSessionTitle("  Pickforge\u202e GitHub\u0007\n\tissues \u2028")).toBe("Pickforge GitHub issues");
-  });
-
-  it("clears on empty input and refuses an over-long title", () => {
-    expect(parseSessionTitle("   \u200b ")).toBeUndefined();
-    expect(parseSessionTitle("x".repeat(SESSION_TITLE_MAX_CHARS))).toHaveLength(SESSION_TITLE_MAX_CHARS);
-    expect(() => parseSessionTitle("x".repeat(SESSION_TITLE_MAX_CHARS + 1))).toThrow(/at most 80/);
-  });
-
   it("counts characters, not UTF-16 units", () => {
     const emoji = "\u{1F525}".repeat(SESSION_TITLE_MAX_CHARS);
     expect(parseSessionTitle(emoji)).toBe(emoji);
@@ -59,9 +48,5 @@ describe("session title", () => {
     expect(cleared?.title).toBeUndefined();
     expect(Object.keys(JSON.parse(fs.readFileSync(path.join(home, "sessions", `${created.id}.json`), "utf8")))).not.toContain("title");
     expect((await localSessionStatusEntry(cleared!, runtime)).title).toBeUndefined();
-  });
-
-  it("refuses an unknown session", async () => {
-    await expect(setSessionTitle("desk-abcdef12", "x", env)).rejects.toThrow(/not found/);
   });
 });

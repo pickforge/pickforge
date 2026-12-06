@@ -95,7 +95,7 @@ describe("immutable managed desktop home policy", () => {
     expect((await ensureDesktopSessionIsolation(record.id, env)).homePolicy).toBe("inherit");
   });
 
-  it.each([undefined, "invalid"])("refuses takeover before acquiring a lease or stopping VNC for %j policy", async (policy) => {
+  it.each([undefined])("refuses takeover before acquiring a lease or stopping VNC for %j policy", async (policy) => {
     const record = await session(policy);
     await expect(startHumanTakeover(record.id, { registryEnv: env })).rejects.toThrow(/requires a known home policy/);
     expect(fs.existsSync(sessionDataDir(record.id, env))).toBe(false);

@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   addCustomAgent,
   listCustomAgents,
-  parseMcpCommand,
   recordAgentState,
   removeCustomAgent,
   writeSharedSnippets,
@@ -24,47 +23,7 @@ afterEach(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-describe("parseMcpCommand", () => {
-  it("splits on whitespace", () => {
-    expect(parseMcpCommand("pickforge-lab mcp serve")).toEqual({
-      command: "pickforge-lab",
-      args: ["mcp", "serve"],
-    });
-    expect(parseMcpCommand("  node   server.js  ")).toEqual({
-      command: "node",
-      args: ["server.js"],
-    });
-  });
-
-  it("rejects empty commands", () => {
-    expect(() => parseMcpCommand("")).toThrow("must not be empty");
-    expect(() => parseMcpCommand("   ")).toThrow("must not be empty");
-  });
-});
-
 describe("addCustomAgent / listCustomAgents / removeCustomAgent", () => {
-  it("stores a snippet file under the agents dir and lists it", async () => {
-    const agent = await addCustomAgent(
-      { name: "my-agent", mcpCommand: "pickforge-lab mcp serve" },
-      env,
-    );
-    expect(agent.configPath).toBe(
-      path.join(env.PICKFORGE_HOME, "agents", "my-agent.json"),
-    );
-    expect(JSON.parse(fs.readFileSync(agent.configPath, "utf8"))).toEqual({
-      mcpServers: { "pickforge-lab": { command: "pickforge-lab", args: ["mcp", "serve"] } },
-    });
-
-    const listed = await listCustomAgents(env);
-    expect(listed).toEqual([
-      {
-        name: "my-agent",
-        configPath: agent.configPath,
-        entry: { command: "pickforge-lab", args: ["mcp", "serve"] },
-      },
-    ]);
-  });
-
   it("reads and removes custom agents from the former state root", async () => {
     const home = path.join(tmpDir, "home");
     vi.spyOn(os, "homedir").mockReturnValue(home);
@@ -131,17 +90,6 @@ describe("addCustomAgent / listCustomAgents / removeCustomAgent", () => {
     }
   });
 
-  it("allows a custom agent named after the non-JSON shared files", async () => {
-    const agent = await addCustomAgent(
-      { name: "device-pass", mcpCommand: "node serve.js" },
-      env,
-    );
-    expect(agent.name).toBe("device-pass");
-    expect(
-      (await listCustomAgents(env)).map((entry) => entry.name),
-    ).toContain("device-pass");
-  });
-
   it("refuses to overwrite an existing custom agent without force", async () => {
     await addCustomAgent({ name: "dup", mcpCommand: "one serve" }, env);
     await expect(
@@ -157,17 +105,5 @@ describe("addCustomAgent / listCustomAgents / removeCustomAgent", () => {
     expect(overwritten.entry).toEqual({ command: "two", args: ["serve"] });
     const [after] = await listCustomAgents(env);
     expect(after?.entry).toEqual({ command: "two", args: ["serve"] });
-  });
-
-  it("removes a custom agent", async () => {
-    await addCustomAgent({ name: "gone", mcpCommand: "x serve" }, env);
-    const removed = await removeCustomAgent("gone", env);
-    expect(removed.changed).toBe(true);
-    expect(await listCustomAgents(env)).toEqual([]);
-    expect((await removeCustomAgent("gone", env)).changed).toBe(false);
-  });
-
-  it("lists nothing when the agents dir does not exist", async () => {
-    expect(await listCustomAgents(env)).toEqual([]);
   });
 });

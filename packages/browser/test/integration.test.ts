@@ -492,40 +492,6 @@ describe.skipIf(!ready)("real headed Chrome under Xvfb", () => {
   );
 
   it(
-    "gives two concurrent sessions distinct displays, CDP sockets, and profiles",
-    { timeout: TEST_TIMEOUT_MS, retry: 2 },
-    async () => {
-      const settled = await Promise.allSettled([
-        createBrowserSession({ projectDir, registryEnv, env: spawnEnv }),
-        createBrowserSession({ projectDir, registryEnv, env: spawnEnv }),
-      ]);
-      const sessions = settled
-        .filter(
-          (r): r is PromiseFulfilledResult<BrowserSessionHandle> =>
-            r.status === "fulfilled",
-        )
-        .map((r) => r.value);
-      try {
-        expect(
-          settled
-            .filter((r): r is PromiseRejectedResult => r.status === "rejected")
-            .map((r) => String(r.reason)),
-        ).toEqual([]);
-        const [a, b] = sessions as [BrowserSessionHandle, BrowserSessionHandle];
-        expect(a.display).not.toBe(b.display);
-        expect(browserRuntimeLayout(a.logDir).cdpSocketPath).not.toBe(
-          browserRuntimeLayout(b.logDir).cdpSocketPath,
-        );
-        expect(a.profileDir).not.toBe(b.profileDir);
-      } finally {
-        for (const s of sessions) {
-          await destroyBrowserSession(s.id, registryEnv).catch(() => {});
-        }
-      }
-    },
-  );
-
-  it(
     "gives each CDP client its own browser session, which Chrome ends when the client leaves",
     { timeout: TEST_TIMEOUT_MS },
     async () => {

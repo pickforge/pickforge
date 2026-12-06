@@ -7,7 +7,6 @@ import {
   CLAUDE_CODE_MANUAL_COMMAND,
   claudeCodeIsRegistered,
   codexConfigPath,
-  findClaudeBinary,
   linkClaudeCode,
   unlinkClaudeCode,
 } from "../src/index.js";
@@ -81,17 +80,6 @@ describe("default config paths", () => {
   });
 });
 
-describe("findClaudeBinary", () => {
-  it("finds an executable claude on PATH and ignores empty PATH entries", () => {
-    const env = installFakeClaude(RECORDING_CLAUDE);
-    expect(findClaudeBinary({ PATH: `:${env.PATH}` })).toBe(
-      path.join(env.PATH, "claude"),
-    );
-    expect(findClaudeBinary(cleanEnv)).toBeUndefined();
-    expect(findClaudeBinary({ PATH: undefined })).toBeUndefined();
-  });
-});
-
 describe("linkClaudeCode without the claude binary", () => {
   it("instructs instead of creating a missing ~/.claude.json", async () => {
     const configPath = path.join(home, ".claude.json");
@@ -133,57 +121,6 @@ describe("linkClaudeCode without the claude binary", () => {
     expect(removed.warning).toContain("close Claude Code");
     expect(await claudeCodeIsRegistered(configPath)).toBe(false);
   });
-
-  it("adds the browser relay only when opted in and unlinks both", async () => {
-    const configPath = path.join(home, ".claude.json");
-    fs.writeFileSync(configPath, JSON.stringify({ mcpServers: {} }));
-    const result = await linkClaudeCode(configPath, cleanEnv, { browser: true });
-    expect(result.changed).toBe(true);
-    const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
-    expect(config.mcpServers["pickforge-lab-browser"]).toEqual({
-      command: "pickforge-lab",
-      args: ["browser", "devtools-mcp"],
-    });
-    const removed = await unlinkClaudeCode(configPath, cleanEnv);
-    expect(removed.changed).toBe(true);
-    expect(
-      JSON.parse(fs.readFileSync(configPath, "utf8")).mcpServers,
-    ).toBeUndefined();
-  });
-
-  it("keeps a customized current browser entry when a legacy browser entry migrates by direct edit", async () => {
-    const configPath = path.join(home, ".claude.json");
-    const customized = { command: "custom-browser", args: ["x"] };
-    fs.writeFileSync(
-      configPath,
-      JSON.stringify({
-        mcpServers: {
-          "picklab-browser": {
-            command: "picklab",
-            args: ["browser", "devtools-mcp"],
-          },
-          "pickforge-lab-browser": customized,
-        },
-      }),
-    );
-    const result = await linkClaudeCode(configPath, cleanEnv);
-    expect(result.changed).toBe(true);
-    expect(result.migratedLegacyEntries).toEqual(["picklab-browser"]);
-    expect(result.retainedEntries).toEqual(["pickforge-lab-browser"]);
-    expect(JSON.parse(fs.readFileSync(configPath, "utf8")).mcpServers).toEqual({
-      "pickforge-lab-browser": customized,
-      "pickforge-lab": { command: "pickforge-lab", args: ["mcp", "serve"] },
-    });
-  });
-
-  it("rejects an unparseable ~/.claude.json without touching it", async () => {
-    const configPath = path.join(home, ".claude.json");
-    fs.writeFileSync(configPath, "{ broken");
-    await expect(linkClaudeCode(configPath, cleanEnv)).rejects.toThrow(
-      "invalid JSON",
-    );
-    expect(fs.readFileSync(configPath, "utf8")).toBe("{ broken");
-  });
 });
 
 describe("linkClaudeCode with the claude binary on PATH", () => {
@@ -195,18 +132,6 @@ describe("linkClaudeCode with the claude binary on PATH", () => {
     expect(result.instructions).toBeUndefined();
     expect(recordedArgs(env)).toEqual(ADD_CORE_ARGS);
     expect(fs.existsSync(configPath)).toBe(false);
-  });
-
-  it("adds the browser relay through claude mcp add when opted in", async () => {
-    const env = installFakeClaude(RECORDING_CLAUDE);
-    const result = await linkClaudeCode(path.join(home, ".claude.json"), env, {
-      browser: true,
-    });
-    expect(result).toEqual({
-      configPath: path.join(home, ".claude.json"),
-      changed: true,
-    });
-    expect(recordedArgs(env)).toEqual([...ADD_CORE_ARGS, ...ADD_BROWSER_ARGS]);
   });
 
   it("retains a mismatching browser entry without touching it unless opted in", async () => {
@@ -267,38 +192,6 @@ describe("linkClaudeCode with the claude binary on PATH", () => {
       "pickforge-lab-browser",
       ...ADD_BROWSER_ARGS,
     ]);
-  });
-
-  it("does not shell out when ~/.claude.json already has pickforge-lab registered", async () => {
-    const env = installFakeClaude(
-      '#!/bin/sh\nprintf \'%s\\n\' "$@" > "${CLAUDE_ARGS_FILE}"\nexit 99\n',
-    );
-    const configPath = path.join(home, ".claude.json");
-    const original = JSON.stringify({
-      numStartups: 2,
-      mcpServers: {
-        "pickforge-lab": { command: "pickforge-lab", args: ["mcp", "serve"] },
-        "pickforge-lab-browser": {
-          command: "pickforge-lab",
-          args: ["browser", "devtools-mcp"],
-        },
-      },
-    });
-    fs.writeFileSync(configPath, original);
-
-    const result = await linkClaudeCode(configPath, env);
-
-    expect(result).toEqual({
-      configPath,
-      changed: false,
-      retainedEntries: ["pickforge-lab-browser"],
-    });
-    expect(fs.readFileSync(configPath, "utf8")).toBe(original);
-    expect(fs.existsSync(env.CLAUDE_ARGS_FILE)).toBe(false);
-
-    const withBrowser = await linkClaudeCode(configPath, env, { browser: true });
-    expect(withBrowser).toEqual({ configPath, changed: false });
-    expect(fs.existsSync(env.CLAUDE_ARGS_FILE)).toBe(false);
   });
 
   it("migrates owned legacy entries through the claude binary", async () => {

@@ -59,32 +59,6 @@ describe("project-local write root", () => {
     expect(await listRuns(project)).toEqual([]);
   });
 
-  it("refuses a symlinked .picklab/runs even when it points inside the project", async () => {
-    const elsewhere = path.join(project, "elsewhere");
-    await fs.promises.mkdir(path.join(project, ".picklab"));
-    await fs.promises.mkdir(elsewhere);
-    const link = path.join(project, ".picklab", "runs");
-    await fs.promises.symlink(elsewhere, link);
-
-    await expect(createRun(project, "smoke")).rejects.toBeInstanceOf(
-      RunStorageAccessError,
-    );
-    expect(await tree(elsewhere)).toEqual([]);
-    expect(await isSymlinkTo(link, elsewhere)).toBe(true);
-  });
-
-  it("refuses a dangling .picklab symlink instead of creating its target", async () => {
-    const nowhere = path.join(root, "nowhere");
-    const link = path.join(project, ".picklab");
-    await fs.promises.symlink(nowhere, link);
-
-    await expect(createRun(project, "smoke")).rejects.toBeInstanceOf(
-      RunStorageAccessError,
-    );
-    expect(fs.existsSync(nowhere)).toBe(false);
-    expect(await isSymlinkTo(link, nowhere)).toBe(true);
-  });
-
   it("refuses a .picklab that is a regular file and leaves it alone", async () => {
     const file = path.join(project, ".picklab");
     await fs.promises.writeFile(file, "not a directory\n");

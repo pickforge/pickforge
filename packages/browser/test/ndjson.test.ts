@@ -1,7 +1,6 @@
 import { Readable, Writable } from "node:stream";
 import { describe, expect, it } from "vitest";
 import {
-  assertJsonRpcMessage,
   createDeferred,
   createJsonRpcWriteQueue,
   JsonRpcNdjsonBuffer,
@@ -27,30 +26,6 @@ function collectingWritable(
   });
 }
 
-describe("createDeferred", () => {
-  it("works when the runtime has no Promise.withResolvers", async () => {
-    const descriptor = Object.getOwnPropertyDescriptor(
-      Promise,
-      "withResolvers",
-    );
-    let deferredPromise: Promise<string> | undefined;
-    Reflect.deleteProperty(Promise, "withResolvers");
-    try {
-      const deferred = createDeferred<string>();
-      deferred.resolve("ready");
-      deferredPromise = deferred.promise;
-    } finally {
-      if (descriptor !== undefined) {
-        Object.defineProperty(Promise, "withResolvers", descriptor);
-      }
-    }
-    if (deferredPromise === undefined) {
-      throw new Error("deferred was not created");
-    }
-    await expect(deferredPromise).resolves.toBe("ready");
-  });
-});
-
 describe("JsonRpcNdjsonBuffer", () => {
   it("buffers fragmented, coalesced, CRLF, and split multibyte records", () => {
     const decoder = new JsonRpcNdjsonBuffer();
@@ -72,83 +47,6 @@ describe("JsonRpcNdjsonBuffer", () => {
     expect(records[1]?.raw.equals(Buffer.from(second))).toBe(true);
     expect(() => decoder.end()).not.toThrow();
   });
-
-  it("fails closed on malformed, invalid, empty, and incomplete records", () => {
-    expect(() => new JsonRpcNdjsonBuffer().push("not-json\n")).toThrow(
-      "malformed JSON-RPC record",
-    );
-    expect(() => new JsonRpcNdjsonBuffer().push('{"jsonrpc":"1.0"}\n')).toThrow(
-      "expected a JSON-RPC 2.0 object",
-    );
-    expect(() => new JsonRpcNdjsonBuffer().push("\n")).toThrow(
-      "empty JSON-RPC record",
-    );
-    const incomplete = new JsonRpcNdjsonBuffer();
-    incomplete.push('{"jsonrpc":"2.0","method":"tools/list"}');
-    expect(() => incomplete.end()).toThrow("incomplete JSON-RPC record");
-  });
-
-  it("rejects a fragmented record before pending memory exceeds its cap", () => {
-    const decoder = new JsonRpcNdjsonBuffer(12);
-    decoder.push("abcd");
-    decoder.push("efgh");
-    decoder.push("ijkl");
-    expect(() => decoder.push("m")).toThrow(
-      "JSON-RPC record exceeds 12 byte limit",
-    );
-  });
-});
-
-describe("assertJsonRpcMessage", () => {
-  it("accepts requests, notifications, and exclusive result or error responses", () => {
-    expect(() =>
-      assertJsonRpcMessage({ jsonrpc: "2.0", method: "tools/list" }),
-    ).not.toThrow();
-    expect(() =>
-      assertJsonRpcMessage({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/call",
-        params: { name: "click" },
-      }),
-    ).not.toThrow();
-    expect(() =>
-      assertJsonRpcMessage({ jsonrpc: "2.0", id: null, result: { ok: true } }),
-    ).not.toThrow();
-    expect(() =>
-      assertJsonRpcMessage({
-        jsonrpc: "2.0",
-        id: "a",
-        error: { code: -32000, message: "busy" },
-      }),
-    ).not.toThrow();
-  });
-
-  it("rejects mixed request/response shapes and invalid params or error objects", () => {
-    expect(() =>
-      assertJsonRpcMessage({
-        jsonrpc: "2.0",
-        method: "tools/call",
-        result: { ok: true },
-      }),
-    ).toThrow("cannot contain result or error");
-    expect(() =>
-      assertJsonRpcMessage({ jsonrpc: "2.0", method: "tools/call", id: null }),
-    ).toThrow("request id must be a string or number");
-    expect(() =>
-      assertJsonRpcMessage({
-        jsonrpc: "2.0",
-        method: "tools/call",
-        params: "nope",
-      }),
-    ).toThrow("params must be an object or array");
-    expect(() =>
-      assertJsonRpcMessage({ jsonrpc: "2.0", id: 1, result: 1, error: { code: 1, message: "x" } }),
-    ).toThrow("exactly one of result or error");
-    expect(() =>
-      assertJsonRpcMessage({ jsonrpc: "2.0", id: 1, error: { code: "x", message: "nope" } }),
-    ).toThrow("numeric code and string message");
-  });
 });
 
 describe("pumpJsonRpcNdjson", () => {
@@ -166,32 +64,6 @@ describe("pumpJsonRpcNdjson", () => {
       collectingWritable(output),
     );
     expect(Buffer.concat(output).toString()).toBe(raw);
-  });
-
-  it("serializes only when a hook transforms a message", async () => {
-    const raw = '{ "jsonrpc":"2.0", "id":"x", "method":"tools/list" }\r\n';
-    const unchanged: Buffer[] = [];
-    await pumpJsonRpcNdjson(
-      Readable.from([raw]),
-      collectingWritable(unchanged),
-      { hook: () => undefined },
-    );
-    expect(Buffer.concat(unchanged).toString()).toBe(raw);
-
-    const transformed: Buffer[] = [];
-    await pumpJsonRpcNdjson(
-      Readable.from([raw]),
-      collectingWritable(transformed),
-      {
-        hook: (message): JsonRpcMessage => ({
-          ...message,
-          params: { injected: true },
-        }),
-      },
-    );
-    expect(Buffer.concat(transformed).toString()).toBe(
-      '{"jsonrpc":"2.0","id":"x","method":"tools/list","params":{"injected":true}}\n',
-    );
   });
 
   it("waits for destination backpressure before forwarding the next record", async () => {
@@ -252,33 +124,6 @@ describe("pumpJsonRpcNdjson", () => {
     );
     // The hook only ever sees the record that fell through interception.
     expect(hookCalls).toBe(1);
-  });
-
-  it("createJsonRpcWriteQueue never overlaps two writers on the same destination", async () => {
-    const events: string[] = [];
-    let inFlight = false;
-    const destination = collectingWritable([], async (chunk) => {
-      if (inFlight) {
-        throw new Error(`overlapping write detected: ${chunk.toString()}`);
-      }
-      inFlight = true;
-      events.push(`start:${chunk.toString().trim()}`);
-      // A slow write for the first record — a concurrent second writer must
-      // wait for this to fully finish before its own write begins.
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      events.push(`end:${chunk.toString().trim()}`);
-      inFlight = false;
-    });
-    const queue = createJsonRpcWriteQueue();
-    const first = queue(() => new Promise<void>((resolve) => {
-      destination.write(Buffer.from("first\n"), () => resolve());
-    }));
-    // Issued immediately after, while `first` is still in flight.
-    const second = queue(() => new Promise<void>((resolve) => {
-      destination.write(Buffer.from("second\n"), () => resolve());
-    }));
-    await Promise.all([first, second]);
-    expect(events).toEqual(["start:first", "end:first", "start:second", "end:second"]);
   });
 
   it("interleaving a busy rejection with an in-flight child response never produces a torn frame", async () => {

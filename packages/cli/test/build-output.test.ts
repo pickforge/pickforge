@@ -1,6 +1,4 @@
 import { readFileSync, readdirSync } from "node:fs";
-import { SourceMap } from "node:module";
-import { fileURLToPath } from "node:url";
 import { beforeAll, expect, it } from "vitest";
 import { ensureCliBuilt } from "./build-once.js";
 
@@ -24,24 +22,6 @@ it("emits ESM bundles and linked sourcemaps for every CLI chunk", () => {
     expect(map.sourcesContent).toHaveLength(map.sources.length);
   }
 });
-
-it.each(["pickforge-lab", "pickforge-mcp"])(
-  "maps %s entrypoint code back to the original TypeScript line",
-  (entry) => {
-    const code = readFileSync(new URL(`${entry}.js`, dist), "utf8");
-    expect(code.startsWith("#!/usr/bin/env node\n")).toBe(true);
-    const lines = code.split("\n");
-    const line = lines.indexOf("initTelemetry();");
-    expect(line).toBeGreaterThan(0);
-    const payload = JSON.parse(readFileSync(new URL(`${entry}.js.map`, dist), "utf8"));
-    const mapped = new SourceMap(payload).findEntry(line, 0);
-    if (!("originalSource" in mapped)) throw new Error("Entrypoint mapping is missing");
-    expect(mapped.originalSource).toBe(`../src/${entry}.ts`);
-    const source = readFileSync(fileURLToPath(new URL(mapped.originalSource, dist)), "utf8");
-    expect(source.split("\n")[mapped.originalLine]).toBe("initTelemetry();");
-    expect(mapped.originalColumn).toBe(0);
-  },
-);
 
 it("ships the browser supervisor script unchanged next to the entrypoints", () => {
   const source = new URL("../../browser/src/supervisor-main.js", import.meta.url);

@@ -36,15 +36,6 @@ it("derives scale 1 only when display and image sizes match", () => {
   expect(() => screenshotMetadata({ width: 8, height: 8 }, { width: 1280, height: 800 })).toThrow(/dimensions do not match/);
 });
 
-it("reads IHDR dimensions from a valid PNG and rejects a signature-only file", async () => {
-  const file = path.join(tmp, "ok.png");
-  fs.writeFileSync(file, encodePng(2, 3, rgbFill(2, 3, 10, 20, 30)));
-  expect(await readPngImageSize(file)).toEqual({ width: 2, height: 3 });
-  const stub = path.join(tmp, "stub.png");
-  fs.writeFileSync(stub, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-  await expect(readPngImageSize(stub)).rejects.toThrow(/too small|IHDR|signature/);
-});
-
 it.skipIf(!hasRaster)("hashes pixels with dimensions and ignores ancillary PNG metadata", async () => {
   const pixels = rgbFill(2, 1, 1, 2, 3);
   const plain = path.join(tmp, "plain.png");

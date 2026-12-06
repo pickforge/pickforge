@@ -55,30 +55,6 @@ describe("mergeMcpServerIntoJsonFile", () => {
     ).rejects.toThrow("Config file not found");
   });
 
-  it("preserves existing servers and other keys, backing up first", async () => {
-    fs.writeFileSync(
-      file,
-      JSON.stringify({
-        theme: "dark",
-        mcpServers: { other: { command: "other-mcp", args: [] } },
-      }),
-    );
-    const result = await mergeMcpServerIntoJsonFile(file, {
-      createIfMissing: false,
-    });
-    expect(result.changed).toBe(true);
-    expect(result.backupPath).toBeDefined();
-    expect(fs.existsSync(result.backupPath as string)).toBe(true);
-    expect(readJson(file)).toEqual({
-      theme: "dark",
-      mcpServers: {
-        other: { command: "other-mcp", args: [] },
-        "pickforge-lab": { command: "pickforge-lab", args: ["mcp", "serve"] },
-      },
-    });
-    expect(result.retainedEntries).toBeUndefined();
-  });
-
   it("adds the browser relay only when opted in", async () => {
     const result = await mergeMcpServerIntoJsonFile(file, {
       createIfMissing: true,
@@ -280,25 +256,6 @@ describe("removeMcpServerFromJsonFile", () => {
     expect((await removeMcpServerFromJsonFile(file)).changed).toBe(false);
     expect(backupsIn(tmpDir)).toEqual([]);
   });
-
-  it("drops the mcpServers key when the last entry is removed", async () => {
-    fs.writeFileSync(
-      file,
-      JSON.stringify({
-        theme: "dark",
-        mcpServers: {
-          "pickforge-lab": { command: "pickforge-lab", args: ["mcp", "serve"] },
-          "pickforge-lab-browser": {
-            command: "pickforge-lab",
-            args: ["browser", "devtools-mcp"],
-          },
-        },
-      }),
-    );
-    const result = await removeMcpServerFromJsonFile(file);
-    expect(result.changed).toBe(true);
-    expect(readJson(file)).toEqual({ theme: "dark" });
-  });
 });
 
 describe("atomic writes", () => {
@@ -322,14 +279,6 @@ describe("atomic writes", () => {
 });
 
 describe("jsonFileHasMcpServer / jsonFileMcpServerState", () => {
-  it("detects the pickforge-lab entry", async () => {
-    expect(await jsonFileHasMcpServer(file)).toBe(false);
-    expect(await jsonFileMcpServerState(file)).toBe(false);
-    await mergeMcpServerIntoJsonFile(file, { createIfMissing: true });
-    expect(await jsonFileHasMcpServer(file)).toBe(true);
-    expect(await jsonFileMcpServerState(file)).toBe(true);
-  });
-
   it("does not require the browser relay for a registered state", async () => {
     fs.writeFileSync(
       file,

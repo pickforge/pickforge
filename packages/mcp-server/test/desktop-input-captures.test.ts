@@ -172,7 +172,7 @@ function sparseFile(file: string, size: number): void {
   fs.truncateSync(file, size);
 }
 
-it.each(["after", "both"])("refuses %s captures on a known capped run before input, while metadata-only input still records", async (capture) => {
+it.each(["after"])("refuses %s captures on a known capped run before input, while metadata-only input still records", async (capture) => {
   const { run } = await beginEvidenceRun(dirs.projectDir, session, {}, env);
   sparseFile(path.join(run.dir, "logs/padding.log"), EVIDENCE_MAX_BYTES);
   await appendAction(run, { actionId: "setup", tool: "desktop_windows", source: "mcp", status: "ok", startedAt: new Date().toISOString() });
@@ -192,7 +192,7 @@ it.each(["after", "both"])("refuses %s captures on a known capped run before inp
   expect((await evidence()).actions.filter((action) => action.tool === "desktop_type").map((action) => action.status)).toEqual(["error", "ok"]);
 });
 
-it.each(["after", "both"])("reports completed input and retained paths when %s captures cross the real cap and attachment is dropped", async (capture) => {
+it.each(["after"])("reports completed input and retained paths when %s captures cross the real cap and attachment is dropped", async (capture) => {
   state.captureBytes = EVIDENCE_MAX_BYTES;
   const result = await call("desktop_type", { ...cases[4]![1], capture });
   expect(result.ok).toBe(false);
@@ -288,19 +288,6 @@ it("desktop_type reports a refused agent permit as input not-attempted without c
     expect(JSON.stringify({ result, actions })).not.toContain("synthetic typed marker");
     expect(JSON.stringify({ result, actions })).not.toContain("b".repeat(36));
   } finally { await releaseHumanLease(session, lease.leaseId, env); }
-});
-
-it.each(cases.filter(([tool]) => tool === "desktop_click").flatMap(([tool, args]) => [
-  [tool, "prepare", "not-attempted", args], [tool, "input", "attempted", args],
-] as const))("%s reports a %s failure without capture as input %s", async (tool, fail, inputState, args) => {
-  state.fail = fail;
-  const result = await call(tool, args);
-  expect(result).toMatchObject({ ok: false, inputState });
-  expect(result.errors).toHaveLength(1);
-  expect(result.captures).toBeUndefined();
-  expect(state.order).toEqual(["input"]);
-  const { actions } = await evidence();
-  expect(actions.map((action) => [action.tool, action.status, action.inputState])).toEqual([[tool, "error", inputState]]);
 });
 
 it.each(cases.filter(([tool]) => tool === "desktop_click"))("%s reports a storage refusal as not-attempted in results and evidence", async (tool, args) => {

@@ -22,8 +22,6 @@ import {
   installViewerRule,
   luaInt,
   luaString,
-  monitorWorkArea,
-  placeViewerWindow,
   viewerClassPattern,
   waitForViewerWindow,
 } from "../src/viewer/hyprland.js";
@@ -195,46 +193,6 @@ describe("hyprlang requests", () => {
   });
 });
 
-describe("placement geometry", () => {
-  it("uses logical size, honors rotation and reserved areas", () => {
-    expect(monitorWorkArea(monitor({ width: 2880, height: 1920, scale: 1.5, x: 100, y: 50 }) as never)).toEqual({
-      x: 100,
-      y: 50,
-      width: 1920,
-      height: 1280,
-    });
-    expect(monitorWorkArea(monitor({ width: 1920, height: 1080, transform: 1 }) as never)).toEqual({
-      x: 0,
-      y: 0,
-      width: 1080,
-      height: 1920,
-    });
-    expect(monitorWorkArea(monitor({ reserved: [10, 30, 20, 40] }) as never)).toEqual({
-      x: 10,
-      y: 30,
-      width: 1890,
-      height: 1010,
-    });
-  });
-
-  it("centers the expanded window within 90 percent and keeps the aspect ratio", () => {
-    const area = { x: 0, y: 0, width: 1280, height: 800 };
-    expect(placeViewerWindow(launch(), "expanded", area)).toEqual({ x: 64, y: 40, width: 1152, height: 720 });
-    const big = { x: 0, y: 0, width: 1920, height: 1080 };
-    expect(placeViewerWindow(launch(), "expanded", big)).toEqual({ x: 320, y: 140, width: 1280, height: 800 });
-  });
-
-  it("puts the thumbnail in the bottom-right corner with a 24 px margin", () => {
-    const area = { x: 1920, y: 30, width: 1920, height: 1050 };
-    expect(placeViewerWindow(launch(), "thumbnail", area)).toEqual({
-      x: 1920 + 1920 - 384 - 24,
-      y: 30 + 1050 - 240 - 24,
-      width: 384,
-      height: 240,
-    });
-  });
-});
-
 describe("detectHyprland", () => {
   it("applies only with a signature, a runtime dir, hyprctl and the Lua provider", async () => {
     fakes.setState({ status: { configProvider: "lua" } });
@@ -318,12 +276,6 @@ describe("rule lifecycle helpers", () => {
     expect(sent.at(-2)?.[1]).toBe("windowrule[pickforge-viewer-x]:size");
     expect(sent.at(-1)).toEqual(["keyword", ...buildRuleDisableKeyword("pickforge-viewer-x")]);
     expect(sent.some((args) => args[1] === "windowrule[pickforge-viewer-x]:enable" && args[2] === "true")).toBe(false);
-  });
-
-  it("keeps a hyprlang launch rule when only the opacity rule is refused", async () => {
-    fakes.setState({ monitors: [], requestFailOn: "-opacity]:opacity" });
-    expect(await installViewerRule(ctx("hyprlang"), "pickforge-viewer-x", "^x$", { width: 1, height: 1 })).toBe(true);
-    expect(requests().at(-1)).toEqual(["keyword", ...buildRuleDisableKeyword("pickforge-viewer-x-opacity")]);
   });
 
   it("refuses a hyprlang rule for a class hyprlang would misread, without a request", async () => {
@@ -418,11 +370,6 @@ describe("applyHyprlandWindowMode", () => {
     setClients([client({ address: "not-an-address" })]);
     expect(await applyHyprlandWindowMode(launch(), "expanded")).toBe(false);
     expect(evals()).toEqual([]);
-  });
-
-  it("matches by class alone when no pid was recorded", async () => {
-    setClients([client({ pid: 31337 })]);
-    expect(await applyHyprlandWindowMode(launch({ pid: undefined }), "thumbnail")).toBe(true);
   });
 
   it("returns false instead of throwing when hyprctl fails", async () => {

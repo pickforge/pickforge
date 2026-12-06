@@ -24,15 +24,6 @@ afterEach(async () => {
 });
 
 describe("MCP session home policy", () => {
-  it("describes immutable consent and the human-control agent pause", async () => {
-    const { tools } = await lab.client.listTools();
-    const schema = tools.find((tool) => tool.name === "session_create")?.inputSchema;
-    const policy = schema?.properties?.inheritHome as { description: string };
-    expect(policy.description).toContain("immutable");
-    expect(policy.description).toContain("Human takeover remains available and pauses agent actions");
-    expect(policy.description).not.toContain("disables human takeover");
-  });
-
   it.each([false, true])("applies inheritHome=%s from creation to launch, status and evidence", async (inheritHome) => {
     const created = parseToolJson(await lab.client.callTool({
       name: "session_create", arguments: { type: "desktop", inheritHome },

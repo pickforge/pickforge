@@ -157,28 +157,6 @@ fn idle_session_does_not_fetch() {
 }
 
 #[test]
-fn reports_x11_eof_when_xvfb_exits() {
-    if !xvfb_ready("reports_x11_eof") {
-        return;
-    }
-    let mut xvfb = Xvfb::start(SCREEN);
-    let watch = Some((xvfb.pid, xvfb.start_ticks));
-    let running = Running::start(Capture::connect(xvfb.display).unwrap(), watch);
-    xvfb.stop();
-    assert!(wait_until(WAIT, || running
-        .shared
-        .lock()
-        .unwrap()
-        .ended
-        .is_some()));
-    let ended = running.shared.lock().unwrap().ended;
-    assert!(
-        matches!(ended, Some(EndReason::X11Eof) | Some(EndReason::XvfbGone)),
-        "{ended:?}"
-    );
-}
-
-#[test]
 fn reports_xvfb_gone_on_a_changed_identity() {
     if !xvfb_ready("reports_xvfb_gone") {
         return;

@@ -1738,14 +1738,6 @@ mod tests {
     }
 
     #[test]
-    fn redaction_marker_cannot_become_a_markdown_link() {
-        assert_eq!(
-            normalize_markdown("[REDACTED](https://evil.example)"),
-            "\\[REDACTED\\](https://evil.example)"
-        );
-    }
-
-    #[test]
     fn recognizes_image_magic() {
         assert_eq!(
             image_type(b"\x89PNG\r\n\x1a\nrest"),

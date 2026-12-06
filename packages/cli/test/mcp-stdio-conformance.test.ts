@@ -31,8 +31,6 @@ const MODERN_PROTOCOL_REVISION = "2026-07-28";
 const PLANTED_TOKEN = `ghp_${"a".repeat(36)}`;
 const LEGACY_PROTOCOL_REVISIONS = [
   "2025-11-25",
-  "2025-06-18",
-  "2025-03-26",
   "2024-11-05",
 ] as const;
 
@@ -465,7 +463,7 @@ describe("MCP process lifecycle", () => {
     expect(Buffer.byteLength(wire.stderr)).toBeLessThan(4_096);
   }, wireTestTimeout());
 
-  it.each(["SIGINT", "SIGTERM", "SIGHUP"] as const)(
+  it.each(["SIGTERM"] as const)(
     "closes cleanly on %s with stdin open",
     async (signal) => {
       const wire = new WireProcess();

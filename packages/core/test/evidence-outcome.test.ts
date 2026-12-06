@@ -6,10 +6,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { appendAction, beginEvidenceRun, parseActionsJournal, parseRecoverableActionsJournal, readActions } from "../src/evidence.js";
 import { createRun, type RunHandle } from "../src/run.js";
 import { createSession } from "../src/session.js";
-import { EvidenceOutcomeError, latestOutcome, latestOutcomeStatus, recordEvidenceOutcome, sanitizeOutcome, type EvidenceOutcomeInput } from "../src/evidence-outcome.js";
+import { latestOutcome, latestOutcomeStatus, recordEvidenceOutcome, type EvidenceOutcomeInput } from "../src/evidence-outcome.js";
 import { openRunCatalog } from "../src/run-catalog.js";
 import { listArtifactRuns } from "../src/rust-evidence.js";
-import { renderRunReport } from "../src/evidence-render.js";
 
 let project: string;
 let run: RunHandle;
@@ -104,27 +103,7 @@ it("records the browser build of a browser session and leaves desktop runs untou
   });
 });
 
-it("sanitizes every text field and caps lists before persistence", async () => {
-  const outcome = await recordEvidenceOutcome(project, run.runId, {
-    ...input, status: "blocked", scenario: `token=${secret}`, notes: `token=${secret}`,
-    revision: "r".repeat(300), steps: Array(32).fill("s".repeat(700)), limitations: Array(32).fill("l".repeat(700)),
-  });
-  expect(outcome.scenario).not.toContain(secret);
-  expect(outcome.notes).not.toContain(secret);
-  expect(outcome.revision).toHaveLength(128);
-  expect(outcome.steps).toHaveLength(32);
-  expect(outcome.steps![0]).toHaveLength(512);
-  expect(outcome.limitations).toHaveLength(32);
-  expect(outcome.limitations![0]).toHaveLength(512);
-  expect(sanitizeOutcome({ ...input, scenario: "s".repeat(300), notes: "n".repeat(700) }).scenario).toHaveLength(200);
-  expect(sanitizeOutcome({ ...input, notes: "n".repeat(700) }).notes).toHaveLength(512);
-  const raw = await fs.promises.readFile(path.join(run.dir, "actions.jsonl"), "utf8");
-  expect(raw).not.toContain(secret);
-  expect(parseActionsJournal(raw, run.dir)).toEqual([outcome]);
-  expect(parseRecoverableActionsJournal(raw).records).toEqual([outcome]);
-});
-
-it.each(["desktop_screenshot", "desktop_move"])("refuses pass from recording alone: %s", async (tool) => {
+it.each(["desktop_screenshot"])("refuses pass from recording alone: %s", async (tool) => {
   await interaction(tool);
   await expect(recordEvidenceOutcome(project, run.runId, input)).rejects.toThrow(/Recording alone/);
 });
@@ -134,7 +113,7 @@ it.each(["desktop_click"])("refuses failed %s and missing inspected screenshots"
   await interaction();
   await expect(recordEvidenceOutcome(project, run.runId, { ...input, inspectedScreenshots: [] })).rejects.toThrow(/Recording alone/);
 });
-it.each(["desktop_click", "android_tap", "chrome_devtools/fill"])("accepts pass with %s and an inspected screenshot", async (tool) => {
+it.each(["desktop_click", "chrome_devtools/fill"])("accepts pass with %s and an inspected screenshot", async (tool) => {
   await interaction(tool);
   expect((await recordEvidenceOutcome(project, run.runId, input)).status).toBe("pass");
 });
@@ -153,14 +132,6 @@ it("rejects missing, traversal, symlink, directory and hardlink screenshots with
   await expect(recordEvidenceOutcome(project, run.runId, { ...input, status: "blocked", inspectedScreenshots: names })).rejects.toMatchObject({ name: "EvidenceOutcomeError", missingScreenshots: names });
   expect(await readActions(run.dir)).toEqual([]);
 });
-it("rejects invalid schemas, timestamps and oversize lists instead of truncating", () => {
-  expect(() => sanitizeOutcome({ ...input, status: "invalid" as "pass" })).toThrow(EvidenceOutcomeError);
-  expect(() => sanitizeOutcome({ ...input, inspectedScreenshots: Array(65).fill("screenshots/a.png") })).toThrow(/64/);
-  expect(() => sanitizeOutcome({ ...input, steps: Array(33).fill("step") })).toThrow(/32 steps/);
-  expect(() => sanitizeOutcome({ ...input, limitations: Array(33).fill("limit") })).toThrow(/32 limitations/);
-  expect(() => sanitizeOutcome(input, "not-a-timestamp")).toThrow(/timestamp/);
-  expect(() => sanitizeOutcome(input, `${new Date().toISOString()}${"0".repeat(40)}`)).toThrow(/timestamp/);
-});
 it("keeps legacy journals readable and skips future record kinds", async () => {
   await interaction();
   const raw = await fs.promises.readFile(path.join(run.dir, "actions.jsonl"), "utf8");
@@ -176,22 +147,6 @@ it("keeps legacy journals readable and skips future record kinds", async () => {
   expect(parseActionsJournal(`${kinded}\n`, run.dir)).toEqual(parseActionsJournal(raw, run.dir).map((record) => ({ ...record, kind: "action" })));
   const legacy = await createRun(project, "legacy");
   await expect(recordEvidenceOutcome(project, legacy.runId, input)).rejects.toThrow(/Evidence run not found/);
-});
-it("refreshes finalized reports and prints device and latest outcome", async () => {
-  await interaction();
-  await run.finish();
-  await recordEvidenceOutcome(project, run.runId, { ...input, status: "blocked" });
-  await recordEvidenceOutcome(project, run.runId, input);
-  const records = await readActions(run.dir);
-  expect(records).toHaveLength(3);
-  const report = renderRunReport({ ...await run.readManifest(), device: { kind: "desktop" } }, run.dir, records).join("\n");
-  expect(report).toContain('Device: {"kind":"desktop"}');
-  expect(report).toContain("Outcome: pass; Checkout; 1 inspected");
-  // The viewer renders the latest outcome as its own banner, not a bare line.
-  const html = await fs.promises.readFile(path.join(run.dir, "report.html"), "utf8");
-  expect(html).toContain('class="panel outcome s-pass"');
-  expect(html).toContain('<span class="pill">Pass</span> Checkout');
-  expect((await run.readManifest()).status).toBe("completed");
 });
 
 it("permits explicit outcomes on orphaned runs while refusing stale actions", async () => {

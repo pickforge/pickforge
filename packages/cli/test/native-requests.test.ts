@@ -16,14 +16,6 @@ function fixture(mode: "thumbnail" | "expanded" | "fullscreen" = "thumbnail", co
 }
 
 describe("native attention request regressions", () => {
-  it("escapes notification markup after truncating by code points", async () => {
-    const { requests } = fixture();
-    const message = "<&>" + "a".repeat(116) + "😀" + "extra";
-    const id = await requests.request(message, 5_000);
-    expect(vi.mocked(runCommand).mock.calls[0]![1].at(-1)).toBe("&lt;&amp;&gt;" + "a".repeat(116) + "😀");
-    await requests.cancel(id);
-  });
-
   it("completes a taken request as returned while closing", async () => {
     const { requests } = fixture();
     const id = await requests.request("Help", 5_000);

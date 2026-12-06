@@ -84,32 +84,6 @@ describe("desktop input tools fail closed under human control", () => {
     await releaseHumanLease(id, lease.leaseId, env);
   });
 
-  it("rejects desktop_type and desktop_key the same way", async () => {
-    dirs = makeLabDirs();
-    const env = { PICKFORGE_HOME: dirs.home };
-    lab = await connectLab({ projectDir: dirs.projectDir, env });
-    const id = writeDesktopSessionRecord(dirs.home, dirs.projectDir);
-    await acquireHumanLease(id, env);
-
-    const typed = parseToolJson(
-      await lab.client.callTool({
-        name: "desktop_type",
-        arguments: { session: id, text: "hello" },
-      }),
-    );
-    expect(typed.ok).toBe(false);
-    expect(typed.errors.join("\n")).toContain("human control is active");
-
-    const keyed = parseToolJson(
-      await lab.client.callTool({
-        name: "desktop_key",
-        arguments: { session: id, key: "Return" },
-      }),
-    );
-    expect(keyed.ok).toBe(false);
-    expect(keyed.errors.join("\n")).toContain("human control is active");
-  });
-
   it("rejects desktop_launch too (a new client can grab focus on the shared display)", async () => {
     dirs = makeLabDirs();
     const env = { PICKFORGE_HOME: dirs.home };

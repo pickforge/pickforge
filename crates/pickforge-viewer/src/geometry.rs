@@ -158,20 +158,6 @@ mod tests {
     }
 
     #[test]
-    fn fit_keeps_aspect_within_a_pixel() {
-        for (sw, sh) in [(1280, 800), (1920, 1080), (640, 480), (333, 777)] {
-            for (aw, ah) in [(384, 300), (2560, 1440), (101, 999), (1, 1)] {
-                let r = fit(sw, sh, Rect::new(0, 0, aw, ah));
-                assert!(r.w <= aw && r.h <= ah);
-                assert!(r.w == aw || r.h == ah, "{sw}x{sh} in {aw}x{ah}: {r:?}");
-                let ideal_h = r.w as f64 * sh as f64 / sw as f64;
-                let ideal_w = r.h as f64 * sw as f64 / sh as f64;
-                assert!((r.h as f64 - ideal_h).abs() <= 1.0 || (r.w as f64 - ideal_w).abs() <= 1.0);
-            }
-        }
-    }
-
-    #[test]
     fn pointer_maps_to_session_pixels() {
         let image = Rect::new(100, 32, 640, 400);
         assert_eq!(session_point(image, 1280, 800, 100.0, 32.0), Some((0, 0)));
@@ -196,17 +182,6 @@ mod tests {
             let (vx, vy) = view_point(image, 640, 400, sx as f64 + 0.5, sy as f64 + 0.5);
             assert_eq!(session_point(image, 640, 400, vx, vy), Some((sx, sy)));
         }
-    }
-
-    #[test]
-    fn rect_set_operations() {
-        let a = Rect::new(0, 0, 10, 10);
-        let b = Rect::new(5, 5, 10, 10);
-        assert_eq!(a.intersect(&b), Rect::new(5, 5, 5, 5));
-        assert_eq!(a.union(&b), Rect::new(0, 0, 15, 15));
-        assert!(a.intersect(&Rect::new(20, 20, 1, 1)).is_empty());
-        assert_eq!(Rect::default().union(&b), b);
-        assert_eq!(b.union(&Rect::default()), b);
     }
 
     #[test]

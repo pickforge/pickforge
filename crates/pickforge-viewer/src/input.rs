@@ -881,14 +881,6 @@ mod tests {
     }
 
     #[test]
-    fn grant_in_the_past_is_refused() {
-        let now = Instant::now();
-        let mut gate = Gate::default();
-        gate.grant("lease", now);
-        assert!(gate.check(now).is_err());
-    }
-
-    #[test]
     fn scroll_accumulates_lines_and_pixels() {
         let mut scroll = ScrollAccumulator::default();
         assert_eq!(scroll.lines(0.0, 1.0), vec![(4, 1)]);

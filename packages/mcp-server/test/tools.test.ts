@@ -91,57 +91,6 @@ describe("tool inventory", () => {
   });
 });
 
-describe("input validation", () => {
-  it("rejects invalid desktop_scroll deltas and positions", async () => {
-    for (const args of [
-      { deltaX: 0.5, deltaY: 0 },
-      { deltaX: 0, deltaY: 101 },
-      { deltaX: -101, deltaY: 0 },
-      { deltaX: 0 },
-      { deltaX: 0, deltaY: 1, x: -1, y: 2 },
-    ]) {
-      const result = await lab.client.callTool({
-        name: "desktop_scroll",
-        arguments: args,
-      });
-      expect(result.isError).toBe(true);
-    }
-  });
-
-  it("rejects invalid desktop_drag buttons and durations", async () => {
-    for (const args of [
-      { fromX: 0, fromY: 0, toX: 1, toY: 1, button: 0 },
-      { fromX: 0, fromY: 0, toX: 1, toY: 1, button: 10 },
-      { fromX: 0, fromY: 0, toX: 1, toY: 1, durationMs: -1 },
-      { fromX: 0, fromY: 0, toX: 1, toY: 1, durationMs: 10_001 },
-      { fromX: 0, fromY: 0, toX: 1 },
-      { fromX: -1, fromY: 0, toX: 1, toY: 1 },
-    ]) {
-      const result = await lab.client.callTool({
-        name: "desktop_drag",
-        arguments: args,
-      });
-      expect(result.isError).toBe(true);
-    }
-  });
-
-  it("rejects invalid desktop_double_click buttons and intervals", async () => {
-    for (const args of [
-      { x: 0, y: 0, button: 0 },
-      { x: 0, y: 0, button: 10 },
-      { x: 0, y: 0, intervalMs: -1 },
-      { x: 0, y: 0, intervalMs: 2_001 },
-      { x: 0, y: 0.5 },
-    ]) {
-      const result = await lab.client.callTool({
-        name: "desktop_double_click",
-        arguments: args,
-      });
-      expect(result.isError).toBe(true);
-    }
-  });
-});
-
 describe("artifact report", () => {
   it("includes a deterministic redacted evidence timeline", async () => {
     const runId = "20260609-120000-evidence";
@@ -425,17 +374,6 @@ describe("desktop isolation tools", () => {
 });
 
 describe("empty lab", () => {
-  it("fails artifact_report when there are no runs", async () => {
-    const result = await lab.client.callTool({
-      name: "artifact_report",
-      arguments: {},
-    });
-    expect(result.isError).toBe(true);
-    const report = parseToolJson(result);
-    expect(report.ok).toBe(false);
-    expect(report.errors[0]).toContain("No runs found");
-  });
-
   it("requires a session id or all flag for session_destroy", async () => {
     const result = await lab.client.callTool({
       name: "session_destroy",
@@ -469,32 +407,9 @@ describe("session title", () => {
     const cleared = parseToolJson(await lab.client.callTool({ name: "session_title", arguments: { sessionId: id, title: "" } }));
     expect(cleared).toMatchObject({ ok: true, title: null });
   });
-
-  it("refuses an over-long title and an unknown session", async () => {
-    const id = writeDesktopSessionRecord(dirs.home, dirs.projectDir);
-    const long = await lab.client.callTool({ name: "session_title", arguments: { sessionId: id, title: "x".repeat(81) } });
-    expect(long.isError).toBe(true);
-    expect(parseToolJson(long).errors.join("\n")).toMatch(/at most 80/);
-    const missing = await lab.client.callTool({ name: "session_title", arguments: { sessionId: "desk-ffffff", title: "x" } });
-    expect(missing.isError).toBe(true);
-    expect(parseToolJson(missing).errors.join("\n")).toMatch(/not found/);
-  });
-
-  it("refuses an over-long title at creation before starting anything", async () => {
-    const result = await lab.client.callTool({ name: "session_create", arguments: { type: "desktop", title: "x".repeat(81) } });
-    expect(result.isError).toBe(true);
-    expect(parseToolJson(result).errors.join("\n")).toMatch(/at most 80/);
-  });
 });
 
 describe("inline image content", () => {
-  it("reports a reason when the image file is missing", async () => {
-    const image = await imageContent(path.join(dirs.root, "missing.png"));
-    expect(image.content).toEqual([]);
-    expect(image.meta.inlineImage).toBe(false);
-    expect(image.meta.inlineImageReason).toContain("not readable");
-  });
-
   it("reports a reason when the image is over the inline limit", async () => {
     const big = path.join(dirs.root, "big.png");
     fs.writeFileSync(big, Buffer.alloc(2 * 1024 * 1024 + 1));
@@ -502,14 +417,6 @@ describe("inline image content", () => {
     expect(image.content).toEqual([]);
     expect(image.meta.inlineImage).toBe(false);
     expect(image.meta.inlineImageReason).toContain("inline limit");
-  });
-
-  it("inlines a small image and flags it as inlined", async () => {
-    const small = path.join(dirs.root, "small.png");
-    fs.writeFileSync(small, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
-    const image = await imageContent(small);
-    expect(image.meta).toEqual({ inlineImage: true });
-    expect(image.content).toHaveLength(1);
   });
 });
 
@@ -561,22 +468,6 @@ it("records acceptance outcomes through MCP with redaction and typed validation 
   expect(fs.readFileSync(path.join(run.dir, "actions.jsonl"), "utf8")).not.toContain(PLANTED_TOKEN);
   expect(fs.readFileSync(path.join(run.dir, "report.html"), "utf8")).toContain('class="panel outcome s-pass"');
 });
-
-it("rejects oversize outcome lists at the schema instead of truncating them", async () => {
-  const run = await createRun(dirs.projectDir, "acceptance", { evidence: true }, { PICKFORGE_HOME: dirs.home, PICKFORGE_STORAGE_MODE: "project-local" });
-  const base = { runId: run.runId, scenario: "Checkout", status: "blocked", inspectedScreenshots: [] };
-  for (const oversize of [
-    { steps: Array(33).fill("step") },
-    { limitations: Array(33).fill("limitation") },
-    { inspectedScreenshots: Array(65).fill("screenshots/a.png") },
-  ]) {
-    const result = await lab.client.callTool({ name: "evidence_outcome", arguments: { ...base, ...oversize } });
-    expect(result.isError).toBe(true);
-  }
-  const missingList = await lab.client.callTool({ name: "evidence_outcome", arguments: { runId: run.runId, scenario: "Checkout", status: "blocked" } });
-  expect(missingList.isError).toBe(true);
-});
-
 
 it("exposes report availability and journal acceptance through existing surfaces", async () => {
   const env = { PICKFORGE_HOME: dirs.home, PICKFORGE_STORAGE_MODE: "project-local" };

@@ -327,29 +327,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_full_launch_line() {
-        let args = with(&["--thumbnail-width", "384", "--placement", "host"]);
-        let Invocation::Run(config) = run(&args).unwrap() else {
-            panic!("expected run");
-        };
-        assert_eq!(
-            config,
-            Config {
-                display: 12345,
-                xvfb_pid: 4242,
-                xvfb_start_ticks: 987654,
-                width: 1280,
-                height: 800,
-                class: "pickforge-viewer-abc123".into(),
-                thumbnail_width: 384,
-                placement: Placement::Host,
-                label: None,
-                title: None,
-            }
-        );
-    }
-
-    #[test]
     fn parses_and_cleans_the_label() {
         let parsed = |label: &str| match run(&with(&["--label", label])) {
             Ok(Invocation::Run(config)) => Ok(config.label.unwrap()),

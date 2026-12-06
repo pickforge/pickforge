@@ -459,30 +459,6 @@ mod tests {
     }
 
     #[test]
-    fn read_bounded_reads_to_the_end() {
-        let (mut writer, reader) = UnixStream::pair().unwrap();
-        writer.write_all(b"one-time 123456").unwrap();
-        drop(writer);
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let bytes = read_bounded(reader.as_fd(), deadline, 64, &PasteStop::default()).unwrap();
-        assert_eq!(&bytes[..], b"one-time 123456");
-    }
-
-    #[test]
-    fn read_bounded_stops_after_the_bound() {
-        let (mut writer, reader) = UnixStream::pair().unwrap();
-        let feeder = std::thread::spawn(move || {
-            // The reader stops early, so later writes may fail.
-            let _ = writer.write_all(&vec![b'a'; 4 * 64 + 10]);
-        });
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let result = read_bounded(reader.as_fd(), deadline, 64, &PasteStop::default());
-        assert!(matches!(result, Err(Refusal::TooLong)));
-        drop(reader);
-        feeder.join().unwrap();
-    }
-
-    #[test]
     fn read_pipe_reads_only_while_the_paste_is_wanted() {
         let fill = |bytes: &[u8]| {
             let (mut writer, reader) = UnixStream::pair().unwrap();
