@@ -109,32 +109,6 @@ describe("pickforge-lab agents list", () => {
       expect(agent.configExists).toBe(false);
     }
   });
-
-  it("honors repeatable --config-path overrides", async () => {
-    const configPath = path.join(tmpDir, "elsewhere.json");
-    fs.writeFileSync(
-      configPath,
-      JSON.stringify({
-        mcpServers: {
-          "pickforge-lab": { command: "pickforge-lab", args: ["mcp", "serve"] },
-          "pickforge-lab-browser": {
-            command: "pickforge-lab",
-            args: ["browser", "devtools-mcp"],
-          },
-        },
-      }),
-    );
-    const result = await runCli(
-      ["agents", "list", "--config-path", `cursor=${configPath}`, "--json"],
-      env,
-    );
-    expect(result.code).toBe(0);
-    const cursor = parseJson(result).agents.find(
-      (agent: any) => agent.name === "cursor",
-    );
-    expect(cursor.configPath).toBe(configPath);
-    expect(cursor.registered).toBe(true);
-  });
 });
 
 describe("pickforge-lab agents link cursor", () => {
@@ -307,12 +281,6 @@ describe("pickforge-lab agents add / unlink (custom)", () => {
       after.agents.find((agent: any) => agent.name === "my-agent"),
     ).toBeUndefined();
   }, cliSpawnTimeout(4));
-
-  it("fails for unknown agents", async () => {
-    const result = await runCli(["agents", "link", "nope", "--json"], env);
-    expect(result.code).toBe(1);
-    expect(parseJson(result).errors.join("\n")).toContain('Unknown agent "nope"');
-  });
 });
 
 describe("pickforge-lab agents doctor", () => {

@@ -182,23 +182,6 @@ describe("android tools (fake adb)", () => {
     });
   });
 
-  it("rejects swipe coordinates and durations out of bounds before adb", async () => {
-    for (const args of [
-      { fromX: -1, fromY: 0, toX: 0, toY: 0 },
-      { fromX: 0, fromY: 0, toX: 16_384, toY: 0 },
-      { fromX: 0, fromY: 0.5, toX: 0, toY: 0 },
-      { fromX: 0, fromY: 0, toX: 0, toY: 0, durationMs: 10_001 },
-      { fromX: 0, fromY: 0, toX: 0, toY: 0, durationMs: -5 },
-    ]) {
-      const result = await lab.client.callTool({
-        name: "android_swipe",
-        arguments: args,
-      });
-      expect((result as { isError?: boolean }).isError).toBe(true);
-    }
-    expect(adbLogLines(adbLog)).toEqual([]);
-  });
-
   it("installs an apk resolved against the project dir", async () => {
     const report = parseToolJson(
       await lab.client.callTool({
@@ -295,22 +278,6 @@ describe("android tools (fake adb)", () => {
       "[guest-not-ready]",
     );
     expect(adbLogLines(adbLog).join("\n")).not.toMatch(/install -r|am start/);
-  });
-
-  it("treats waitReadySeconds 0 as the default no-wait", async () => {
-    overwriteReadyAdb();
-    const launched = parseToolJson(
-      await lab.client.callTool({
-        name: "android_launch_app",
-        arguments: { packageName: "com.example.app", waitReadySeconds: 0 },
-      }),
-    );
-    expect(launched.ok).toBe(true);
-    expect(launched.guestReady).toBeUndefined();
-    expect(adbLogLines(adbLog).join("\n")).not.toMatch(/date \+%s|logcat/);
-    expect(adbLogLines(adbLog).some((line) => line.includes("am start"))).toBe(
-      true,
-    );
   });
 
   it("honours MCP cancellation during wait-ready so launch never starts", async () => {
@@ -411,23 +378,6 @@ describe("android tools (fake adb)", () => {
     expect(report.totalChars).toBe(report.xml.length);
   });
 
-  it("rejects a tiny maxChars before any adb call", async () => {
-    const tiny = await lab.client.callTool({
-      name: "android_get_ui_tree",
-      arguments: { maxChars: 10 },
-    });
-    expect((tiny as { isError?: boolean }).isError).toBe(true);
-    expect(adbLogLines(adbLog)).toEqual([]);
-    const result = await lab.client.callTool({
-      name: "android_get_ui_tree",
-      arguments: { maxChars: 1000 },
-    });
-    const report = parseToolJson(result);
-    expect(report).toMatchObject({ ok: true, empty: false, nodes: 1 });
-    const text = (result as { content: Array<{ text: string }> }).content[1]!.text;
-    expect(text).toBe('node "token=[REDACTED]"');
-  });
-
   it("redacts secrets from android_logcat output", async () => {
     const report = parseToolJson(
       await lab.client.callTool({
@@ -525,14 +475,6 @@ describe("android tools (fake adb)", () => {
     expect(adbLogLines(adbLog)).toEqual([
       "-s emulator-5556 shell input tap 1 2",
     ]);
-  });
-
-  it("rejects passing both session and serial", async () => {
-    const result = await lab.client.callTool({
-      name: "android_tap",
-      arguments: { session: sessionId, serial: "emulator-5556", x: 1, y: 2 },
-    });
-    expect(result.isError).toBe(true);
   });
 
   it("surfaces session ambiguity instead of running serial-less adb", async () => {

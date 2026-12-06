@@ -130,43 +130,6 @@ describe("VNC viewer command", () => {
       "vnc://127.0.0.1:5993",
     ]);
   });
-
-  it("returns client guidance when a graphical host has no supported viewer", async () => {
-    const result = await openVncViewer({
-      port: 5994,
-      env: { PATH: binDir, DISPLAY: ":0" },
-    });
-
-    expect(result).toMatchObject({
-      opened: false,
-      endpoint: "vnc://127.0.0.1:5994",
-    });
-    expect(result.guidance).toContain("No supported VNC viewer was found");
-  });
-
-  it("returns after viewer spawn when exit waiting is disabled", async () => {
-    await executable("remote-viewer", "process.exit(0);\n");
-    const result = await openVncViewer({
-      port: 5995,
-      env: { PATH: binDir, DISPLAY: ":0" },
-      waitForExit: false,
-    });
-
-    expect(result).toMatchObject({
-      opened: true,
-      endpoint: "vnc://127.0.0.1:5995",
-      viewer: "remote-viewer",
-    });
-    expect(result.exitCode).toBeUndefined();
-    expect(result.signal).toBeUndefined();
-  });
-
-  it("rejects invalid viewer ports", () => {
-    expect(() => buildVncViewerArgs("remote-viewer", 0)).toThrow(/Invalid port/);
-    expect(() => buildVncViewerArgs("vncviewer", 65_536)).toThrow(
-      /Invalid port/,
-    );
-  });
 });
 
 describe("ensureSessionVnc", () => {

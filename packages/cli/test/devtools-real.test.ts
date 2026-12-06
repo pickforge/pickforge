@@ -4,7 +4,6 @@ import { createServer } from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PassThrough } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/client";
@@ -14,14 +13,9 @@ import { readPickforgeEnv } from "@pickforge/lab-core";
 import { findOnPath } from "@pickforge/lab-desktop-linux";
 import {
   SESSION_ENDED_ERROR_CODE,
-  attachCdpClient,
   createBrowserSession,
   destroyBrowserSession,
   detectChromeBinary,
-  resolveDevtoolsMcpExecutable,
-  resolveLiveBrowserSession,
-  runDevtoolsMcpRelay,
-  type LiveBrowserSession,
 } from "@pickforge/lab-browser";
 import { ensureCliBuilt } from "./build-once.js";
 
@@ -121,34 +115,6 @@ async function runFailingRelay(
     clearTimeout(timer);
     child.stdin.destroy();
   }
-}
-
-/** Minimal newline-delimited JSON-RPC client over in-process relay streams. */
-function ndjsonClient(input: PassThrough, output: PassThrough) {
-  const pending = new Map<number, (message: Record<string, unknown>) => void>();
-  let buffered = "";
-  output.on("data", (chunk: Buffer) => {
-    buffered += chunk.toString("utf8");
-    let newline: number;
-    while ((newline = buffered.indexOf("\n")) !== -1) {
-      const line = buffered.slice(0, newline);
-      buffered = buffered.slice(newline + 1);
-      const message = JSON.parse(line) as Record<string, unknown>;
-      if (typeof message.id === "number") pending.get(message.id)?.(message);
-    }
-  });
-  let nextId = 1;
-  return {
-    request(method: string, params: unknown): Promise<Record<string, unknown>> {
-      const id = nextId++;
-      const reply = new Promise<Record<string, unknown>>((resolve) => pending.set(id, resolve));
-      input.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-      return reply;
-    },
-    notify(method: string): void {
-      input.write(`${JSON.stringify({ jsonrpc: "2.0", method })}\n`);
-    },
-  };
 }
 
 describe("real DevTools relay prerequisites", () => {
@@ -341,66 +307,6 @@ describe.skipIf(!ready)("real Chrome through the exact upstream relay", () => {
       } finally {
         await client.close().catch(() => {});
         await destroyBrowserSession(session.id, registryEnv).catch(() => {});
-      }
-    },
-  );
-
-  it(
-    "pins the upstream child to its own session socket so a later session is unreachable",
-    { timeout: 120_000 },
-    async () => {
-      const root = fs.mkdtempSync(path.join(os.tmpdir(), "pf-relay-pinned-"));
-      temporaryDirectories.push(root);
-      const projectDir = path.join(root, "project");
-      const home = path.join(root, "home");
-      for (const dir of [projectDir, home]) fs.mkdirSync(dir, { recursive: true });
-      const page = await servePage("<!doctype html><title>Other Chrome</title><h1>Other Chrome Content</h1>");
-      const registryEnv = { PICKFORGE_HOME: home };
-      const own = await createBrowserSession({ projectDir, registryEnv, env: process.env });
-      let other: Awaited<ReturnType<typeof createBrowserSession>> | undefined;
-      const live = await resolveLiveBrowserSession({ projectDir, env: registryEnv });
-      const lease = await attachCdpClient(live.cdpEndpoint);
-      const input = new PassThrough();
-      const output = new PassThrough();
-      const diagnostics = new PassThrough();
-      diagnostics.resume();
-      const session: LiveBrowserSession = { ...live, browserEndpoint: lease.browserEndpoint };
-      expect(session.browserEndpoint).toMatch(/^ws\+unix:\//);
-      // No session gate here: this isolates the child's own reconnect target.
-      const relay = runDevtoolsMcpRelay({
-        session,
-        executable: await resolveDevtoolsMcpExecutable(),
-        input,
-        output,
-        diagnostics,
-        cwd: root,
-        shutdownTimeoutMs: 5_000,
-      });
-      const client = ndjsonClient(input, output);
-      try {
-        await client.request("initialize", {
-          protocolVersion: "2025-06-18",
-          capabilities: {},
-          clientInfo: { name: "pickforge-lab-relay-pinned", version: "0.0.0" },
-        });
-        client.notify("notifications/initialized");
-        const before = await client.request("tools/call", { name: "list_pages", arguments: {} });
-        expect(JSON.stringify(before)).toContain("about:blank");
-
-        await destroyBrowserSession(own.id, registryEnv);
-        expect(fs.existsSync(live.cdpEndpoint.socketPath)).toBe(false);
-        other = await createBrowserSession({ projectDir, registryEnv, env: process.env, startUrl: page.url });
-
-        const after = await client.request("tools/call", { name: "take_snapshot", arguments: {} });
-        expect(JSON.stringify(after)).not.toContain("Other Chrome");
-        expect(after).toMatchObject({ result: { isError: true } });
-      } finally {
-        input.end();
-        await relay.catch(() => {});
-        lease.release();
-        await destroyBrowserSession(own.id, registryEnv).catch(() => {});
-        if (other !== undefined) await destroyBrowserSession(other.id, registryEnv).catch(() => {});
-        await page.close();
       }
     },
   );

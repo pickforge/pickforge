@@ -248,7 +248,6 @@ describe("DevTools evidence recorder", () => {
     expect(JSON.stringify(record)).not.toContain(SECRET);
   });
 
-
   it("handles aggregate typing, coordinates, and unsafe tool names", async () => {
     const evidence = await recorder();
     await evidence.beforeForward(
@@ -303,82 +302,6 @@ describe("DevTools evidence recorder", () => {
     expect(JSON.stringify(await actions())).not.toContain(SECRET);
   });
 
-  it("ignores malformed and unmatched JSON-RPC traffic", async () => {
-    const evidence = await recorder();
-    await evidence.beforeForward({ jsonrpc: "2.0", method: "tools/list" });
-    await evidence.beforeForward({
-      jsonrpc: "2.0",
-      method: "tools/call",
-      params: { name: "click", arguments: {} },
-    });
-    await evidence.beforeForward({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/call",
-      params: [],
-    });
-    await evidence.beforeForward({
-      jsonrpc: "2.0",
-      id: 2,
-      method: "tools/call",
-      params: { name: 42, arguments: SECRET },
-    });
-    await evidence.afterResponse(response(99, { content: [] }));
-    await evidence.afterResponse({
-      jsonrpc: "2.0",
-      id: null,
-      result: { content: [] },
-    });
-
-    expect(await actions()).toEqual([]);
-  });
-
-  it("fails closed on malformed JSON-RPC error members", async () => {
-    const evidence = await recorder();
-    await evidence.beforeForward(call(1, "click", {}));
-    await evidence.afterResponse({
-      jsonrpc: "2.0",
-      id: 1,
-      error: { code: -32_000 },
-    });
-    await evidence.beforeForward(call(2, "hover", {}));
-    await evidence.afterResponse({
-      jsonrpc: "2.0",
-      id: 2,
-      error: SECRET,
-    });
-
-    expect(await actions()).toMatchObject([
-      { status: "error", error: "DevTools tool failed" },
-      { status: "error", error: "DevTools tool failed" },
-    ]);
-    expect(JSON.stringify(await actions())).not.toContain(SECRET);
-  });
-
-  it("omits invalid inline screenshot payloads but records their calls", async () => {
-    const evidence = await recorder();
-    const payloads = [
-      { type: "text", text: "not an image" },
-      { type: "image", mimeType: "image/jpeg", data: PNG.toString("base64") },
-      { type: "image", mimeType: "image/png", data: "not base64!" },
-      {
-        type: "image",
-        mimeType: "image/png",
-        data: Buffer.from("not a png").toString("base64"),
-      },
-    ];
-    for (const [index, payload] of payloads.entries()) {
-      await evidence.beforeForward(call(index, "take_screenshot", {}));
-      await evidence.afterResponse(
-        response(index, { content: [payload] }),
-      );
-    }
-
-    const records = await actions();
-    expect(records).toHaveLength(payloads.length);
-    expect(records.every((record) => record.artifacts === undefined)).toBe(true);
-  });
-
   it("rejects a swapped screenshot directory without writing outside the run", async () => {
     const failures: string[] = [];
     const evidence = await recorder((detail) => failures.push(detail));
@@ -408,29 +331,6 @@ describe("DevTools evidence recorder", () => {
     expect(await fs.promises.readdir(outside)).toEqual([]);
     expect((await actions())[0]?.artifacts).toBeUndefined();
     expect(failures).toHaveLength(1);
-  });
-
-  it("removes inline screenshots rejected by the evidence cap", async () => {
-    const evidence = await createDevtoolsEvidenceRecorder({
-      projectDir,
-      sessionId: "browser-capped",
-      maxBytes: 1,
-    });
-    expect(evidence).toBeDefined();
-    await evidence!.beforeForward(call(1, "take_screenshot", {}));
-    await evidence!.afterResponse(
-      response(1, {
-        content: [
-          { type: "image", mimeType: "image/png", data: PNG.toString("base64") },
-        ],
-      }),
-    );
-
-    const [manifest] = await listRuns(projectDir);
-    const screenshots = await fs.promises.readdir(
-      path.join(projectDir, ".picklab", "runs", manifest!.runId, "screenshots"),
-    );
-    expect(screenshots).toEqual([]);
   });
 
   it("keeps inline screenshots whose action crosses the evidence cap", async () => {

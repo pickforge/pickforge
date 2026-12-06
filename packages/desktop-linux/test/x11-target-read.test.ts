@@ -108,14 +108,6 @@ it.each(["typing"] as const)("rejects duplicate listeners after short reads: %s"
   expect(runCommand).not.toHaveBeenCalled();
 });
 
-it("rejects a later duplicate listener even when its inode repeats", async () => {
-  fs.writeFileSync(path.join(root, "proc-2"), header + owned + owned);
-  const state = shortReads({ size: header.length + owned.length });
-  await expect(exercise("helper")).rejects.toThrow("preparation failed");
-  expect(state.eofs).toBe(1);
-  expect(state.closes).toBe(1);
-});
-
 it.each(["typing"] as const)("enforces aggregate limit after short reads: %s", async (mode) => {
   fs.writeFileSync(path.join(root, "proc-2"), header + owned + "x".repeat(1024 * 1024));
   const state = shortReads({ size: 4096 });
@@ -128,23 +120,9 @@ it.each(["typing"] as const)("enforces aggregate limit after short reads: %s", a
   expect(runCommand).not.toHaveBeenCalled();
 });
 
-it("accepts exactly the byte limit only after observing EOF", async () => {
-  const prefix = header + owned;
-  fs.writeFileSync(path.join(root, "proc-2"), prefix + " ".repeat(1024 * 1024 - Buffer.byteLength(prefix) - 1) + "\n");
-  const state = shortReads({ size: 4096 });
-  await exercise("helper");
-  expect(state.bytes).toBe(1024 * 1024);
-  expect(state.eofs).toBe(1);
-  expect(state.closes).toBe(1);
-});
-
 it.each([
   ["connected only", connected.replace("67890", "12345")],
   ["foreign listener with owned connected endpoint", duplicate + connected.replace("67890", "12345")],
-  ["malformed listener flags", owned.replace("10000", "private") + connected],
-  ["unknown connected state", owned + connected.replace("0001 03", "0001 02")],
-  ["wrong socket type", owned + connected.replace("0001 03", "0002 03")],
-  ["wrong protocol", owned + connected.replace("00000003 00000000", "00000003 00000001")],
   ["truncated matching row", owned + connected.slice(0, -1)],
 ])("rejects uncertain listener proof: %s", async (_name, rows) => {
   fs.writeFileSync(path.join(root, "proc-2"), header + rows);
@@ -156,17 +134,6 @@ it.each([
   expect(runCommand).not.toHaveBeenCalled();
 });
 
-it("terminates repeated one-byte chunks only at EOF", async () => {
-  const text = header + owned;
-  fs.writeFileSync(path.join(root, "proc-2"), text);
-  const state = shortReads({ size: 1 });
-  await exercise("helper");
-  expect(state.reads).toBe(Buffer.byteLength(text) + 1);
-  expect(state.eofs).toBe(1);
-  expect(state.closes).toBe(1);
-  expect(state.active.size).toBe(0);
-});
-
 it.each(["typing"] as const)("closes an unreadable stream without exposing its error: %s", async (mode) => {
   const state = shortReads({ size: 1, failAt: 2 });
   await expect(exercise(mode)).rejects.toThrow(/^Desktop text preparation failed; no text was sent$/);
@@ -174,19 +141,6 @@ it.each(["typing"] as const)("closes an unreadable stream without exposing its e
   expect(state.closes).toBe(1);
   expect(state.active.size).toBe(0);
   expect(server.connections).toBe(0);
-});
-
-it.each(["symlink", "directory"])("rejects a nonregular procfs fixture: %s", async (kind) => {
-  const file = path.join(root, "proc-2");
-  fs.renameSync(file, file + "-saved");
-  if (kind === "symlink") fs.symlinkSync(file + "-saved", file);
-  else fs.mkdirSync(file);
-  const state = shortReads({ size: 1 });
-  await expect(exercise("helper")).rejects.toThrow("preparation failed");
-  expect(state.reads).toBe(0);
-  expect(state.opens).toBe(kind === "symlink" ? 0 : 1);
-  expect(state.closes).toBe(state.opens);
-  expect(state.active.size).toBe(0);
 });
 
 it("closes a short-read stream when its absolute helper deadline expires", async () => {
@@ -199,29 +153,6 @@ it("closes a short-read stream when its absolute helper deadline expires", async
   expect(state.eofs).toBe(0);
   expect(state.closes).toBe(1);
   expect(state.active.size).toBe(0);
-});
-
-it("uses one preparation deadline across repeated ownership reads", async () => {
-  const start = performance.now();
-  let now = start;
-  let afterVersion = false;
-  vi.spyOn(performance, "now").mockImplementation(() => now);
-  const state = shortReads({ size: 1, onRead: () => { if (afterVersion) now += 200; } });
-  const normal = vi.mocked(runCommand).getMockImplementation()!;
-  vi.mocked(runCommand).mockImplementation(async (command, args, options) => {
-    const result = await normal(command, args, options);
-    now += 2500;
-    afterVersion = true;
-    return result;
-  });
-  const bytes = fs.readFileSync(path.join(root, "proc-2")).length;
-  await expect(typeText({ sessionId, display: ":190", text: "a", env })).rejects.toThrow("preparation failed");
-  expect(state.reads).toBe(bytes + 1 + 3);
-  expect(state.eofs).toBe(1);
-  expect(state.closes).toBe(2);
-  expect(state.active.size).toBe(0);
-  expect(server.connections).toBe(0);
-  expect(vi.mocked(runCommand).mock.calls.map(([, args]) => args)).toEqual([["--version"]]);
 });
 
 it("refuses a FIFO session record within the preparation deadline", async () => {

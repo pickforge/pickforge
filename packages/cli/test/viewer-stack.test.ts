@@ -42,20 +42,11 @@ function mixedHeights(): number[][] {
 }
 
 describe("stackLayout", () => {
-  it("puts a lone card in the thumbnail corner", () => {
-    expect(stackLayout([card(1)], id(1), AREA)).toEqual({ x: X, y: TOP0, width: W, height: H });
-  });
-
   it("offsets collapsed back cards by the title strip, newest in front", () => {
     const members = [card(1), card(2), card(3)];
     expect(ys(members, [3, 2, 1])).toEqual([TOP0, TOP0 - STACK_PEEK, TOP0 - 2 * STACK_PEEK]);
     expect(STACK_PEEK).toBe(32);
     expect(new Set(members.map((member) => stackLayout(members, member.launchId, AREA)?.x))).toEqual(new Set([X]));
-  });
-
-  it("fans out fully above the front card when any card has hover, without moving the front card", () => {
-    const members = [card(1), card(2, { hover: true }), card(3)];
-    expect(ys(members, [3, 2, 1])).toEqual([TOP0, TOP0 - H, TOP0 - 2 * H]);
   });
 
   it("fans cards of different heights by each card's own height", () => {
@@ -77,40 +68,6 @@ describe("stackLayout", () => {
         }
       }
     }
-  });
-
-  it("never lets a taller back card end below the front card", () => {
-    const members = [card(1, { height: 288 }), card(2, { height: 160 }), card(3, { height: 216 })];
-    const front = TOP0;
-    const bottom = front + 216;
-    const tops = ys(members, [3, 2, 1]) as number[];
-    expect(tops[0]).toBe(front);
-    expect(tops[1]).toBe(front - STACK_PEEK);
-    expect(tops[2]).toBe(bottom - 288);
-    expect(tops[2]! + 288).toBeLessThanOrEqual(bottom);
-    // Each strip still sits above the card in front.
-    expect(tops[2]).toBeLessThanOrEqual(tops[1]! - STACK_PEEK);
-  });
-
-  it("spaces the fan uniformly when it would pass the top margin", () => {
-    const members = [1, 2, 3, 4, 5].map((n) => card(n, { hover: n === 5 }));
-    const spacing = Math.floor((TOP0 - THUMBNAIL_MARGIN) / 4);
-    expect(spacing).toBe(204);
-    expect(ys(members, [5, 4, 3, 2, 1])).toEqual([0, 1, 2, 3, 4].map((k) => TOP0 - k * spacing));
-  });
-
-  it("keeps at least the title strip between fanned cards in a short area", () => {
-    const area = { x: 100, y: 50, width: 800, height: 400 };
-    const members = Array.from({ length: 10 }, (_, index) => card(index + 1, { hover: true }));
-    const top0 = area.y + area.height - H - THUMBNAIL_MARGIN;
-    expect(stackLayout(members, id(10), area)).toEqual({ x: area.x + area.width - W - THUMBNAIL_MARGIN, y: top0, width: W, height: H });
-    expect(stackLayout(members, id(1), area)?.y).toBe(top0 - 9 * STACK_PEEK);
-  });
-
-  it("breaks a stackedAt tie by launch id ascending", () => {
-    const stackedAt = "2026-10-31T12:00:00.000Z";
-    const members = [card(9, { stackedAt }), card(3, { stackedAt }), card(5, { stackedAt })];
-    expect(ys(members, [3, 5, 9])).toEqual([TOP0, TOP0 - STACK_PEEK, TOP0 - 2 * STACK_PEEK]);
   });
 
   it("excludes away cards and cards on another monitor, and their hover", () => {

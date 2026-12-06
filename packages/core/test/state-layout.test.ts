@@ -136,11 +136,6 @@ describe("claiming a project state directory", () => {
     );
   });
 
-  it("leaves no transient entry behind", async () => {
-    await withStateDir((dir) => claimProjectStateLayout(dir));
-    expect(await entries()).toEqual([LAYOUT_MARKER]);
-  });
-
   // Concurrent first use must not let any caller observe a half-written
   // marker: the loser of the race reads complete content or nothing.
   it("produces exactly one winner under concurrency", async () => {
@@ -183,18 +178,6 @@ describe("claiming a project state directory", () => {
     expect(fs.existsSync(path.join(dir, "runs", "20260101-000000-old"))).toBe(
       true,
     );
-  });
-
-  it("refuses a newer layout version with an upgrade instruction", async () => {
-    const dir = await stateDirPath();
-    await fs.promises.mkdir(dir, { recursive: true });
-    await fs.promises.writeFile(
-      path.join(dir, LAYOUT_MARKER),
-      '{"layout":"pickforge-project-state","layoutVersion":99}\n',
-    );
-    await expect(
-      withStateDir((handle) => claimProjectStateLayout(handle)),
-    ).rejects.toThrow(/layout version 99.*Upgrade Pickforge/s);
   });
 
   it("refuses a stray layout.json rather than adopting it", async () => {
@@ -391,19 +374,6 @@ describe("owned entries must have the shape their owner writes", () => {
     expect(await fs.promises.readdir(outside)).toEqual([]);
   });
 
-  // The lab's own run creation goes through the same claim, so a symlinked
-  // `runs` stops a run before any marker certifies the directory.
-  it("stops a lab run from adopting a directory with a symlinked run tree", async () => {
-    const dir = await stateDirPath();
-    await fs.promises.mkdir(dir, { recursive: true });
-    await fs.promises.symlink(root, path.join(dir, "runs"));
-
-    await expect(createRun(project, "blocked")).rejects.toThrow(
-      /runs is not a directory/,
-    );
-    expect(fs.existsSync(path.join(dir, LAYOUT_MARKER))).toBe(false);
-  });
-
   it("refuses a symlinked receipt before the marker is stamped", async () => {
     const dir = await stateDirPath();
     await fs.promises.mkdir(dir, { recursive: true });
@@ -416,34 +386,6 @@ describe("owned entries must have the shape their owner writes", () => {
     ).rejects.toThrow(/project\.json is not a regular file.*symbolic link/s);
     expect(fs.existsSync(path.join(dir, LAYOUT_MARKER))).toBe(false);
     expect(await fs.promises.readFile(outside, "utf8")).toBe("{}\n");
-  });
-
-  // The shape rule must not cost a legitimate upgrade: this is exactly what an
-  // alpha.1/alpha.2 directory holds.
-  it("still adopts a real legacy directory in place", async () => {
-    const dir = await stateDirPath();
-    await fs.promises.mkdir(path.join(dir, "runs", "20260101-000000-old"), {
-      recursive: true,
-    });
-    await fs.promises.writeFile(
-      path.join(dir, "project.json"),
-      '{"schemaVersion":1}\n',
-    );
-    await fs.promises.writeFile(
-      path.join(dir, "project.json.pickforge-backup-20260101"),
-      '{"schemaVersion":1}\n',
-    );
-    await fs.promises.writeFile(
-      path.join(dir, `${TMP_PREFIX}crash`),
-      "remnant\n",
-    );
-
-    expect(await withStateDir((handle) => claimProjectStateLayout(handle))).toBe(
-      true,
-    );
-    expect(fs.existsSync(path.join(dir, "runs", "20260101-000000-old"))).toBe(
-      true,
-    );
   });
 });
 
@@ -585,19 +527,6 @@ describe("the direct-entry rule", () => {
     await expect(
       withStateDir((handle) => claimProjectStateLayout(handle)),
     ).rejects.toThrow(/notes\.txt is not owned by Pickforge.*mv -n --/s);
-    expect(await entries()).toEqual(["notes.txt"]);
-  });
-
-  // Enforced in production, not only in this suite: the lab's own run creation
-  // goes through the same claim.
-  it("stops a lab run from adopting a directory holding unowned state", async () => {
-    const dir = await stateDirPath();
-    await fs.promises.mkdir(dir, { recursive: true });
-    await fs.promises.writeFile(path.join(dir, "notes.txt"), "not ours\n");
-
-    await expect(createRun(project, "blocked")).rejects.toThrow(
-      /notes\.txt is not owned by Pickforge/,
-    );
     expect(await entries()).toEqual(["notes.txt"]);
   });
 

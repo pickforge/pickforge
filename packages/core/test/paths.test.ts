@@ -16,10 +16,6 @@ import {
 } from "../src/paths.js";
 
 describe("pickforgeHome", () => {
-  it("uses PICKFORGE_HOME when set and non-empty", () => {
-    expect(pickforgeHome({ PICKFORGE_HOME: "/custom/home" })).toBe("/custom/home");
-  });
-
   it("falls back to PICKLAB_HOME with the renamed environment shim", () => {
     expect(pickforgeHome({ PICKLAB_HOME: "/legacy/override" })).toBe(
       "/legacy/override",

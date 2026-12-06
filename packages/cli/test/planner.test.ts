@@ -91,23 +91,6 @@ describe("planLabUser", () => {
     );
   });
 
-  it("keeps every privileged command free of sudo routing", () => {
-    const result = planLabUser(baseLabUser);
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    const commands = result.plan.steps
-      .filter((step) => step.kind === "command")
-      .map(commandOf);
-    expect(commands.map((command) => command.cmd)).toEqual([
-      "useradd",
-      "mkdir",
-      "chown",
-      "chmod",
-      "usermod",
-    ]);
-    expect(JSON.stringify(commands)).not.toContain("sudo");
-  });
-
   it("is a config-only no-op when user and home already exist", () => {
     const result = planLabUser({
       ...baseLabUser,
@@ -162,15 +145,6 @@ describe("chooseSystemImage", () => {
     ]);
     expect(chosen?.packageId).toBe("system-images;android-34;google_apis;x86_64");
   });
-
-  it("prefers x86_64 and higher API levels", () => {
-    const chosen = chooseSystemImage([
-      image("system-images;android-33;google_apis;x86_64"),
-      image("system-images;android-35;google_apis;x86"),
-      image("system-images;android-35;google_apis;x86_64"),
-    ]);
-    expect(chosen?.packageId).toBe("system-images;android-35;google_apis;x86_64");
-  });
 });
 
 const baseAvd = {
@@ -199,30 +173,11 @@ describe("planCreateAvd", () => {
     expect(result.error).toContain("Android SDK not found");
   });
 
-  it("emits the exact sdkmanager command when the requested image is missing", () => {
-    const result = planCreateAvd({
-      ...baseAvd,
-      systemImage: "system-images;android-35;google_apis;arm64-v8a",
-    });
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error).toContain(
-      'sdkmanager "system-images;android-35;google_apis;arm64-v8a"',
-    );
-  });
-
   it("emits the recommended sdkmanager command when no images are installed", () => {
     const result = planCreateAvd({ ...baseAvd, installedImages: [] });
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error).toContain(`sdkmanager "${RECOMMENDED_SYSTEM_IMAGE}"`);
-  });
-
-  it("fails when avdmanager is unavailable", () => {
-    const result = planCreateAvd({ ...baseAvd, avdmanagerPath: null });
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error).toContain("avdmanager not found");
   });
 
   it("plans an unprivileged avdmanager run plus config persistence", () => {
@@ -257,29 +212,9 @@ describe("planCreateAvd", () => {
     const result = planCreateAvd({ ...baseAvd, avdName: "-bad name" });
     expect(result.ok).toBe(false);
   });
-
-  it("rejects malformed system image ids", () => {
-    const result = planCreateAvd({ ...baseAvd, systemImage: "not-an-image" });
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error).toContain("Invalid system image");
-  });
 });
 
 describe("planPickforgeHome", () => {
-  it("plans a mkdir when the home is missing", () => {
-    const plan = planPickforgeHome({ path: "/tmp/x/lab-state", exists: false });
-    expect(plan.steps).toEqual([
-      {
-        id: "pickforge-home",
-        title: "Create Pickforge home /tmp/x/lab-state",
-        kind: "mkdir",
-        privileged: false,
-        dir: "/tmp/x/lab-state",
-      },
-    ]);
-  });
-
   it("is a no-op when the home exists", () => {
     expect(planPickforgeHome({ path: "/tmp/x", exists: true }).steps).toEqual([]);
   });

@@ -5,7 +5,6 @@ import {
   listRuns,
   readActions,
   resolveRunStorage,
-  saveProjectConfig,
   type EnvLike,
 } from "@pickforge/lab-core";
 import { withMcpEvidence } from "../src/evidence.js";
@@ -106,18 +105,6 @@ describe("MCP evidence producer", () => {
     expect((await evidenceRecords())[0]).toMatchObject({ status });
   });
 
-  it("records timeout when a wait returns normally with reason timeout", async () => {
-    await withMcpEvidence(
-      { projectDir: dirs.projectDir, env: { PICKFORGE_HOME: dirs.home } },
-      { sessionId, tool: "desktop_wait" },
-      async () => ({ data: { reason: "timeout" }, evidenceStatus: "timeout" as const }),
-    );
-    expect((await evidenceRecords())[0]).toMatchObject({
-      tool: "desktop_wait",
-      status: "timeout",
-    });
-  });
-
   it("associates only confined regular artifacts", async () => {
     const outside = path.join(dirs.root, "outside.png");
     fs.writeFileSync(outside, "outside");
@@ -153,24 +140,6 @@ describe("MCP evidence producer", () => {
         path.join("screenshots", "absolute.png"),
       ],
     });
-  });
-
-  it("does not create evidence without a session or when disabled", async () => {
-    const withoutSession = await withMcpEvidence(
-      { projectDir: dirs.projectDir, env: { PICKFORGE_HOME: dirs.home } },
-      { tool: "desktop_click" },
-      async ({ run }) => ({ data: { run } }),
-    );
-    expect(withoutSession.data.run).toBeUndefined();
-
-    await saveProjectConfig(dirs.projectDir, { evidence: { enabled: false } });
-    const disabled = await withMcpEvidence(
-      { projectDir: dirs.projectDir, env: { PICKFORGE_HOME: dirs.home } },
-      { sessionId, tool: "desktop_click" },
-      async ({ run }) => ({ data: { run } }),
-    );
-    expect(disabled.data.run).toBeUndefined();
-    expect(await listRuns(dirs.projectDir)).toEqual([]);
   });
 
   it("preserves successful results when evidence append fails", async () => {

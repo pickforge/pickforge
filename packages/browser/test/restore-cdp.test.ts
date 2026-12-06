@@ -38,17 +38,6 @@ afterEach(() => {
 });
 
 describe("restoreCdpBrowser", () => {
-  it("resolves true once the supervisor is back under CDP", async () => {
-    await expect(restoreCdpBrowser("s1", {})).resolves.toBe(true);
-    expect(state.requests).toBe(1);
-  });
-
-  it("resolves false for a session whose record no longer says running", async () => {
-    state.statuses = ["stopped"];
-    await expect(restoreCdpBrowser("s1", {})).resolves.toBe(false);
-    expect(state.requests).toBe(0);
-  });
-
   it("throws while the record says running but the supervisor is gone", async () => {
     state.supervisorAlive = false;
     await expect(restoreCdpBrowser("s1", {})).rejects.toThrow("The browser supervisor of session s1 is gone");

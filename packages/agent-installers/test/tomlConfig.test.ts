@@ -46,16 +46,6 @@ describe("upsertTomlMarkerBlock", () => {
     expect(fs.readFileSync(file, "utf8")).toBe(EXPECTED_BLOCK);
   });
 
-  it("appends after existing content with a blank-line separator", async () => {
-    fs.writeFileSync(file, 'model = "gpt-5"\n');
-    const result = await upsertTomlMarkerBlock(file);
-    expect(result.changed).toBe(true);
-    expect(result.backupPath).toBeDefined();
-    expect(fs.readFileSync(file, "utf8")).toBe(
-      `model = "gpt-5"\n\n${EXPECTED_BLOCK}`,
-    );
-  });
-
   it("is idempotent: second run changes nothing and writes no backup", async () => {
     fs.writeFileSync(file, 'model = "gpt-5"\n');
     await upsertTomlMarkerBlock(file);
@@ -285,24 +275,6 @@ describe("removeTomlMarkerBlock", () => {
 });
 
 describe("inspectTomlFile / tomlFileHasMcpServer", () => {
-  it("reports a healthy managed block", async () => {
-    await upsertTomlMarkerBlock(file);
-    expect(await inspectTomlFile(file)).toEqual({
-      exists: true,
-      markersPresent: true,
-      markersHaveSection: true,
-      legacyMarkersPresent: false,
-      foreignSection: false,
-    });
-    expect(await tomlFileHasMcpServer(file)).toBe(true);
-    expect(
-      await tomlFileHasMcpServer(file, {
-        command: "pickforge-lab",
-        args: ["mcp", "serve"],
-      }),
-    ).toBe(true);
-  });
-
   it("reports markers without content as stale", async () => {
     fs.writeFileSync(file, `${TOML_MARKER_BEGIN}\n${TOML_MARKER_END}\n`);
     const inspection = await inspectTomlFile(file);

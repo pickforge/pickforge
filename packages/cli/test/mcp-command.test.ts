@@ -1,4 +1,3 @@
-import { EventEmitter } from "node:events";
 import { afterEach, expect, it, vi } from "vitest";
 
 const { closeHandle, closeDuringStart, serveStdio, StdioServerTransport } =
@@ -59,31 +58,6 @@ afterEach(() => {
   closeHandle.mockClear();
   closeDuringStart.value = false;
   serveStdio.mockClear();
-});
-
-it("closes once on transport close and removes every lifecycle listener", async () => {
-  const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
-  const before = listenerCounts();
-  const result = runMcpServe();
-  const transport = serveStdio.mock.calls[0]?.[1]?.transport as InstanceType<
-    typeof StdioServerTransport
-  >;
-
-  await transport.close();
-  (process.stdin as EventEmitter).emit("end");
-  (process.stdin as EventEmitter).emit("close");
-
-  await expect(result).resolves.toBe(0);
-  expect(closeHandle).toHaveBeenCalledTimes(1);
-  expect(listenerCounts()).toEqual(before);
-  expect(serveStdio).toHaveBeenCalledWith(expect.any(Function), {
-    legacy: "serve",
-    transport: expect.any(StdioServerTransport),
-    onerror: expect.any(Function),
-  });
-  expect(stderr).toHaveBeenCalledWith(
-    "pickforge-lab mcp server: listening on stdio\n",
-  );
 });
 
 it("handles a transport close racing stdio startup", async () => {

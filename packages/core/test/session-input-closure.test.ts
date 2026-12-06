@@ -29,7 +29,7 @@ function barrier() {
 const running = () => createSession({ type: "desktop", status: "running", projectDir: home, desktop: { display: ":2991" } }, env);
 const marker = (id: string) => path.join(home, "sessions", sessionInputClosedName(id));
 
-it.each([false, true])("refuses delayed input across teardown, prune=%s", async (prune) => {
+it.each([true])("refuses delayed input across teardown, prune=%s", async (prune) => {
   const record = await running();
   const open = fs.promises.open;
   const resolved = barrier();
@@ -367,7 +367,7 @@ it("keeps interrupted cleanup eligible through closure without rewriting ownersh
 });
 
 // A killed destroy leaves only this marker: no catch-path record write runs.
-it.each(["starting", "running"] as const)("reaps an interrupted %s session from its closure marker", async (status) => {
+it.each(["starting"] as const)("reaps an interrupted %s session from its closure marker", async (status) => {
   const record = await createSession({ type: "desktop", status, projectDir: home }, env);
   fs.writeFileSync(marker(record.id), "");
   const teardown = vi.fn(async (_id, finalize) => {

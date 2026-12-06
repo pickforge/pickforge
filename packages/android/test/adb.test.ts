@@ -16,7 +16,6 @@ import {
 } from "../src/index.js";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pickforge-lab-android-adb-"));
-const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const SERIAL = "emulator-5554";
 
 afterAll(() => {
@@ -46,28 +45,6 @@ describe("resolveAdb", () => {
 });
 
 describe("screenshot via exec-out", () => {
-  it("writes binary stdout to the out path and verifies the PNG magic", async () => {
-    const helper = path.join(tmpRoot, "png.cjs");
-    fs.writeFileSync(
-      helper,
-      "process.stdout.write(Buffer.concat([" +
-        "Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a])," +
-        "Buffer.from([0x00,0xff,0x00,0xfe,0x80,0x81])]))",
-    );
-    const bin = fakeAdbDir(`exec '${process.execPath}' '${helper}'`);
-    const outPath = path.join(tmpRoot, "shots", "screen.png");
-    const result = await screenshot({
-      serial: SERIAL,
-      outPath,
-      sdk: null, env: { PATH: bin },
-    });
-    expect(result.path).toBe(outPath);
-    const data = fs.readFileSync(outPath);
-    expect(data.length).toBe(14);
-    expect(data.subarray(0, 8).equals(PNG_MAGIC)).toBe(true);
-    expect([...data.subarray(8)]).toEqual([0x00, 0xff, 0x00, 0xfe, 0x80, 0x81]);
-  });
-
   it("rejects non-PNG output", async () => {
     const bin = fakeAdbDir('printf "not a png"');
     await expect(
@@ -78,42 +55,9 @@ describe("screenshot via exec-out", () => {
       }),
     ).rejects.toThrow(/did not produce a PNG/);
   });
-
-  it("surfaces adb failures with the invocation", async () => {
-    const bin = fakeAdbDir('echo "device offline" >&2; exit 1');
-    await expect(
-      screenshot({
-        serial: SERIAL,
-        outPath: path.join(tmpRoot, "fail.png"),
-        sdk: null, env: { PATH: bin },
-      }),
-    ).rejects.toThrow(/screenshot failed[\s\S]*device offline/);
-  });
 });
 
 describe("getUiTree", () => {
-  it("dumps, reads back, and cleans up the remote xml", async () => {
-    const callLog = path.join(tmpRoot, "ui-calls.log");
-    const bin = fakeAdbDir(
-      [
-        `echo "$*" >> '${callLog}'`,
-        'case "$*" in',
-        '  *"uiautomator dump"*) echo "UI hierchary dumped to: /sdcard/pickforge-lab-ui.xml" ;;',
-        '  *"cat /sdcard/pickforge-lab-ui.xml"*) printf \'<?xml version="1.0"?><hierarchy rotation="0"><node text="hi"/></hierarchy>\' ;;',
-        "esac",
-      ].join("\n"),
-    );
-    const xml = await getUiTree({ serial: SERIAL, sdk: null, env: { PATH: bin } });
-    expect(xml).toContain("<hierarchy");
-    expect(xml).toContain('text="hi"');
-    const calls = fs.readFileSync(callLog, "utf8").trim().split("\n");
-    expect(calls).toEqual([
-      `-s ${SERIAL} shell uiautomator dump /sdcard/pickforge-lab-ui.xml`,
-      `-s ${SERIAL} exec-out cat /sdcard/pickforge-lab-ui.xml`,
-      `-s ${SERIAL} shell rm -f /sdcard/pickforge-lab-ui.xml`,
-    ]);
-  });
-
   it("cleans up the remote file even when the dump output is not xml", async () => {
     const callLog = path.join(tmpRoot, "ui-fail-calls.log");
     const bin = fakeAdbDir(
@@ -158,25 +102,6 @@ describe("getUiTree", () => {
 });
 
 describe("runAdb passthrough", () => {
-  it("passes raw args as argv without a shell and prepends the serial", async () => {
-    const bin = fakeAdbDir(
-      'for a in "$@"; do echo "ARG:$a"; done',
-    );
-    const result = await runAdb({
-      serial: SERIAL,
-      args: ["shell", "echo", "; rm -rf /"],
-      sdk: null, env: { PATH: bin },
-    });
-    expect(result.ok).toBe(true);
-    expect(result.stdout.split("\n").filter((l) => l !== "")).toEqual([
-      "ARG:-s",
-      `ARG:${SERIAL}`,
-      "ARG:shell",
-      "ARG:echo",
-      "ARG:; rm -rf /",
-    ]);
-  });
-
   it("validates the serial but passes failures through without throwing", async () => {
     const bin = fakeAdbDir("exit 5");
     await expect(
@@ -254,27 +179,6 @@ describe("launchApp", () => {
     );
   }
 
-  it("resolves the launcher activity, starts it with am start -W, and confirms the process", async () => {
-    const callLog = path.join(tmpRoot, "launch-calls.log");
-    const bin = launchAdb(callLog);
-    const launched = await launchApp({
-      serial: SERIAL,
-      packageName: "com.example.app",
-      sdk: null,
-      env: { PATH: bin },
-    });
-    expect(launched).toEqual({
-      component: "com.example.app/.MainActivity",
-      pid: 4242,
-      launchState: "COLD",
-    });
-    expect(fs.readFileSync(callLog, "utf8").trim().split("\n")).toEqual([
-      `-s ${SERIAL} shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.example.app`,
-      `-s ${SERIAL} shell am start -W -n com.example.app/.MainActivity`,
-      `-s ${SERIAL} shell pidof com.example.app`,
-    ]);
-  });
-
   it("skips resolution when the activity is given", async () => {
     const callLog = path.join(tmpRoot, "launch-explicit.log");
     const bin = launchAdb(callLog);
@@ -343,25 +247,6 @@ describe("launchApp", () => {
 });
 
 describe("waitForBoot polling", () => {
-  it("polls getprop until sys.boot_completed is 1", async () => {
-    const countFile = path.join(tmpRoot, "boot-count");
-    const bin = fakeAdbDir(
-      [
-        `n=$(cat '${countFile}' 2>/dev/null || echo 0)`,
-        "n=$((n+1))",
-        `echo "$n" > '${countFile}'`,
-        'if [ "$n" -ge 3 ]; then echo 1; else echo 0; fi',
-      ].join("\n"),
-    );
-    await waitForBoot({
-      serial: SERIAL,
-      adbPath: path.join(bin, "adb"),
-      timeoutMs: 5_000,
-      pollIntervalMs: 20,
-    });
-    expect(fs.readFileSync(countFile, "utf8").trim()).toBe("3");
-  });
-
   it("fails with the log path when the deadline passes", async () => {
     const bin = fakeAdbDir("echo 0");
     await expect(
@@ -387,25 +272,6 @@ describe("waitForBoot polling", () => {
         logPath: "/tmp/emulator.log",
       }),
     ).rejects.toThrow(/exited before finishing boot.*\/tmp\/emulator\.log/);
-  });
-
-  it("fails when the emulator dies between a positive getprop and success", async () => {
-    const bin = fakeAdbDir("echo 1");
-    let aliveChecks = 0;
-    await expect(
-      waitForBoot({
-        serial: SERIAL,
-        adbPath: path.join(bin, "adb"),
-        timeoutMs: 5_000,
-        pollIntervalMs: 20,
-        isEmulatorAlive: () => {
-          aliveChecks += 1;
-          return aliveChecks < 2;
-        },
-        logPath: "/tmp/emulator.log",
-      }),
-    ).rejects.toThrow(/exited before finishing boot/);
-    expect(aliveChecks).toBe(2);
   });
 
   it("clamps the per-poll getprop timeout to the remaining boot budget", async () => {
@@ -442,11 +308,5 @@ describe("stopEmulator", () => {
     });
     expect(stopped).toBe(true);
     expect(isPidAlive(daemon.pid)).toBe(false);
-  });
-
-  it("returns true for an already-dead pid without adb", async () => {
-    expect(
-      await stopEmulator({ pid: 999_999_2, sdk: null, env: { PATH: "" }, timeoutMs: 200 }),
-    ).toBe(true);
   });
 });

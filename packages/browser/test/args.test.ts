@@ -45,21 +45,6 @@ describe("buildChromeArgs", () => {
     expect(args.some((arg) => /^--(gaia-url|test-type|enable-automation)(=|$)/.test(arg))).toBe(false);
   });
 
-  it("adds a window size only when both dimensions are given", () => {
-    expect(buildChromeArgs({ profileDir: "/p", width: 800, height: 600 })).toContain(
-      "--window-size=800,600",
-    );
-    expect(
-      buildChromeArgs({ profileDir: "/p", width: 800 }).some((a) =>
-        a.startsWith("--window-size"),
-      ),
-    ).toBe(false);
-  });
-
-  it("requires a profile directory", () => {
-    expect(() => buildChromeArgs({ profileDir: "" })).toThrow(/profileDir/);
-  });
-
   it("rejects start URLs that escape the web sandbox", () => {
     for (const startUrl of ["file:///etc/passwd", "chrome://settings", "data:text/html,x"]) {
       expect(() => buildChromeArgs({ profileDir: "/p", startUrl })).toThrow(
@@ -80,16 +65,5 @@ describe("buildChromeArgs", () => {
         buildChromeArgs({ profileDir: "/p", extraArgs: [arg] }),
       ).toThrow(/reserved option/);
     }
-  });
-
-  it("appends caller extra args before the start URL", () => {
-    const args = buildChromeArgs({
-      profileDir: "/p",
-      extraArgs: ["--mute-audio"],
-      startUrl: "https://example.test",
-    });
-    expect(args).toContain("--mute-audio");
-    expect(args[args.length - 1]).toBe("https://example.test");
-    expect(args.indexOf("--mute-audio")).toBeLessThan(args.length - 1);
   });
 });

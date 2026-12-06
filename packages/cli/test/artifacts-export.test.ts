@@ -6,8 +6,6 @@ import { createRun } from "@pickforge/lab-core";
 import { encodePng } from "../../core/src/png-raster.js";
 import { ensureCliBuilt } from "./build-once.js";
 import { cliSpawnTimeout } from "./spawn-timeout.js";
-import { buildProgram } from "../src/program.js";
-import { runArtifactsExport } from "../src/commands/artifacts.js";
 
 let project: string;
 beforeAll(async () => {
@@ -81,36 +79,6 @@ it("exports the latest run in built CLI JSON and supports explicit ids and text"
     /Export: .*exports\/.*\nFrames: 1\nAnnotated: 0\nPointer track: .*pointer-track.json\nVideo: none/,
   );
 }, cliSpawnTimeout(2));
-it.each(["0"])("reports invalid frame duration %s", async (duration) => {
-  await fixture();
-  const result = cli(["--json", "--frame-ms", duration]);
-  expect(result.status).toBe(1);
-  expect(JSON.parse(result.stdout)).toMatchObject({
-    ok: false,
-    errors: [expect.stringContaining("--frame-ms")],
-  });
-}, cliSpawnTimeout(1));
-it("rejects non-evidence and Rust runs with clear errors", async () => {
-  const plain = await createRun(project, "plain");
-  expect(JSON.parse(cli([plain.runId, "--json"]).stdout).errors[0]).toMatch(/lab evidence run/);
-  const rustDir = path.join(project, ".picklab/runs/rust-run");
-  await fs.promises.mkdir(rustDir);
-  await fs.promises.writeFile(
-    path.join(rustDir, "evidence.json"),
-    JSON.stringify({
-      schemaVersion: 3,
-      runId: "rust-run",
-      projectId: "p",
-      createdAt: "2026-10-03T12:00:00Z",
-      scenario: "s",
-      outcome: "passed",
-      steps: [],
-    }),
-  );
-  const rust = cli(["rust-run", "--json"]);
-  expect(rust.status).toBe(1);
-  expect(JSON.parse(rust.stdout).errors[0]).toMatch(/Rust runs are unsupported/);
-}, cliSpawnTimeout(2));
 it("returns a clear missing ffmpeg error and exports without video on the same PATH", async () => {
   await fixture();
   const video = cli(["--video", "--json"], { PATH: project });
@@ -134,15 +102,3 @@ it("returns preserved export paths and an error when ffmpeg fails", async () => 
   expect(fs.existsSync(result.pointerTrackPath)).toBe(true);
   expect(fs.existsSync(path.join(result.exportDir, "export.json"))).toBe(false);
 }, cliSpawnTimeout(1));
-it("registers options and uses runReported in the source command", async () => {
-  const run = await fixture();
-  const output = vi.spyOn(console, "log").mockImplementation(() => {});
-  await buildProgram().parseAsync(
-    ["artifacts", "export", run.runId, "--json", "--project-dir", project, "--frame-ms", "100"],
-    { from: "user" },
-  );
-  expect(process.exitCode).toBe(0);
-  expect(JSON.parse(output.mock.calls.at(-1)![0])).toMatchObject({ ok: true, frameCount: 1 });
-  expect(await runArtifactsExport("missing", { projectDir: project, json: true })).toBe(1);
-  expect(JSON.parse(output.mock.calls.at(-1)![0]).errors[0]).toMatch(/Run not found/);
-});

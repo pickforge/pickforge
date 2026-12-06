@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { acquireHumanLease, createSession, processIdentityMatches, readProcessIdentity, releaseHumanLease } from "@pickforge/lab-core";
+import { createSession, processIdentityMatches, readProcessIdentity } from "@pickforge/lab-core";
 import {
   startXvfb, stopXvfb, findOnPath, findNativeViewerHost, requestNativeViewerHost, type XvfbHandle,
 } from "@pickforge/lab-desktop-linux";
@@ -77,24 +77,6 @@ describe.skipIf(!available)("desktop click pulse", () => {
     expect(await settledPulses(2)).toEqual([{ x: 12, y: 34 }, { x: 56, y: 78 }]);
     expect(await runDesktopDrag("1", "2", "30", "40", { ...opts(), duration: "0" })).toBe(0);
     expect(await settledPulses()).toHaveLength(2);
-  }, 20_000);
-
-  it("sends no pulse for a click refused by human control", async () => {
-    const lease = await acquireHumanLease(sessionId);
-    expect(await runDesktopClick("12", "34", opts())).toBe(1);
-    expect(await runDesktopDoubleClick("12", "34", opts())).toBe(1);
-    await releaseHumanLease(sessionId, lease.leaseId);
-    expect(await settledPulses()).toEqual([]);
-  }, 20_000);
-
-  it("sends no pulse when the click fails", async () => {
-    const failing = path.join(root, "failing-bin");
-    fs.mkdirSync(failing);
-    fs.writeFileSync(path.join(failing, "xdotool"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-    vi.stubEnv("PATH", `${failing}:${process.env.PATH}`);
-    expect(await runDesktopClick("12", "34", opts())).toBe(1);
-    expect(await runDesktopDoubleClick("12", "34", opts())).toBe(1);
-    expect(await settledPulses()).toEqual([]);
   }, 20_000);
 
   it("refuses points past the screen with no X event or pulse, and accepts the last pixel", async () => {

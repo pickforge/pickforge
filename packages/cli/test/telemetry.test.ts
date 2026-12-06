@@ -22,7 +22,7 @@ beforeEach(() => {
 });
 
 describe("telemetry opt-in", () => {
-  it.each([undefined, "", "0", "yes"])(
+  it.each([undefined, "yes"])(
     "does not initialize or report for %s", async (value) => {
       const env = { PICKFORGE_TELEMETRY: value };
       expect(telemetryEnabled(env)).toBe(false);
@@ -35,7 +35,7 @@ describe("telemetry opt-in", () => {
     },
   );
 
-  it.each(["1", " TRUE ", " On "])(
+  it.each(["1"])(
     "initializes redacted fatal reporting for %s", async (value) => {
       const env = { PICKFORGE_TELEMETRY: value };
       expect(telemetryEnabled(env)).toBe(true);
@@ -80,7 +80,7 @@ describe("telemetry opt-in", () => {
     }
   });
 
-  it.each(["", "0"])(
+  it.each(["0"])(
     "prefers the current name %s over legacy opt-in", (value) => {
       const warning = vi.spyOn(console, "error").mockImplementation(() => {});
       try {

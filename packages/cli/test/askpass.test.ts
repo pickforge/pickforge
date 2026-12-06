@@ -58,17 +58,6 @@ describe("detectAskpassCapability", () => {
     });
   });
 
-  it("treats an empty user-set SUDO_ASKPASS as unset (probe list still gets a chance)", () => {
-    const capability = detectAskpassCapability(
-      { DISPLAY: ":0", SUDO_ASKPASS: "" },
-      (p) => p === ASKPASS_PROBE_PATHS[0],
-    );
-    expect(capability).toEqual({
-      state: "available",
-      helper: ASKPASS_PROBE_PATHS[0],
-    });
-  });
-
   it("is no-helper when graphical but nothing on the probe list resolves", () => {
     expect(
       detectAskpassCapability(

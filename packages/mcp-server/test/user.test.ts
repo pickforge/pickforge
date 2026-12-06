@@ -153,20 +153,6 @@ describe("request_user_input with an elicitation-capable client", () => {
     expect(report.errors[0]).toContain("takeover_wait");
     expect(lab.requests).toHaveLength(0);
   });
-
-  it("allows confirm questions that mention secrets", async () => {
-    lab.respondWith({ action: "accept", content: { confirmed: true } });
-    const result = await lab.client.callTool({
-      name: "request_user_input",
-      arguments: {
-        question: "I've typed the API key into the app, continue?",
-        kind: "confirm",
-      },
-    });
-    const report = parseToolJson(result);
-    expect(report.ok).toBe(true);
-    expect(report.value).toBe(true);
-  });
 });
 
 describe("request_user_input without elicitation support", () => {

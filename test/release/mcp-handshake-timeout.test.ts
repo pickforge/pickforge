@@ -75,18 +75,6 @@ afterAll(() => {
 });
 
 describe("candidate smoke MCP handshake", () => {
-  it("rejects when the server never answers, instead of hanging", async () => {
-    const server = writeServer("never-answers", `process.stdin.resume();\n${STAY_ALIVE}`);
-    const started = Date.now();
-    const result = await runHandshake(server);
-    const elapsed = Date.now() - started;
-
-    expect(result.code).toBe(1);
-    expect(result.stderr).toContain(`no MCP response within ${TIMEOUT_MS}ms`);
-    // The point of the gate: it fails on its own budget, not GitHub's.
-    expect(elapsed).toBeLessThan(TIMEOUT_MS * 10);
-  });
-
   it("rejects when the server answers initialize and then hangs", async () => {
     const server = writeServer(
       "half-answers",

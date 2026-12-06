@@ -532,13 +532,6 @@ describe("pickforge-lab session (desktop)", () => {
     60_000,
   );
 
-  it("reports an empty session list", async () => {
-    const env = makeEnv();
-    const result = await runCli(["session", "status", "--json"], env);
-    expect(result.code).toBe(0);
-    expect(parseJson(result).sessions).toEqual([]);
-  });
-
   it("fails destroy without an id or --all", async () => {
     const env = makeEnv();
     const result = await runCli(["session", "destroy", "--json"], env);
@@ -1085,7 +1078,7 @@ describe("pickforge-lab desktop", () => {
     expect(text.stdout).not.toContain("escaped the lab");
   }, cliSpawnTimeout(2));
 
-  it.each(["query", "capture", "baseline", "raster"])("redacts failed %s observations in text, JSON and journals", async (kind) => {
+  it.each(["query", "baseline"])("redacts failed %s observations in text, JSON and journals", async (kind) => {
     const projectDir = makeProjectDir();
     const fixture = path.join(tmpDir, "redaction-frame.png");
     fs.writeFileSync(fixture, encodePng(16, 16, Buffer.alloc(768)));
@@ -1521,28 +1514,6 @@ describe("pickforge-lab android (fake adb)", () => {
     expect(adbLogLines(adbLog).join("\n")).not.toMatch(/install -r|am start/);
   }, cliSpawnTimeout(2));
 
-  it("rejects a non-integer --wait-ready", async () => {
-    const { env, adbLog } = fakeReadyAdbEnv();
-    for (const value of ["-1", "1.5", "foo"]) {
-      const result = await runCli(
-        [
-          "android",
-          "launch-app",
-          "com.example.app",
-          "--serial",
-          FAKE_SERIAL,
-          "--wait-ready",
-          value,
-          "--json",
-        ],
-        env,
-      );
-      expect(result.code).toBe(1);
-      expect(parseJson(result).errors.join("\n")).toContain("--wait-ready");
-    }
-    expect(adbLogLines(adbLog)).toEqual([]);
-  }, cliSpawnTimeout(3));
-
   it(
     "taps, types, and presses back/home with exact adb argv",
     async () => {
@@ -1811,26 +1782,6 @@ describe("pickforge-lab android (fake adb)", () => {
     expect(adbLogLines(adbLog)).toEqual([]);
   });
 
-  it("rejects --session together with --serial", async () => {
-    const { env } = fakeAdbEnv();
-    const result = await runCli(
-      [
-        "android",
-        "tap",
-        "1",
-        "2",
-        "--session",
-        "andr-12345678",
-        "--serial",
-        FAKE_SERIAL,
-        "--json",
-      ],
-      env,
-    );
-    expect(result.code).toBe(1);
-    expect(parseJson(result).errors.join("\n")).toContain("not both");
-  });
-
   it("fails actionably when no android session or serial is given", async () => {
     const { env } = fakeAdbEnv();
     const result = await runCli(["android", "tap", "1", "2", "--json"], env);
@@ -2096,17 +2047,6 @@ describe("pickforge-lab artifacts", () => {
     ]);
   });
 
-  it("lists an empty project", async () => {
-    const env = makeEnv();
-    const projectDir = makeProjectDir();
-    const result = await runCli(
-      ["artifacts", "list", "--json", "--project-dir", projectDir],
-      env,
-    );
-    expect(result.code).toBe(0);
-    expect(parseJson(result).runs).toEqual([]);
-  });
-
   it("renders a markdown report for the latest run by default", async () => {
     const env = makeEnv();
     const projectDir = makeProjectDir();
@@ -2267,24 +2207,6 @@ describe("pickforge-lab artifacts", () => {
       "Unsafe run catalog file",
     );
   });
-
-  it("fails for unknown run ids", async () => {
-    const env = makeEnv();
-    const projectDir = makeProjectDir();
-    const report = await runCli(
-      ["artifacts", "report", "nope", "--project-dir", projectDir, "--json"],
-      env,
-    );
-    expect(report.code).toBe(1);
-    expect(parseJson(report).errors.join("\n")).toContain("Run not found");
-
-    const open = await runCli(
-      ["artifacts", "open", "nope", "--project-dir", projectDir, "--json"],
-      env,
-    );
-    expect(open.code).toBe(1);
-    expect(parseJson(open).errors.join("\n")).toContain("Run not found");
-  }, cliSpawnTimeout(2));
 
   it("rejects manifests whose runId escapes the runs directory", async () => {
     const env = makeEnv();

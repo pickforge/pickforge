@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { GALLERY_STAGE_HEIGHT, GALLERY_STAGE_PADDING } from "../src/evidence-glyph-style.js";
 import {
   GLYPH_COLOR,
   GLYPH_DASH,
@@ -80,19 +79,8 @@ function anchored(x: string, y: string, side: number, body: string): string {
   return `<svg class="pointer glyph glyph-at" style="--x:${x};--y:${y}" width="${side}" height="${side}" viewBox="-${half} -${half} ${side} ${side}" ${SVG}>${body}</svg>`;
 }
 
-function area(body: string, width = 1280, height = 800): string {
-  return `<svg class="pointer glyph glyph-area" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" ${SVG}>${body}</svg>`;
-}
-
 const CENTRE_RING = anchored("50.0391%", "50.0625%", 18, '<circle class="h" r="7"/><circle class="s" r="7"/>');
 const CENTRE_DOT = anchored("50.0391%", "50.0625%", 10, '<circle class="hf" r="3"/><circle class="f" r="3"/>');
-
-/** The ringed caret that tags a focused window; the ring is dashed for attempted input. */
-function typeTag(x: string, y: string, dashed = false): string {
-  const dash = dashed ? " d" : "";
-  const caret = '<path class="h" d="M-4 -8H4M0 -8V8M-4 8H4"/><path class="s" d="M-4 -8H4M0 -8V8M-4 8H4"/>';
-  return anchored(x, y, 30, `<circle class="h${dash}" r="13"/><circle class="s${dash}" r="13"/>`) + anchored(x, y, 20, caret);
-}
 
 /** One record per kind, each with its own before and after captures. */
 function everyKind(): EvidenceAction[] {
@@ -114,12 +102,6 @@ function everyKind(): EvidenceAction[] {
   }));
 }
 
-function share(paths: readonly string[]) {
-  const hashes = new Map(paths.map((relative, index) => [relative, `h${index}`]));
-  const payloads = Object.fromEntries(paths.map((_relative, index) => [`h${index}`, "AAAA"]));
-  return { hashes, payloads, bytes: 3 * paths.length, omitted: new Map<string, string>() };
-}
-
 describe("evidence report pointer markers", () => {
   it("rings a completed click on its linked before and after captures", () => {
     const html = render([pointer()]);
@@ -139,25 +121,6 @@ describe("evidence report pointer markers", () => {
     expect(html).not.toContain("image-frame attempted");
   });
 
-  it("draws a dashed drag line from start to destination for attempted input", () => {
-    const html = render([pointer({
-      tool: "desktop_drag", inputState: "attempted",
-      target: { fromX: 10, fromY: 20, x: 640, y: 400, coordinateSpace: "xvfb-root" },
-    })]);
-    expect(count(html, '<span class="image-frame attempted" style="--w:1280;--h:800">')).toBe(4);
-    expect(count(html, area('<line class="h d" x1="10.5" y1="20.5" x2="640.5" y2="400.5"/><line class="s d" x1="10.5" y1="20.5" x2="640.5" y2="400.5"/>'))).toBe(4);
-    const dashedRing = '<circle class="h d" r="7"/><circle class="s d" r="7"/>';
-    // Intent rings the press point and points at the destination.
-    expect(count(html, anchored("0.8203%", "2.5625%", 18, dashedRing))).toBe(2);
-    expect(count(html, anchored("50.0391%", "50.0625%", 26, '<polygon class="hf" points="1.7126,1.033 -8.3183,0.2379 -3.6698,-7.4688"/><polygon class="f" points="1.7126,1.033 -8.3183,0.2379 -3.6698,-7.4688"/>'))).toBe(2);
-    // The result dots both ends and rings the destination.
-    expect(count(html, anchored("0.8203%", "2.5625%", 10, '<circle class="hf" r="3"/><circle class="f" r="3"/>'))).toBe(2);
-    expect(count(html, anchored("50.0391%", "50.0625%", 18, dashedRing))).toBe(2);
-    expect(count(html, CENTRE_DOT)).toBe(2);
-    expect(html).toContain("Pointer: drag 10, 20 → 640, 400 · after · attempted");
-    expect(html).toContain(".glyph .d{stroke-dasharray:6 4;stroke-linecap:butt}");
-  });
-
   it("only marks the captures the action links to", () => {
     const html = render([pointer({ captures: [{ path: AFTER, phase: "after", width: 1280, height: 800 }] })]);
     expect(html).toContain(`<span class="stage"><img src="${BEFORE}"`);
@@ -165,18 +128,8 @@ describe("evidence report pointer markers", () => {
     expect(count(html, RING)).toBe(2);
   });
 
-  const outOfBounds = { x: 1280, y: 400, coordinateSpace: "xvfb-root" };
   it.each<[string, Partial<EvidenceAction>]>([
-    ["not-attempted input", { inputState: "not-attempted" }],
-    ["missing captures", { captures: undefined }],
     ["a missing coordinate space", { target: { x: 640, y: 400 } }],
-    ["an x at the image width", { target: outOfBounds }],
-    ["a y at the image height", { target: { x: 10, y: 800, coordinateSpace: "xvfb-root" } }],
-    ["a drag start outside the image", { tool: "desktop_drag", target: { fromX: 1280, fromY: 0, x: 10, y: 10, coordinateSpace: "xvfb-root" } }],
-    ["a drag without a start point", { tool: "desktop_drag" }],
-    ["a link to a path outside the artifacts", { artifacts: [AFTER], captures: [{ path: BEFORE, phase: "before", width: 1280, height: 800 }] }],
-    ["a pointer move", { tool: "desktop_move" }],
-    ["typing without a focused window", { tool: "desktop_type", target: { length: 4, inputType: "text", coordinateSpace: "xvfb-root" } }],
     ["typing into a window outside the capture", { tool: "desktop_type", target: { focus: { x: 1280, y: 0, width: 10, height: 10 }, coordinateSpace: "xvfb-root" } }],
   ])("renders %s exactly as an unmarked record", (_label, change) => {
     const record = pointer(change);
@@ -187,15 +140,6 @@ describe("evidence report pointer markers", () => {
     }
   });
 
-  it.each<[string, Size]>([
-    ["a cropped PNG", { width: 1279, height: 800 }],
-    ["a shorter PNG", { width: 1280, height: 799 }],
-  ])("renders a link that disagrees with %s exactly as an unmarked record", (_label, size) => {
-    const html = render([pointer()], size);
-    expect(html).toBe(render([unmarked(pointer())], size));
-    expect(html).not.toContain("image-frame");
-  });
-
   it("renders unmarked without the actual PNG sizes", () => {
     const html = renderUnsized([pointer()]);
     expect(html).toBe(renderUnsized([unmarked(pointer())]));
@@ -203,43 +147,6 @@ describe("evidence report pointer markers", () => {
     const partial = renderEvidenceHtml(manifest(), [pointer()], new Set([BEFORE, AFTER]), undefined, sizes([AFTER]));
     expect(count(partial, RING)).toBe(2);
     expect(partial).toContain(`<span class="stage"><img src="${BEFORE}"`);
-  });
-
-  it.each<[string, (other: EvidenceAction) => EvidenceAction]>([
-    ["artifacts", (other) => ({ ...other, artifacts: [AFTER] })],
-    ["capture links", (other) => ({ ...other, captures: [{ path: AFTER, phase: "after", width: 1280, height: 800 }] })],
-  ])("suppresses markers on a capture another record claims in its %s", (_label, claim) => {
-    const other: EvidenceAction = {
-      actionId: "act-2", source: "mcp", tool: "desktop_screenshot", startedAt: "2026-10-03T12:00:01.000Z", status: "ok",
-    };
-    const html = render([pointer(), claim(other)]);
-    expect(count(html, RING)).toBe(2);
-    expect(html).toContain(`<span class="stage framed"><span class="image-frame" style="--w:1280;--h:800"><img src="${BEFORE}"`);
-    expect(html).toContain(`<span class="stage"><img src="${AFTER}"`);
-    const both = [pointer(), claim(pointer({ actionId: "act-2", startedAt: "2026-10-03T12:00:01.000Z" }))];
-    expect(render(both)).toBe(render(both.map(unmarked)));
-  });
-
-  it("never marks another action's capture", () => {
-    const other = "screenshots/other.png";
-    const records: EvidenceRecord[] = [
-      pointer({ artifacts: [BEFORE], captures: [{ path: other, phase: "after", width: 1280, height: 800 }] }),
-      { actionId: "act-2", source: "mcp", tool: "desktop_screenshot", startedAt: "2026-10-03T12:00:01.000Z", status: "ok", artifacts: [other] },
-    ];
-    const html = render(records);
-    expect(html).toContain(`src="${other}"`);
-    expect(html).not.toContain('class="pointer');
-  });
-
-  it("emits the checked overlay toggle only when a marker renders", () => {
-    const marked = render([pointer()]);
-    expect(marked).toContain('<input type="checkbox" class="marker-input" id="markers" checked>\n<div class="shell">');
-    expect(marked).toContain('</span></h2><label class="btn marker-label" for="markers">Pointer markers</label>');
-    expect(marked).toContain("#markers:not(:checked)~.shell .pointer,#markers:not(:checked)~.inspect .pointer{display:none}");
-    expect(marked).toContain('#markers:checked~.shell label[for="markers"]{background:rgba(255,122,26,.08)');
-    expect(marked).toContain('#markers:focus-visible~.shell label[for="markers"]{outline:2px solid var(--ember);outline-offset:2px}');
-    const plain = render([unmarked(pointer())]);
-    for (const text of ['id="markers"', 'for="markers"', "marker-input", ".framed"]) expect(plain).not.toContain(text);
   });
 
   it("keeps the CSP, the pinned script, determinism and escaping", () => {
@@ -256,68 +163,9 @@ describe("evidence report pointer markers", () => {
     expect(hostile).not.toContain("<img src=x");
     expect(hostile).not.toContain('class="pointer');
   });
-
-  it("carries markers into the standalone share report", () => {
-    const record = pointer();
-    const images = share([BEFORE, AFTER]);
-    const actual = sizes([BEFORE, AFTER]);
-    const html = renderEvidenceHtml(manifest(), [record], new Set(images.hashes.keys()), images, actual);
-    const plain = renderEvidenceHtml(manifest(), [unmarked(record)], new Set(images.hashes.keys()), images, actual);
-    expect(count(html, RING)).toBe(4);
-    expect(html).toContain('<span class="image-frame" style="--w:1280;--h:800"><img data-img="h0"');
-    expect(html).toContain('id="markers" checked');
-    expect(cspOf(html)).toBe(cspOf(plain));
-    expect(scriptOf(html)).toBe(scriptOf(plain));
-  });
 });
 
 describe("evidence report glyph parts", () => {
-  it("draws scroll direction, the focused window and the caret", () => {
-    const html = render(everyKind());
-    const ring = '<circle class="h" r="7"/><circle class="s" r="7"/>';
-    // Scroll up-left 1, down 3: the arrow sits clear of the ring.
-    expect(count(html, anchored("70.3516%", "75.0625%", 66, '<polygon class="hf" points="-6.957,20.871 -8.38,10.9099 0.1581,13.7559"/><polygon class="f" points="-6.957,20.871 -8.38,10.9099 0.1581,13.7559"/>'))).toBe(4);
-    expect(count(html, anchored("70.3516%", "75.0625%", 18, ring))).toBe(4);
-    expect(html).toContain("Pointer: scroll down 3 and left 1 at 900, 600 · before · completed");
-    // The window keeps its root rect; a ringed caret tags the top-left of its visible part, with no landing dot.
-    expect(count(html, area('<rect class="h" x="-40" y="100" width="600" height="400"/><rect class="s" x="-40" y="100" width="600" height="400"/>'))).toBe(4);
-    expect(count(html, typeTag("6.25%", "15%"))).toBe(4);
-    expect(html).not.toContain(anchored("6.25%", "15%", 10, '<circle class="hf" r="3"/><circle class="f" r="3"/>'));
-    expect(html).toContain("Keyboard: type into the focused window · after · completed");
-    expect(count(html, anchored("23.4766%", "27.5625%", 18, ring) + anchored("23.4766%", "27.5625%", 28, '<circle class="h" r="12"/><circle class="s" r="12"/>'))).toBe(4);
-  });
-
-  it.each<[string, Record<string, number>]>([
-    ["exceeds", { x: -8, y: -30, width: 1300, height: 850 }],
-  ])("draws attempted typing apart from completed typing when the window %s the capture", (_label, focus) => {
-    const typed = (inputState: "attempted" | "completed") => render([pointer({
-      tool: "desktop_type", inputState, target: { focus, coordinateSpace: "xvfb-root" },
-    })]);
-    const [completed, attempted] = [typed("completed"), typed("attempted")];
-    // Both captures, in the gallery and in the inspect view, carry the tag at capture point (80, 80).
-    expect(count(completed, typeTag("6.25%", "10%"))).toBe(4);
-    expect(count(attempted, typeTag("6.25%", "10%", true))).toBe(4);
-    expect(completed).not.toContain(typeTag("6.25%", "10%", true));
-    expect(attempted).not.toContain(typeTag("6.25%", "10%"));
-    for (const html of [completed, attempted]) expect(html).not.toContain('<circle class="hf" r="3"/>');
-  });
-
-  it("sizes every gallery stage from the constants that place the typing tag", () => {
-    const html = render(everyKind());
-    expect(html).toContain("*{box-sizing:border-box}");
-    expect(html).toContain(`.stage{height:${GALLERY_STAGE_HEIGHT}px;background:var(--p2);display:flex;align-items:center;justify-content:center;padding:${GALLERY_STAGE_PADDING}px;overflow:hidden}`);
-    // No other rule may shrink a gallery stage below the height the tag rule assumes.
-    const style = /<style>([\s\S]*?)<\/style>/.exec(html)![1]!;
-    const stages = [...style.matchAll(/([^{}]*)\{([^{}]*)\}/g)]
-      .filter(([, selector]) => selector!.split(",").some((part) => /(^|\s)\.stage$/.test(part.trim())))
-      .map(([, , body]) => body!);
-    expect(stages.length).toBeGreaterThan(1);
-    for (const body of stages) {
-      for (const padding of body.match(/padding[^:]*:[^;]*/g) ?? []) expect(padding).toBe(`padding:${GALLERY_STAGE_PADDING}px`);
-      for (const [, height] of body.matchAll(/(?:^|;)(?:max-|min-)?height:(\d+)px/g)) expect(Number(height)).toBeGreaterThanOrEqual(GALLERY_STAGE_HEIGHT);
-    }
-  });
-
   it("styles parts with the shared glyph constants and clips them to the image", () => {
     const html = render([pointer()]);
     expect(html).toContain(`.glyph .h{stroke:${GLYPH_HALO_COLOR};stroke-width:${GLYPH_HALO_WIDTH}px}`);

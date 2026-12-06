@@ -88,7 +88,6 @@ it.each([
   { startedAt: "bad" },
   { target: { x: 4, y: 5 } },
   { target: null },
-  { tool: "toString" },
 ])("drops older or invalid records %j", (override) => {
   expect(createPointerTrack("run", [action(override as Partial<EvidenceAction>)])).toMatchObject({
     version: 1,

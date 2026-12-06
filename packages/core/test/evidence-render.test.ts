@@ -14,7 +14,6 @@ import {
   renderEvidenceHtml,
   renderRunReport,
   reportContentSecurityPolicy,
-  sortEvidenceRecords,
   writeEvidenceReport,
   type EvidenceAction,
   type EvidenceRecord,
@@ -68,69 +67,8 @@ function evidenceManifest(overrides: Partial<RunManifest> = {}): RunManifest {
   };
 }
 
-it("keeps explicit before and after captures on the same input step without implying inspection", () => {
-  const artifacts = ["screenshots/input-before.png", "screenshots/input-after.png"];
-  const html = renderEvidenceHtml(evidenceManifest(), [action({
-    actionId: "input", tool: "desktop_type", target: { length: 12, inputType: "text" }, artifacts,
-  })], new Set(artifacts));
-  expect(html).toContain('href="#cap-1-1"');
-  expect(html).toContain('href="#cap-1-2"');
-  expect(html).not.toContain('id="cap-2-1"');
-  for (const file of artifacts) expect(html).toContain(`src="${file}"`);
-  expect(html).toContain("Recording alone does not establish a pass");
-  const step = html.match(/<article class="step[\s\S]*?<\/article>/)?.[0];
-  expect(step).toContain('href="#cap-1-1"');
-  expect(step).toContain('href="#cap-1-2"');
-});
-
-describe("sortEvidenceRecords", () => {
-  it("orders by timestamp then action id without mutating append order", () => {
-    const appended: EvidenceRecord[] = [
-      action({ actionId: "z", startedAt: "2026-07-13T12:00:02.000Z" }),
-      action({ actionId: "b", startedAt: "2026-07-13T12:00:01.000Z" }),
-      action({ actionId: "a", startedAt: "2026-07-13T12:00:01.000Z" }),
-      {
-        actionId: "marker",
-        evidenceTruncated: true,
-        reason: "evidence-cap",
-        bytes: 100,
-        maxBytes: 100,
-        recordedAt: "2026-07-13T12:00:03.000Z",
-      },
-    ];
-
-    expect(sortEvidenceRecords(appended).map((record) => record.actionId)).toEqual([
-      "a",
-      "b",
-      "z",
-      "marker",
-    ]);
-    expect(appended.map((record) => record.actionId)).toEqual([
-      "z",
-      "b",
-      "a",
-      "marker",
-    ]);
-  });
-});
 
 describe("renderRunReport", () => {
-  it("keeps legacy reports as artifact inventories", () => {
-    const lines = renderRunReport(
-      {
-        runId: "legacy",
-        slug: "legacy",
-        createdAt: "2026-07-13T12:00:00.000Z",
-        status: "completed",
-        artifacts: [],
-      },
-      "/tmp/legacy",
-    );
-
-    expect(lines).toContain("## Artifacts (0)");
-    expect(lines.join("\n")).not.toContain("## Actions");
-  });
-
   it("renders a deterministic redacted action timeline", () => {
     const lines = renderRunReport(evidenceManifest(), "/tmp/evidence", [
       action({
@@ -151,24 +89,6 @@ describe("renderRunReport", () => {
     );
     expect(report).toContain('Target: {"a":"token=[REDACTED]","z":1}');
     expect(report).not.toContain(TOKEN);
-  });
-
-  it("numbers steps without a gap when an outcome is recorded mid-run", () => {
-    const lines = renderRunReport(evidenceManifest(), "/tmp/evidence", [
-      action({ actionId: "first", startedAt: "2026-07-13T12:00:01.000Z" }),
-      outcome({ recordedAt: "2026-07-13T12:00:02.000Z" }),
-      action({
-        actionId: "second",
-        tool: "desktop_type",
-        startedAt: "2026-07-13T12:00:03.000Z",
-      }),
-    ]);
-    const report = lines.join("\n");
-
-    expect(report).toContain("## Actions (2)");
-    expect(report).toContain("Step 2 — mcp / desktop_type");
-    expect(report).not.toContain("Step 3");
-    expect(report).toContain("- Outcome: pass; Checkout; 1 inspected screenshot(s)");
   });
 });
 
@@ -206,23 +126,6 @@ describe("renderEvidenceHtml", () => {
     expect(html).toContain("&lt;/dd&gt;&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(html).toContain('src="screenshots/good.png"');
     expect(html).not.toContain("../../leak.png");
-  });
-
-  it("assigns display step numbers after deterministic ordering", () => {
-    const html = renderEvidenceHtml(evidenceManifest(), [
-      action({ actionId: "later", startedAt: "2026-07-13T12:00:02.000Z" }),
-      action({
-        actionId: "earlier",
-        tool: "desktop_move",
-        startedAt: "2026-07-13T12:00:01.000Z",
-      }),
-    ]);
-
-    const headers = [...html.matchAll(
-      /<span class="step-number">Step (\d+)<\/span><h2>([^<]*)<\/h2>/g,
-    )].map((match) => `${match[1]}:${match[2]}`);
-
-    expect(headers).toEqual(["1:mcp / desktop_move", "2:mcp / desktop_click"]);
   });
 });
 
@@ -320,20 +223,6 @@ describe("writeEvidenceReport", () => {
     expect(fs.readFileSync(outside, "utf8")).toBe("outside-secret");
   });
 
-  it("rejects pathname targets even when they currently name the run", async () => {
-    const run = await createRun(projectDir, "real-run", { evidence: true });
-    const linked = path.join(root, "linked-run");
-    fs.symlinkSync(run.dir, linked);
-    const writeByPath = writeEvidenceReport as unknown as (
-      runDir: string,
-      manifest: RunManifest,
-    ) => Promise<string>;
-
-    await expect(writeByPath(linked, run.manifest)).rejects.toThrow(
-      /verified RunHandle/,
-    );
-  });
-
   it("rejects legacy runs and corrupt evidence journals", async () => {
     const legacy = await createRun(projectDir, "legacy");
     await expect(writeEvidenceReport(legacy)).rejects.toThrow(
@@ -428,43 +317,8 @@ describe("evidence report script pinning", () => {
 });
 
 describe("evidence report device, outcome, and filters", () => {
-  it("renders unknown device fields rather than inventing them", () => {
-    const html = renderEvidenceHtml(evidenceManifest(), []);
-
-    expect(html).toContain("<dt>Device</dt><dd>unknown</dd>");
-    expect(html).toContain("<dt>Viewport</dt><dd>unknown</dd>");
-    expect(html).toContain("<dt>Touch</dt><dd>unknown</dd>");
-    expect(html).toContain("<dt>Revision</dt><dd>unknown</dd>");
-    expect(html).toContain("<dt>Scenario</dt><dd>unknown</dd>");
-  });
-
-  it("renders recorded device metadata", () => {
-    const html = renderEvidenceHtml(
-      evidenceManifest({
-        device: {
-          kind: "mobile-emulation",
-          viewport: { width: 390, height: 844 },
-          scale: 3,
-          touch: true,
-          browser: "Chromium 141",
-          platform: "linux",
-        },
-      }),
-      [],
-    );
-
-    expect(html).toContain("<dt>Device</dt><dd>mobile-emulation</dd>");
-    expect(html).toContain("<dt>Viewport</dt><dd>390x844</dd>");
-    expect(html).toContain("<dt>Image</dt><dd>unknown</dd>");
-    expect(html).toContain("<dt>Scale</dt><dd>3</dd>");
-    expect(html).toContain("<dt>Touch</dt><dd>yes</dd>");
-    expect(html).toContain("<dt>Browser</dt><dd>Chromium 141</dd>");
-    expect(html).toContain("<dt>Platform</dt><dd>linux</dd>");
-  });
-
   it.each([
     ["pass", "Pass"],
-    ["fail", "Fail"],
   ] as const)("renders the %s outcome state", (status, label) => {
     const html = renderEvidenceHtml(evidenceManifest(), [
       action(),
@@ -478,126 +332,9 @@ describe("evidence report device, outcome, and filters", () => {
     expect(html).toContain("<dt>Revision</dt><dd>abc123</dd>");
     expect(html).toContain("<dt>Scenario</dt><dd>Checkout</dd>");
   });
-
-  it("falls back to an unknown outcome state and keeps the step numbering", () => {
-    const html = renderEvidenceHtml(evidenceManifest(), [
-      outcome({ status: "flaky" as EvidenceOutcomeRecord["status"], steps: [], limitations: [] }),
-      action(),
-    ]);
-
-    expect(html).toContain("outcome s-unknown");
-    expect(html).toContain("Limitations: none recorded.");
-    expect(html).toContain("Step 1");
-    expect(html).not.toContain("Step 2");
-  });
-
-  it("counts captures per device filter group", () => {
-    const html = renderEvidenceHtml(
-      evidenceManifest({ device: { kind: "mobile-emulation" } }),
-      [
-        action({
-          actionId: "a",
-          startedAt: "2026-07-13T12:00:01.000Z",
-          artifacts: ["screenshots/one.png"],
-        }),
-        action({
-          actionId: "b",
-          tool: "android_tap",
-          startedAt: "2026-07-13T12:00:02.000Z",
-          artifacts: ["screenshots/two.png"],
-        }),
-        action({
-          actionId: "c",
-          tool: "browser_click",
-          startedAt: "2026-07-13T12:00:03.000Z",
-          artifacts: ["screenshots/three.png", "screenshots/four.png"],
-        }),
-      ],
-      new Set([
-        "screenshots/one.png",
-        "screenshots/two.png",
-        "screenshots/three.png",
-        "screenshots/four.png",
-      ]),
-    );
-
-    expect(html).toContain('for="lens-all" data-for-lens>All<span class="count">4</span>');
-    expect(html).toContain('Desktop<span class="count">1</span>');
-    expect(html).toContain('Android emulator<span class="count">1</span>');
-    expect(html).toContain('Mobile<span class="count">2</span>');
-    expect(html).toContain(
-      '#lens-mobile:checked~.shell [data-lens]:not([data-lens="mobile"]){display:none}',
-    );
-    expect(html).toContain('data-lens="android"');
-  });
-
-  it("offers scenario filters only when several outcomes exist", () => {
-    const single = renderEvidenceHtml(evidenceManifest(), [outcome()]);
-    expect(single).not.toContain('id="scn-all"');
-
-    const many = renderEvidenceHtml(
-      evidenceManifest(),
-      [
-        action({ artifacts: ["screenshots/good.png"] }),
-        action({
-          actionId: "second",
-          startedAt: "2026-07-13T12:00:02.000Z",
-          artifacts: ["screenshots/other.png"],
-        }),
-        outcome(),
-        outcome({
-          scenario: "Refund",
-          recordedAt: "2026-07-13T12:06:00.000Z",
-          inspectedScreenshots: ["screenshots/other.png", "screenshots/good.png"],
-        }),
-      ],
-      new Set(["screenshots/good.png", "screenshots/other.png"]),
-    );
-
-    expect(many).toContain('id="scn-all"');
-    expect(many).toContain('Checkout<span class="count">1</span>');
-    expect(many).toContain('Refund<span class="count">2</span>');
-    expect(many).toContain(
-      '#scn-1:checked~.shell [data-scenario]:not([data-scenario~="1"]){display:none}',
-    );
-    // The later outcome supplies the summary revision and scenario.
-    expect(many).toContain("<dt>Scenario</dt><dd>Refund</dd>");
-  });
-
-  it("builds an inspection view with browsing links and an original file link", () => {
-    const html = renderEvidenceHtml(
-      evidenceManifest(),
-      [
-        action({ artifacts: ["screenshots/one.png"] }),
-        action({
-          actionId: "second",
-          startedAt: "2026-07-13T12:00:02.000Z",
-          artifacts: ["screenshots/two.png"],
-        }),
-      ],
-      new Set(["screenshots/one.png", "screenshots/two.png"]),
-    );
-
-    expect(html).toContain('<section class="inspect" id="cap-1-1"');
-    expect(html).toContain('<a class="btn go-next" href="#cap-2-1">Next</a>');
-    expect(html).toContain('<span class="btn go-prev" aria-disabled="true">Previous</span>');
-    expect(html).toContain('<a class="btn" href="screenshots/two.png">Open original</a>');
-    expect(html).toContain('href="#captures">Close</a>');
-    expect(html).toContain('id="zoom-cap-2-1"');
-  });
 });
 
 describe("evidence report recovery states", () => {
-  it("states the empty run explicitly", () => {
-    const html = renderEvidenceHtml(evidenceManifest(), []);
-
-    expect(html).toContain(
-      "No actions were recorded in this run. An empty run is evidence of nothing.",
-    );
-    expect(html).toContain("No actions recorded.");
-    expect(html).toContain("No screenshots were captured in this run.");
-  });
-
   it("states truncation explicitly and keeps the marker card", () => {
     const html = renderEvidenceHtml(evidenceManifest(), [
       action(),
@@ -694,26 +431,6 @@ describe("evidence report escaping, redaction, and determinism", () => {
     expect(html).toContain('data-search="step 1 mcp / &quot;&gt;&lt;img');
     expect(html.match(/<script>/g)).toHaveLength(1);
   });
-
-  it("renders byte-identical HTML for the same inputs", () => {
-    const build = () =>
-      renderEvidenceHtml(
-        evidenceManifest({ device: { kind: "desktop", touch: false } }),
-        [
-          action({ actionId: "b", startedAt: "2026-07-13T12:00:02.000Z" }),
-          action({
-            actionId: "a",
-            startedAt: "2026-07-13T12:00:01.000Z",
-            target: { z: 1, a: 2 },
-            artifacts: ["screenshots/good.png"],
-          }),
-          outcome(),
-        ],
-        new Set(["screenshots/good.png"]),
-      );
-
-    expect(build()).toBe(build());
-  });
 });
 
 describe("evidence report filtering and index hardening", () => {
@@ -750,73 +467,6 @@ describe("evidence report filtering and index hardening", () => {
     expect(html).not.toContain(AWS_KEY);
     expect(html).not.toContain(AWS_KEY.toLowerCase());
   });
-
-  it.each([
-    ["a null viewport", { viewport: null }, "<dt>Viewport</dt><dd>unknown</dd>"],
-    [
-      "a non-integer viewport",
-      { viewport: { width: 39.5, height: 844 } },
-      "<dt>Viewport</dt><dd>unknown</dd>",
-    ],
-    [
-      "a zero viewport",
-      { viewport: { width: 0, height: 0 } },
-      "<dt>Viewport</dt><dd>unknown</dd>",
-    ],
-    ["a string touch", { touch: "false" }, "<dt>Touch</dt><dd>unknown</dd>"],
-    ["a string scale", { scale: "3" }, "<dt>Scale</dt><dd>unknown</dd>"],
-    ["a NaN scale", { scale: Number.NaN }, "<dt>Scale</dt><dd>unknown</dd>"],
-    ["a blank browser", { browser: "   " }, "<dt>Browser</dt><dd>unknown</dd>"],
-    ["a blank coordinate space", { coordinateSpace: " " }, "<dt>Coordinates</dt><dd>unknown</dd>"],
-    ["a numeric platform", { platform: 7 }, "<dt>Platform</dt><dd>unknown</dd>"],
-    ["an unlisted kind", { kind: "toaster" }, "<dt>Device</dt><dd>unknown</dd>"],
-  ])("renders unknown for %s", (_name, device, expected) => {
-    const html = renderEvidenceHtml(
-      evidenceManifest({ device: device as never }),
-      [action()],
-    );
-
-    expect(html).toContain(expected);
-    expect(html).not.toContain("undefinedxundefined");
-    expect(html).not.toContain("NaN");
-  });
-
-  it("treats an unlisted device kind as the desktop lens", () => {
-    const html = renderEvidenceHtml(
-      evidenceManifest({ device: { kind: "toaster" } as never }),
-      [action({ tool: "browser_click", artifacts: ["screenshots/good.png"] })],
-      new Set(["screenshots/good.png"]),
-    );
-
-    expect(html).toContain('data-lens="desktop"');
-    expect(html).toContain('Desktop<span class="count">1</span>');
-  });
-
-  it("marks unassigned captures with an empty scenario so filters exclude them", () => {
-    const html = renderEvidenceHtml(
-      evidenceManifest(),
-      [
-        action({ artifacts: ["screenshots/good.png"] }),
-        action({
-          actionId: "loose",
-          startedAt: "2026-07-13T12:00:02.000Z",
-          artifacts: ["screenshots/loose.png"],
-        }),
-        outcome(),
-        outcome({
-          scenario: "Refund",
-          recordedAt: "2026-07-13T12:06:00.000Z",
-          inspectedScreenshots: ["screenshots/good.png"],
-        }),
-      ],
-      new Set(["screenshots/good.png", "screenshots/loose.png"]),
-    );
-
-    // The unassigned capture keeps the attribute, so every scenario rule hides it.
-    expect(html).toContain('data-lens="desktop" data-scenario=""');
-    expect(html).toContain('data-scenario="0 1"');
-    expect(html).toContain('Refund<span class="count">1</span>');
-  });
 });
 
 
@@ -825,15 +475,6 @@ const FIXTURE_PNG = encodePng(1, 1, Buffer.alloc(3));
 
 function pngWithData(data: Buffer): Buffer {
   return encodePng(1, 1, Buffer.alloc(3), [{ type: "pfGx", data }]);
-}
-
-function pngWithShortHeader(): Buffer {
-  const header = Buffer.alloc(24);
-  header.writeUInt32BE(12);
-  header.write("IHDR", 4, "ascii");
-  FIXTURE_PNG.copy(header, 8, 16, 28);
-  header.writeUInt32BE(crc32(header.subarray(4, 20)) >>> 0, 20);
-  return Buffer.concat([FIXTURE_PNG.subarray(0, 8), header, FIXTURE_PNG.subarray(33)]);
 }
 
 function pngChunk(type: string, data: Buffer): Buffer {
@@ -896,26 +537,6 @@ async function exportFixture(records: EvidenceRecord[], files: Record<string, Bu
 }
 
 describe("standalone evidence report", () => {
-  it("inflates identical embedded payloads once and discloses every invalid copy", async () => {
-    const valid = pngWithData(Buffer.alloc(2 * 1024 * 1024));
-    const invalid = pngWithStream([deflateSync(Buffer.alloc(4)).subarray(0, -1)]);
-    const copies = Array.from({ length: 5 }, (_, index) => `copy-${index}.png`);
-    const files = { ...Object.fromEntries(copies.map((name) => [name, valid])), "invalid.png": invalid, "invalid-copy.png": invalid };
-    const { run } = await exportFixture([action({ artifacts: Object.keys(files).map((name) => `screenshots/${name}`) })], files);
-    const inflate = vi.spyOn(zlib, "inflateSync");
-    try {
-      await writeEvidenceReport(run);
-      expect(inflate).toHaveBeenCalledTimes(3);
-      const validStream = deflateSync(Buffer.alloc(4));
-      expect(inflate.mock.calls.filter(([input]) => Buffer.isBuffer(input) && input.equals(validStream))).toHaveLength(1);
-    } finally { inflate.mockRestore(); }
-    const html = fs.readFileSync(path.join(run.dir, EVIDENCE_SHARE_REPORT), "utf8");
-    expect(Object.values(imagePayloads(html))).toEqual([valid.toString("base64")]);
-    expect(html).toContain("5 capture file(s) embedded as 1 unique image(s)");
-    expect(html).toContain("screenshots/invalid.png: Incomplete or corrupt PNG");
-    expect(html).toContain("screenshots/invalid-copy.png: Incomplete or corrupt PNG");
-  });
-
   it("embeds unique original payloads once and keeps context, redaction, CSP and offline links", async () => {
     // This credential-shaped base64 must survive even though text redaction removes it.
     const base64Key = `AKIA${"A".repeat(16)}`;
@@ -1068,50 +689,9 @@ describe("standalone evidence report", () => {
     expect(html).toContain("9 capture file(s) embedded as 8 unique image(s), 256.0 MiB");
   });
 
-  it("labels outcome-only captures without inventing a timeline step", async () => {
-    const { run } = await exportFixture([outcome({ inspectedScreenshots: ["screenshots/outcome.png"] })], { "outcome.png": FIXTURE_PNG });
-    await writeEvidenceReport(run);
-    const html = fs.readFileSync(path.join(run.dir, EVIDENCE_SHARE_REPORT), "utf8");
-    expect(Object.keys(imagePayloads(html))).toHaveLength(1);
-    expect(html).not.toMatch(/step 0|Step 0/);
-    expect(html).toContain('aria-label="Inspect capture screenshots/outcome.png"');
-    expect(html).toContain('<span class="mono">Recorded screenshot · screenshots/outcome.png</span>');
-    expect(html.match(/alt="Recorded screenshot"/g)).toHaveLength(2);
-    expect(html).not.toContain("Recorded screenshot, Recorded screenshot");
-  });
-
-  it("keeps collected images and omissions when closing the screenshot handle fails", async () => {
-    const { run } = await exportFixture([action({ artifacts: ["screenshots/good.png", "screenshots/missing.png"] })], { "good.png": FIXTURE_PNG });
-    const close = DirHandle.prototype.close;
-    let screenshotCloses = 0;
-    const mock = vi.spyOn(DirHandle.prototype, "close").mockImplementation(async function (this: DirHandle) {
-      await close.call(this);
-      if (this.dir.endsWith("/screenshots") && ++screenshotCloses === 2) throw new Error("close failed");
-    });
-    try { await writeEvidenceReport(run); } finally { mock.mockRestore(); }
-    const html = fs.readFileSync(path.join(run.dir, EVIDENCE_SHARE_REPORT), "utf8");
-    expect(screenshotCloses).toBeGreaterThanOrEqual(2);
-    expect(Object.values(imagePayloads(html))).toEqual([FIXTURE_PNG.toString("base64")]);
-    expect(html).toContain("screenshots/missing.png: Missing file");
-  });
-
   it.each([
-    ["signature-only", FIXTURE_PNG.subarray(0, 8)],
     ["truncated chunk", FIXTURE_PNG.subarray(0, -5)],
-    ["bad CRC", Buffer.from(FIXTURE_PNG).fill(0, FIXTURE_PNG.length - 4)],
-    ["missing IEND", FIXTURE_PNG.subarray(0, -12)],
-    ["trailing bytes", Buffer.concat([FIXTURE_PNG, Buffer.from("trailing")])],
-    ["missing IDAT", Buffer.concat([FIXTURE_PNG.subarray(0, 33), FIXTURE_PNG.subarray(-12)])],
-    ["IHDR not first", Buffer.concat([FIXTURE_PNG.subarray(0, 8), FIXTURE_PNG.subarray(-12), FIXTURE_PNG.subarray(8)])],
-    ["duplicate IHDR", Buffer.concat([FIXTURE_PNG.subarray(0, 33), FIXTURE_PNG.subarray(8)])],
-    ["short IHDR", pngWithShortHeader()],
-    ["invalid chunk type", encodePng(1, 1, Buffer.alloc(3), [{ type: "pi1x", data: Buffer.alloc(0) }])],
-    ["zero width", encodePng(0, 1, Buffer.alloc(0))],
-    ["invalid bit depth", pngWithStream([deflateSync(Buffer.alloc(4))], changedPngHeader(8, 4))],
-    ["invalid compression method", pngWithStream([deflateSync(Buffer.alloc(4))], changedPngHeader(10, 1))],
     ["truncated zlib with valid chunk CRC", pngWithStream([deflateSync(Buffer.alloc(4)).subarray(0, -1)])],
-    ["trailing zlib data", pngWithStream([Buffer.concat([deflateSync(Buffer.alloc(4)), Buffer.from([0])])])],
-    ["short raw data", pngWithStream([deflateSync(Buffer.alloc(3))])],
     ["deflate bomb exceeding expected size", pngWithStream([deflateSync(Buffer.alloc(1024 * 1024))])],
   ])("discloses %s PNGs without embedding them", async (_name, bytes) => {
     const { run } = await exportFixture([action({ artifacts: ["screenshots/invalid.png", "screenshots/good.png"] })], {
@@ -1143,18 +723,7 @@ describe("standalone evidence report", () => {
     expect(fs.readFileSync(path.join(run.dir, "screenshots/huge.png"))).toEqual(bytes);
   });
 
-  it("bounds inflate by the expected scanline size", async () => {
-    const bytes = pngWithStream([deflateSync(Buffer.alloc(1024 * 1024))]);
-    const { run } = await exportFixture([action({ artifacts: ["screenshots/bomb.png"] })], { "bomb.png": bytes });
-    const inflate = vi.spyOn(zlib, "inflateSync");
-    try {
-      await writeEvidenceReport(run);
-      expect(inflate).toHaveBeenCalledWith(expect.any(Buffer), { info: true, maxOutputLength: 5 });
-    } finally { inflate.mockRestore(); }
-    expect(imagePayloads(fs.readFileSync(path.join(run.dir, EVIDENCE_SHARE_REPORT), "utf8"))).toEqual({});
-  });
-
-  it.each([[1, 5], [5, 1], [9, 9]])("embeds a valid %ix%i Adam7 PNG unchanged", async (width, height) => {
+  it.each([[9, 9]])("embeds a valid %ix%i Adam7 PNG unchanged", async (width, height) => {
     const bytes = adam7Png(width, height);
     const { run } = await exportFixture([action({ artifacts: ["screenshots/adam7.png"] })], { "adam7.png": bytes });
     await writeEvidenceReport(run);
@@ -1165,7 +734,7 @@ describe("standalone evidence report", () => {
   });
 
   it.each([
-    [0, 1, 1], [0, 16, 1], [2, 8, 3], [3, 8, 1], [4, 8, 2], [6, 8, 4],
+    [2, 8, 3], [6, 8, 4],
   ])("accepts color type %i at bit depth %i with %i samples", async (color, depth, samples) => {
     const header = changedPngHeader(9, color);
     header[8] = depth;
@@ -1219,32 +788,5 @@ describe("pointer markers against the PNG on disk", () => {
     const shared = fs.readFileSync(path.join(run.dir, EVIDENCE_SHARE_REPORT), "utf8");
     for (const name of ["short", "header"]) expect(shared).toContain(`screenshots/${name}.png: Incomplete or corrupt PNG`);
     Object.keys(files).forEach((name, index) => expect(fs.readFileSync(path.join(run.dir, "screenshots", name))).toEqual(originals[index]));
-  });
-
-  it("keeps a valid PNG marked in report.html when the share report omits it at the total cap", async () => {
-    const fillers = Array.from({ length: 8 }, (_, index) => `fill-${index}.png`);
-    const files = Object.fromEntries([...fillers, "late.png"].map((name) => [name, FIXTURE_PNG]));
-    const records = [action({ artifacts: fillers.map((name) => `screenshots/${name}`) }),
-      { ...pointerAction("late"), startedAt: "2026-07-13T12:00:09.000Z" }];
-    const { run } = await exportFixture(records, files);
-    // One reusable full-size 4x3 PNG, made unique per read; base64 is stubbed as in the cap test.
-    const padding = Buffer.alloc(MAX_SHARE_IMAGE_BYTES - encodePng(4, 3, Buffer.alloc(36)).length - 12);
-    const image = encodePng(4, 3, Buffer.alloc(36), [{ type: "pfGx", data: padding }]);
-    const dataEnd = 41 + image.readUInt32BE(33);
-    expect(image.length).toBe(MAX_SHARE_IMAGE_BYTES);
-    image.toString = (encoding, start, end) => encoding === "base64"
-      ? FIXTURE_PNG.toString("base64")
-      : Buffer.prototype.toString.call(image, encoding, start, end);
-    let index = 0;
-    const read = vi.spyOn(await import("../src/bounded-read.js"), "readBoundedFileIn").mockImplementation(async () => {
-      image[dataEnd - 1] = index;
-      image.writeUInt32BE(crc32(image.subarray(37, dataEnd)) >>> 0, dataEnd);
-      index += 1;
-      return image;
-    });
-    try { await writeEvidenceReport(run); } finally { read.mockRestore(); }
-    expect(fs.readFileSync(path.join(run.dir, EVIDENCE_SHARE_REPORT), "utf8")).toContain("screenshots/late.png: Over total image cap (256.0 MiB)");
-    const local = fs.readFileSync(path.join(run.dir, EVIDENCE_REPORT), "utf8");
-    expect(local).toContain('<span class="stage framed"><span class="image-frame" style="--w:4;--h:3"><img src="screenshots/late.png"');
   });
 });

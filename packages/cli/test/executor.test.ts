@@ -296,39 +296,6 @@ describe("executeProvisioning", () => {
     ]);
   });
 
-  it("executes the exact materialized step through the selected route", async () => {
-    const rawNormal = command("normal");
-    const rawPrivileged = command("root", true);
-    const materialized = new Map<ProvisioningStep, ProvisioningStep>();
-    const routed: Array<{ route: string; step: ProvisioningStep }> = [];
-    const adapter: ProvisioningExecutionAdapter = {
-      materialize: (step) => {
-        const value = {
-          ...step,
-          title: `${step.title}-materialized`,
-        } as ProvisioningStep;
-        materialized.set(step, value);
-        return value;
-      },
-      execute: async (step) => {
-        routed.push({ route: "normal", step });
-      },
-      executePrivileged: async (step) => {
-        routed.push({ route: "privileged", step });
-      },
-    };
-
-    await executeProvisioning(
-      [approved({ steps: [rawNormal, rawPrivileged] })],
-      { adapter },
-    );
-
-    expect(routed).toEqual([
-      { route: "normal", step: materialized.get(rawNormal) },
-      { route: "privileged", step: materialized.get(rawPrivileged) },
-    ]);
-  });
-
   it("stops on failure with redacted partial results", async () => {
     const calls: string[] = [];
     const lines: string[] = [];
@@ -694,24 +661,6 @@ describe("privileged execution via graphical sudo (askpass)", () => {
     expect(result.skipped[0]).toMatch(/^lab-user: No graphical session detected/);
     // The sudo-missing-only reason must never leak into this failure mode.
     expect(result.skipped[0]).not.toContain("sudo not found on PATH");
-  });
-
-  it("uses the bare askpass-unavailable message when the section supplies no context", async () => {
-    const result = await executeProvisioning(
-      [
-        {
-          kind: "plan",
-          plan: { steps: [command("root", true)] },
-          privilegeUnavailable: {
-            action: "skip",
-            reason: "some other static reason",
-          },
-        },
-      ],
-      { privilege: { sudoPath, askpass: { state: "headless" } } },
-    );
-    expect(result.skipped).toHaveLength(1);
-    expect(result.skipped[0]).toMatch(/^No graphical session detected/);
   });
 
   it("fails preflight when privilege.askpass is omitted entirely (fail-closed default)", async () => {

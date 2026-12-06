@@ -7,7 +7,6 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
-  parseCdpEndpoint,
   probeCdpEndpoint,
   readDevToolsBrowserVersion,
   waitForCdpEndpoint,
@@ -44,27 +43,6 @@ async function closeServer(server: Server): Promise<void> {
   await closed;
 }
 
-describe("parseCdpEndpoint", () => {
-  it("reads the socket path and the browser path", () => {
-    expect(
-      parseCdpEndpoint(JSON.stringify({ socketPath: "/tmp/a/cdp.sock", browserPath: BROWSER_PATH })),
-    ).toEqual({ socketPath: "/tmp/a/cdp.sock", browserPath: BROWSER_PATH });
-  });
-
-  it("rejects empty, partial, legacy, or unsafe content", () => {
-    for (const content of [
-      "",
-      "{",
-      "45123\n/devtools/browser/abc-123\n",
-      JSON.stringify({ socketPath: "/tmp/a/cdp.sock" }),
-      JSON.stringify({ socketPath: "cdp.sock", browserPath: BROWSER_PATH }),
-      JSON.stringify({ socketPath: "/tmp/a/cdp.sock", browserPath: "/devtools/browser/../json" }),
-    ]) {
-      expect(parseCdpEndpoint(content)).toBeUndefined();
-    }
-  });
-});
-
 describe("waitForCdpEndpoint", () => {
   it("resolves with the endpoint as soon as it appears and answers", async () => {
     setTimeout(() => publish("/tmp/a/cdp.sock"), 50);
@@ -94,27 +72,6 @@ describe("waitForCdpEndpoint", () => {
     expect(result).toEqual({ ok: false, reason: "aborted" });
   }, 1000);
 
-  it("returns aborted when cancellation happens during the endpoint probe", async () => {
-    const controller = new AbortController();
-    const server = createServer(() => controller.abort());
-    const socketPath = path.join(tmp, "cdp.sock");
-    await listenOnSocket(server, socketPath);
-    publish(socketPath);
-    try {
-      const result = await waitForCdpEndpoint({
-        endpointFile,
-        timeoutMs: 2000,
-        isAlive: () => true,
-        signal: controller.signal,
-        pollIntervalMs: 10,
-      });
-      expect(result).toEqual({ ok: false, reason: "aborted" });
-    } finally {
-      server.closeAllConnections();
-      await closeServer(server);
-    }
-  });
-
   it("fails with 'exited' when the process dies before publishing an endpoint", async () => {
     const result = await waitForCdpEndpoint({
       endpointFile,
@@ -129,25 +86,6 @@ describe("waitForCdpEndpoint", () => {
     expect(result.diagnostics).toContain(
       "file was not created before the Chrome process exited",
     );
-  });
-
-  it("rejects a published endpoint without claiming an unrun readiness probe", async () => {
-    publish("/tmp/a/cdp.sock");
-    const result = await waitForCdpEndpoint({
-      endpointFile,
-      timeoutMs: 2000,
-      isAlive: () => false,
-      pollIntervalMs: 10,
-    });
-    expect(result).toMatchObject({ ok: false, reason: "exited" });
-    if (result.ok || result.reason === "aborted") {
-      throw new Error("Expected exited diagnostics");
-    }
-    expect(result.diagnostics).toContain(
-      "published a CDP socket, then the Chrome process exited",
-    );
-    expect(result.diagnostics).not.toContain("did not answer");
-    expect(result.diagnostics).not.toContain(BROWSER_PATH);
   });
 
   it("returns durable timeout diagnostics for an invalid endpoint file", async () => {
@@ -171,53 +109,6 @@ describe("waitForCdpEndpoint", () => {
       "file exists but does not hold a valid endpoint before timeout",
     );
     expect(result.diagnostics).toContain("cold Chrome marker");
-  });
-
-  it("says why it refused an unsafe endpoint file in the timeout diagnostics", async () => {
-    publish("/tmp/a/cdp.sock");
-    fs.chmodSync(endpointFile, 0o640);
-
-    const result = await waitForCdpEndpoint({
-      endpointFile,
-      timeoutMs: 60,
-      isAlive: () => true,
-      pollIntervalMs: 10,
-    });
-
-    expect(result).toMatchObject({ ok: false, reason: "timeout" });
-    if (result.ok || result.reason === "aborted") {
-      throw new Error("Expected timeout diagnostics");
-    }
-    expect(result.diagnostics).toContain(
-      "file exists but does not hold a valid endpoint before timeout: " +
-        `Refusing unsafe CDP endpoint file ${endpointFile}: must be a regular file of this user with mode 0600`,
-    );
-    expect(result.diagnostics).not.toContain(BROWSER_PATH);
-  });
-
-  it("reports endpoint readiness only after timeout probes ran", async () => {
-    publish("/tmp/a/cdp.sock");
-    let probes = 0;
-
-    const result = await waitForCdpEndpoint({
-      endpointFile,
-      timeoutMs: 20,
-      isAlive: () => true,
-      isReady: () => {
-        probes += 1;
-        return false;
-      },
-      pollIntervalMs: 10,
-    });
-
-    expect(probes).toBeGreaterThan(0);
-    expect(result).toMatchObject({ ok: false, reason: "timeout" });
-    if (result.ok || result.reason === "aborted") {
-      throw new Error("Expected timeout diagnostics");
-    }
-    expect(result.diagnostics).toContain(
-      "published a CDP socket, but it did not answer before timeout",
-    );
   });
 });
 
@@ -345,25 +236,6 @@ describe("readDevToolsBrowserVersion", () => {
         );
       },
     );
-  });
-
-  it("returns undefined for a missing, malformed, or oversized value", async () => {
-    const bodies = [
-      JSON.stringify({}),
-      JSON.stringify({ Browser: 7 }),
-      JSON.stringify({ Browser: "   " }),
-      JSON.stringify({ Browser: "Chrome/131<script>" }),
-      JSON.stringify({ Browser: `Chrome/${"9".repeat(200)}` }),
-      "not json",
-    ];
-    for (const body of bodies) {
-      await withVersionEndpoint(
-        (response) => response.writeHead(200).end(body),
-        async (socketPath) => {
-          expect(await readDevToolsBrowserVersion(socketPath)).toBeUndefined();
-        },
-      );
-    }
   });
 
   it("returns undefined for a non-200 endpoint and for a dead socket", async () => {

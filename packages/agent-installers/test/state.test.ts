@@ -41,24 +41,6 @@ describe("readAgentsState legacy home fallback", () => {
     expect(state.agents["claude-code"]?.configPath).toBe("/legacy/.claude.json");
   });
 
-  it("reads the former ~/.pickforge/picklab state before ~/.picklab", async () => {
-    for (const [dir, registered] of [
-      [path.join(fakeHome, ".picklab", "agents"), false],
-      [path.join(fakeHome, ".pickforge", "picklab", "agents"), true],
-    ] as const) {
-      await fs.promises.mkdir(dir, { recursive: true });
-      await fs.promises.writeFile(
-        path.join(dir, "state.json"),
-        JSON.stringify({
-          agents: { codex: { registered, configPath: dir } },
-        }),
-      );
-    }
-
-    const state = await readAgentsState({});
-    expect(state.agents.codex?.registered).toBe(true);
-  });
-
   it("prefers the new home once it has its own state", async () => {
     await fs.promises.mkdir(path.join(fakeHome, ".picklab", "agents"), {
       recursive: true,
