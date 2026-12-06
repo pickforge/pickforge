@@ -40,8 +40,11 @@ import {
   createSession,
   getSession,
   isPidAlive,
+  readActions,
   readHumanLease,
   readHumanLeaseRaw,
+  resolveActivePointer,
+  resolveRunStorage,
   sessionDataDir,
   stopPid,
   type EnvLike,
@@ -234,6 +237,37 @@ describe("startHumanTakeover / endHumanTakeover", () => {
     expect(fullArgv[1]).toContain("-viewonly");
     expect(afterEnd?.desktop?.homePolicy).toBe(homePolicy);
     for (const seen of await readEnvLog()) expectSessionRuntime(seen, id);
+  });
+
+  it("records a takeover_start and takeover_<reason> evidence transition, and reverts VNC to read-only on the cancelled path", async () => {
+    const id = await createDesktop({ vncPort: await freeLoopbackPort() });
+    const handle = await startHumanTakeover(id, { registryEnv: env, env });
+    await endHumanTakeover(handle, { registryEnv: env, env, reason: "cancelled" });
+
+    // The cancelled exit path reverts VNC to read-only exactly like the
+    // return path: writable on start, `-viewonly` on end — never left
+    // writable because the reason for ending was "cancelled" rather than
+    // "return".
+    const cancelledArgv = await readArgvLog();
+    expect(cancelledArgv).toHaveLength(2);
+    expect(cancelledArgv[0]).not.toContain("-viewonly");
+    expect(cancelledArgv[1]).toContain("-viewonly");
+
+    const pointerless = await resolveActivePointer(root, id, env);
+    // The evidence run was finalized by nothing yet (no destroySessionRecord
+    // call), so it is still resolvable as the session's active run.
+    expect(pointerless.status === "active" || pointerless.status === "stale").toBe(
+      true,
+    );
+    const runId =
+      pointerless.status === "active" ? pointerless.pointer.runId : undefined;
+    if (runId !== undefined) {
+      const { runsDir } = await resolveRunStorage(root, env);
+      const actions = await readActions(path.join(runsDir, runId));
+      const tools = actions.map((a) => (a as { tool?: string }).tool);
+      expect(tools).toContain("takeover_start");
+      expect(tools).toContain("takeover_cancelled");
+    }
   });
 
   it("starts the writable and the reverted read-only x11vnc with the session runtime, never the caller's bus", async () => {

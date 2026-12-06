@@ -241,6 +241,41 @@ describe("install.sh", () => {
     expect(fs.existsSync(path.join(prefix, "bin", "pickforge"))).toBe(true);
   }, NETWORK_TIMEOUT);
 
+  it(
+    "refuses unsupported Rust targets after installing the TypeScript commands",
+    async () => {
+      const { home, dir } = makeCase("sh-unsupported-target");
+      const prefix = path.join(dir, "prefix");
+      const fakeBin = path.join(dir, "bin");
+      writeExecutable(
+        path.join(fakeBin, "uname"),
+        [
+          "#!/bin/sh",
+          "if [ \"${1:-}\" = \"-s\" ]; then printf '%s\\n' Plan9; else printf '%s\\n' wasm64; fi",
+        ].join("\n"),
+      );
+
+      const result = await run("/bin/sh", [installScript], {
+        cwd: dir,
+        env: baseEnv(home, {
+          PATH: [fakeBin, process.env.PATH ?? ""].join(path.delimiter),
+          PICKFORGE_INSTALL_FROM_TARBALL: tarball,
+          PICKFORGE_INSTALL_RUNTIME: "npm",
+          npm_config_prefix: prefix,
+        }),
+      });
+
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("not available for Plan9 wasm64");
+      expect(result.stderr).toContain(
+        "pickforge-lab and pickforge-mcp were installed and still work",
+      );
+      expect(fs.existsSync(path.join(prefix, "bin", "pickforge-lab"))).toBe(true);
+      expect(fs.existsSync(path.join(prefix, "bin", "pickforge"))).toBe(false);
+    },
+    NETWORK_TIMEOUT,
+  );
+
   it("fails before installing when bun is present without Node.js", async () => {
     const { home, dir } = makeCase("sh-bun-no-node");
     const fakeBin = path.join(dir, "bin");

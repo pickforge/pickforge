@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { appendAction, beginEvidenceRun, parseActionsJournal, parseRecoverableActionsJournal, readActions } from "../src/evidence.js";
 import { createRun, type RunHandle } from "../src/run.js";
 import { createSession } from "../src/session.js";
-import { latestOutcome, latestOutcomeStatus, recordEvidenceOutcome, type EvidenceOutcomeInput } from "../src/evidence-outcome.js";
+import { EvidenceOutcomeError, latestOutcome, latestOutcomeStatus, recordEvidenceOutcome, sanitizeOutcome, type EvidenceOutcomeInput } from "../src/evidence-outcome.js";
 import { openRunCatalog } from "../src/run-catalog.js";
 import { listArtifactRuns } from "../src/rust-evidence.js";
 
@@ -131,6 +131,14 @@ it("rejects missing, traversal, symlink, directory and hardlink screenshots with
   const names = ["screenshots/missing.png", "../a.png", "screenshots/link.png", "screenshots/dir.png", "screenshots/hard.png"];
   await expect(recordEvidenceOutcome(project, run.runId, { ...input, status: "blocked", inspectedScreenshots: names })).rejects.toMatchObject({ name: "EvidenceOutcomeError", missingScreenshots: names });
   expect(await readActions(run.dir)).toEqual([]);
+});
+it("rejects invalid schemas, timestamps and oversize lists instead of truncating", () => {
+  expect(() => sanitizeOutcome({ ...input, status: "invalid" as "pass" })).toThrow(EvidenceOutcomeError);
+  expect(() => sanitizeOutcome({ ...input, inspectedScreenshots: Array(65).fill("screenshots/a.png") })).toThrow(/64/);
+  expect(() => sanitizeOutcome({ ...input, steps: Array(33).fill("step") })).toThrow(/32 steps/);
+  expect(() => sanitizeOutcome({ ...input, limitations: Array(33).fill("limit") })).toThrow(/32 limitations/);
+  expect(() => sanitizeOutcome(input, "not-a-timestamp")).toThrow(/timestamp/);
+  expect(() => sanitizeOutcome(input, `${new Date().toISOString()}${"0".repeat(40)}`)).toThrow(/timestamp/);
 });
 it("keeps legacy journals readable and skips future record kinds", async () => {
   await interaction();

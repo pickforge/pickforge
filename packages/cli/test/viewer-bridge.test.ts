@@ -432,7 +432,7 @@ setInterval(() => {}, 1000);
 }
 
 describe("detached bridge daemon", () => {
-  it.each(["closed", "stall"] as const)(
+  it.each(["closed", "unauthorized", "stall"] as const)(
     "replaces a live bridge when its status endpoint is %s",
     async (condition) => {
       await updateSession(

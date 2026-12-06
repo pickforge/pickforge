@@ -258,7 +258,7 @@ it.each(["browser"] as const)("types through desktop capability for %s", async (
   expect(server.changes).not.toContain(8);
 });
 
-it.each(["wrong", "dead"])("refuses an uncertain target before socket access: %s", async (kind) => {
+it.each(["wrong", "dead", "stopped"])("refuses an uncertain target before socket access: %s", async (kind) => {
   if (kind === "dead") vi.mocked(processIdentityMatches).mockReturnValue(false);
   if (kind === "missing") sessionId = "missing";
   if (kind === "stopped") await updateSession(sessionId, { status: "stopped" }, env);

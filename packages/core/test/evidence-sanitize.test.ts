@@ -301,4 +301,24 @@ describe("sanitizeNetworkFailure", () => {
     expect(json).not.toContain("secret body");
     expect(Object.keys(out).sort()).toEqual(["method", "url"]);
   });
+
+  it("drops unknown methods, resource types, and invalid numbers", () => {
+    expect(
+      sanitizeNetworkFailure({
+        method: "STEAL",
+        resourceType: "credentials",
+        status: 12345,
+        durationMs: -5,
+      }),
+    ).toEqual({});
+  });
+
+  it("sanitizes planted secrets in error text", () => {
+    const out = sanitizeNetworkFailure({
+      error: `blocked: Set-Cookie: session=s3cr3t; Path=/ and otp=123456`,
+    });
+    expect(out.error).not.toContain("s3cr3t");
+    expect(out.error).not.toContain("123456");
+    expect(out.error).toContain("Path=/");
+  });
 });

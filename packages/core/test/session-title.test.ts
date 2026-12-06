@@ -23,6 +23,12 @@ afterEach(async () => {
 });
 
 describe("session title", () => {
+  it("clears on empty input and refuses an over-long title", () => {
+    expect(parseSessionTitle("   ​ ")).toBeUndefined();
+    expect(parseSessionTitle("x".repeat(SESSION_TITLE_MAX_CHARS))).toHaveLength(SESSION_TITLE_MAX_CHARS);
+    expect(() => parseSessionTitle("x".repeat(SESSION_TITLE_MAX_CHARS + 1))).toThrow(/at most 80/);
+  });
+
   it("counts characters, not UTF-16 units", () => {
     const emoji = "\u{1F525}".repeat(SESSION_TITLE_MAX_CHARS);
     expect(parseSessionTitle(emoji)).toBe(emoji);

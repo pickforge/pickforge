@@ -1045,7 +1045,7 @@ process.stdin.on('end', () => process.exit(0)).resume();
     expect(identityIsAlive(live.pid, live.startTicks)).toBe(true);
     await expect(fs.lstat(launchRecord.profileDir)).rejects.toThrow();
   });
-  it.each(["desktop"] as ("desktop" | "browser")[])(
+  it.each(["desktop", "browser"] as const)(
     "aggregates viewer cleanup failure during %s teardown",
     async (type) => {
       if (type === "browser") {

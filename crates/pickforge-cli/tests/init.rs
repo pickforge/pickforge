@@ -2,7 +2,8 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use pickforge_cli::adapters::{
-    codex_config, json_config, AdapterError, Harness, IntegrationPack, McpServerSpec, WorkflowRoot,
+    codex_config, json_config, AdapterError, Harness, HarnessArgsSpec, IntegrationPack,
+    McpServerSpec, WorkflowRoot,
 };
 #[cfg(unix)]
 use pickforge_cli::adapters::{WorkflowSpec, WorkflowTargetSpec};
@@ -372,6 +373,70 @@ fn flutter_pack_requires_dart_only_when_a_harness_is_selected() {
     request.harnesses.clear();
     let plan = plan_init(&request, &env).unwrap();
     assert_eq!(plan.report.actions.len(), 1);
+}
+
+#[test]
+fn pack_validation_rejects_invalid_harness_tool_and_workflow_policy() {
+    let mut pack = pack();
+    pack.mcp_servers[0].harness_args = vec![
+        HarnessArgsSpec {
+            harness: Harness::Pi,
+            extra_args: vec!["one".into()],
+        },
+        HarnessArgsSpec {
+            harness: Harness::Pi,
+            extra_args: vec!["two".into()],
+        },
+    ];
+    assert!(matches!(
+        pack.validate(),
+        Err(AdapterError::DuplicateHarnessPolicy(_))
+    ));
+    pack.mcp_servers[0].harness_args.truncate(1);
+    pack.mcp_servers[0].harness_args[0].extra_args.clear();
+    assert!(matches!(
+        pack.validate(),
+        Err(AdapterError::InvalidHarnessPolicy(_))
+    ));
+
+    let mut invalid = IntegrationPack::flutter();
+    invalid.required_tools = vec!["".into()];
+    assert!(matches!(
+        invalid.validate(),
+        Err(AdapterError::InvalidRequiredTool(_))
+    ));
+    let mut invalid = IntegrationPack::flutter();
+    invalid.workflows[0].name = "../foreign".into();
+    assert!(matches!(
+        invalid.validate(),
+        Err(AdapterError::InvalidWorkflowName(_))
+    ));
+    let mut invalid = IntegrationPack::flutter();
+    invalid.workflows.push(invalid.workflows[0].clone());
+    assert!(matches!(
+        invalid.validate(),
+        Err(AdapterError::DuplicateWorkflowName(_))
+    ));
+    let mut invalid = IntegrationPack::flutter();
+    invalid.workflows[0].content.clear();
+    assert!(matches!(
+        invalid.validate(),
+        Err(AdapterError::InvalidWorkflowContent(_))
+    ));
+    for marker in ["", "bad\nmarker", "foreign"] {
+        let mut invalid = IntegrationPack::flutter();
+        invalid.workflows[0].ownership_marker = marker.into();
+        assert!(matches!(
+            invalid.validate(),
+            Err(AdapterError::InvalidWorkflowOwnership(_))
+        ));
+    }
+    let mut invalid = IntegrationPack::flutter();
+    invalid.workflows[0].targets[0].root = WorkflowRoot::SharedAgentSkills;
+    assert!(matches!(
+        invalid.validate(),
+        Err(AdapterError::InvalidWorkflowTarget(_))
+    ));
 }
 
 #[test]

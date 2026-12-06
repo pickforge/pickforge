@@ -21,6 +21,7 @@ import {
   type RunManifest,
 } from "../src/index.js";
 import { DirHandle } from "../src/dir-handle.js";
+import { readBoundedFileIn } from "../src/bounded-read.js";
 import { writeEvidenceReportIn, renderEvidenceSessionIndex, MAX_SHARE_INFLATED_IMAGE_BYTES } from "../src/evidence-render.js";
 
 const TOKEN = `ghp_${"a".repeat(36)}`;
@@ -745,6 +746,16 @@ describe("standalone evidence report", () => {
     const html = fs.readFileSync(path.join(run.dir, EVIDENCE_SHARE_REPORT), "utf8");
     expect(Object.values(imagePayloads(html))).toEqual([bytes.toString("base64")]);
     expect(html).toContain("Not included: none.");
+  });
+
+  it("enforces a bounded read cap and single-link rule at the opened file", async () => {
+    const { run } = await exportFixture([], { "one.png": FIXTURE_PNG });
+    const dir = await DirHandle.open(path.join(run.dir, "screenshots"));
+    try {
+      await expect(readBoundedFileIn(dir, "one.png", Date.now() + 5000, { maxBytes: 8, singleLink: true })).rejects.toThrow("exceeds 8 bytes");
+      fs.linkSync(path.join(run.dir, "screenshots/one.png"), path.join(run.dir, "screenshots/copy.png"));
+      await expect(readBoundedFileIn(dir, "one.png", Date.now() + 5000, { singleLink: true })).rejects.toThrow("single-link");
+    } finally { await dir.close(); }
   });
 });
 

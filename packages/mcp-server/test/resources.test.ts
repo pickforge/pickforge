@@ -351,6 +351,31 @@ describe("symlink protection", () => {
     },
   );
 
+  it("rejects a screenshot symlink pointing outside the run dir", async () => {
+    const secret = path.join(dirs.root, "outside-secret.png");
+    fs.writeFileSync(secret, Buffer.concat([PNG_MAGIC, Buffer.from([9])]));
+    const linkPath = path.join(
+      dirs.projectDir,
+      ".picklab",
+      "runs",
+      RUN_ID,
+      "screenshots",
+      "escape.png",
+    );
+    fs.symlinkSync(secret, linkPath);
+
+    await expect(
+      lab.client.readResource({
+        uri: `pickforge://runs/${RUN_ID}/screenshots/escape.png`,
+      }),
+    ).rejects.toThrow(/not found/i);
+
+    const { resources } = await lab.client.listResources();
+    expect(resources.map((r) => r.uri)).not.toContain(
+      `pickforge://runs/${RUN_ID}/screenshots/escape.png`,
+    );
+  });
+
   it("rejects a log symlink pointing outside the run dir", async () => {
     const secret = path.join(dirs.root, "outside-secret.log");
     fs.writeFileSync(secret, `token=${PLANTED_TOKEN}\n`);
