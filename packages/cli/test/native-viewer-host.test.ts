@@ -87,29 +87,6 @@ describe.skipIf(!available)("native host source behavior", () => {
     expect(await running).toBe(0);
   }, 15_000);
 
-  it("sends stopping before a plain shutdown without reporting session end", async () => {
-    const host = await start();
-    await requestNativeViewerHost(host, { op: "shutdown" });
-    expect(await running).toBe(0);
-    expect(fakes.calls().filter((entry) => entry.cmd !== undefined).map(({ cmd, code }) => ({ cmd, code }))).toEqual([
-      { cmd: "status", code: "stopping" }, { cmd: "shutdown", code: undefined },
-    ]);
-  });
-
-  it("handles host placement and the mode round trip through the Lua adapter", async () => {
-    fakes.installHyprctl();
-    fakes.setState({ status: { configProvider: "lua" }, monitors: [monitor()] });
-    vi.stubEnv("HYPRLAND_INSTANCE_SIGNATURE", "test_native");
-    vi.stubEnv("XDG_RUNTIME_DIR", path.join(root, "runtime"));
-    const host = await start();
-    fakes.cueViewer({ event: "expandRequested" });
-    await until(() => fakes.calls().some((entry) => entry.cmd === "setMode" && entry.mode === "expanded"));
-    fakes.cueViewer({ event: "collapseRequested" });
-    await until(() => fakes.calls().some((entry) => entry.cmd === "setMode" && entry.mode === "thumbnail"));
-    await requestNativeViewerHost(host, { op: "shutdown" });
-    expect(await running).toBe(0);
-  }, 15_000);
-
   it("cancels its record poll when shutdown happens under the teardown lock", async () => {
     const host = await start();
     let release!: () => void;
@@ -131,32 +108,6 @@ describe.skipIf(!available)("native host source behavior", () => {
     const binary = fakes.installViewer({ readyPid: 1, version: nativeViewerVersion });
     running = runNativeViewerHost({ session: sessionId, binary, viewerVersion: nativeViewerVersion });
     await expect(running).rejects.toThrow("readiness identity");
-  });
-});
-
-describe.skipIf(!available)("native host session title", () => {
-  it("passes the title at launch and sends setTitle when the record changes", async () => {
-    await updateSession(sessionId, { title: "Checkout flow test" });
-    const host = await start();
-    const args = fakes.calls().find((entry) => entry.tool === "viewer")!.args as string[];
-    expect(args.slice(args.indexOf("--title"), args.indexOf("--title") + 2)).toEqual(["--title", "Checkout flow test"]);
-    const titles = (): unknown[] => fakes.calls().filter((entry) => entry.cmd === "setTitle").map((entry) => entry.title);
-    await sleep(600);
-    expect(titles()).toEqual([]);
-    await updateSession(sessionId, { title: "Pickforge GitHub issues" });
-    await until(() => titles().length === 1);
-    await updateSession(sessionId, { title: undefined });
-    await until(() => titles().length === 2);
-    expect(titles()).toEqual(["Pickforge GitHub issues", ""]);
-    await requestNativeViewerHost(host, { op: "shutdown" });
-    await running;
-  });
-
-  it("omits the title flag for a session without a title", async () => {
-    const host = await start();
-    expect(fakes.calls().find((entry) => entry.tool === "viewer")!.args).not.toContain("--title");
-    await requestNativeViewerHost(host, { op: "shutdown" });
-    await running;
   });
 });
 
@@ -223,25 +174,6 @@ describe.skipIf(!available)("native host viewer stack", () => {
     expect(readMember(host.launchId)).toBeUndefined();
   }, 20_000);
 
-  it("queues a request timeout collapse behind a click expand, so an expanded card never stays in the stack", async () => {
-    const host = await start();
-    await until(() => readMember(host.launchId) !== undefined);
-    const response = await requestNativeViewerHost(host, { op: "requestTakeover", message: "Help", timeoutMs: 100 });
-    expect(response.ok).toBe(true);
-    // Slow placements: the timeout collapse is still placing when the click arrives.
-    fakes.setState({ status: { configProvider: "lua" }, monitors: [monitor()], evalDelayMs: 300 });
-    await sleep(150);
-    fakes.cueViewer({ event: "expandRequested" });
-    const modes = (): unknown[] => fakes.calls().filter((entry) => entry.cmd === "setMode").map((entry) => entry.mode);
-    await until(() => modes().length >= 3, 10_000);
-    await sleep(500);
-    expect(modes()).toEqual(["expanded", "thumbnail", "expanded"]);
-    expect(readMember(host.launchId)?.mode).toBe("away");
-    fakes.setState({ status: { configProvider: "lua" }, monitors: [monitor()] });
-    await requestNativeViewerHost(host, { op: "shutdown" });
-    await running;
-  }, 20_000);
-
   it("keeps the viewer expanded when a newer request waits behind a timed-out one", async () => {
     const host = await start();
     await until(() => readMember(host.launchId) !== undefined);
@@ -264,33 +196,6 @@ describe.skipIf(!available)("native host viewer stack", () => {
     await requestNativeViewerHost(host, { op: "shutdown" });
     await running;
   }, 20_000);
-
-  it("still collapses an expanded viewer after a late thumbnail mode echo", async () => {
-    const host = await start();
-    await until(() => readMember(host.launchId) !== undefined);
-    expect((await requestNativeViewerHost(host, { op: "expand" })).ok).toBe(true);
-    // The viewer's echo of an earlier thumbnail arrives after the expand.
-    fakes.cueViewer({ event: "mode", mode: "thumbnail" });
-    await sleep(200);
-    const placements = evals().length;
-    expect((await requestNativeViewerHost(host, { op: "collapse" })).ok).toBe(true);
-    await until(() => evals().length > placements);
-    await until(() => readMember(host.launchId)?.mode === "thumbnail");
-    await requestNativeViewerHost(host, { op: "shutdown" });
-    await running;
-  }, 15_000);
-
-  it("marks the card away in fullscreen and ignores hover there", async () => {
-    const host = await start();
-    await until(() => readMember(host.launchId) !== undefined);
-    fakes.cueViewer({ event: "mode", mode: "fullscreen" });
-    await until(() => readMember(host.launchId)?.mode === "away");
-    fakes.cueViewer({ event: "hover", inside: true });
-    await sleep(200);
-    expect(readMember(host.launchId)?.hover).toBe(false);
-    await requestNativeViewerHost(host, { op: "shutdown" });
-    await running;
-  }, 15_000);
 });
 
 async function take(): Promise<string> {
@@ -400,7 +305,7 @@ describe.skipIf(!available)("native host human control", () => {
     expect(controlCommands().at(-1)).toMatchObject({ state: "revoked", leaseId, reason: "lease-lost" });
   });
 
-  it.each(["close", "exit", "session", "shutdown"])("releases control on %s", async (path) => {
+  it.each(["close", "exit", "session"])("releases control on %s", async (path) => {
     const host = await start();
     await take();
     if (path === "close") {

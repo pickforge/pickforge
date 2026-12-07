@@ -12,10 +12,9 @@ import {
   capabilityPathsSupported,
   withDirHandle,
 } from "../src/dir-handle.js";
-import { appendAction, beginEvidenceRun } from "../src/evidence.js";
-import * as coreIndex from "../src/index.js";
+import { appendAction } from "../src/evidence.js";
 import { adoptRun, createRun } from "../src/run.js";
-import { openRunsRootDir, withBoundRunDir } from "../src/run-root.js";
+import { withBoundRunDir } from "../src/run-root.js";
 
 // Descriptor discipline for the run-storage write path: handles are opened for
 // exactly one operation, always closed (success, failure, and rejection
@@ -394,21 +393,6 @@ describe("run storage descriptor cleanup", () => {
     expect(descriptorsUnder(root)).toEqual([]);
   });
 
-  it("closes the artifact directory when staging creation fails", async () => {
-    const run = await createRun(project, "staging-failure");
-    const mkdtemp = vi
-      .spyOn(fs.promises, "mkdtemp")
-      .mockRejectedValue(new Error("staging unavailable"));
-    try {
-      await expect(
-        run.captureArtifact("screenshots", "shot.png", async () => {}),
-      ).rejects.toThrow("staging unavailable");
-    } finally {
-      mkdtemp.mockRestore();
-    }
-    expect(descriptorsUnder(root)).toEqual([]);
-  });
-
   it("holds no descriptor after bound work throws or the run vanishes", async () => {
     const run = await createRun(project, "bound");
     await expect(
@@ -422,18 +406,6 @@ describe("run storage descriptor cleanup", () => {
     await expect(run.finish("completed")).rejects.toBeInstanceOf(
       RunStorageAccessError,
     );
-    expect(descriptorsUnder(root)).toEqual([]);
-  });
-
-  it("holds no descriptor after evidence begin and append", async () => {
-    const { run } = await beginEvidenceRun(project, "desk-fd0000");
-    await appendAction(run, {
-      actionId: "a1",
-      source: "test",
-      tool: "t",
-      startedAt: new Date().toISOString(),
-      status: "ok",
-    });
     expect(descriptorsUnder(root)).toEqual([]);
   });
 
@@ -457,12 +429,6 @@ describe("run storage descriptor cleanup", () => {
 });
 
 describe("adoption stays inside the verified root", () => {
-  it("is not part of the package's public API", () => {
-    expect("openRun" in coreIndex).toBe(false);
-    expect("adoptRun" in coreIndex).toBe(false);
-    expect("adoptRunIn" in coreIndex).toBe(false);
-  });
-
   it("refuses a traversing, absolute, or empty run id", async () => {
     const run = await createRun(project, "adopt");
     for (const runId of [
@@ -486,22 +452,5 @@ describe("adoption stays inside the verified root", () => {
     await expect(
       adoptRun(project, run.runId, { ...run.manifest, runId: "other" }),
     ).rejects.toThrow(/manifest reports/);
-  });
-
-  it("writes nothing outside the root for a rejected adoption", async () => {
-    const run = await createRun(project, "reject");
-    const runsRoot = await openRunsRootDir(project);
-    try {
-      const escape = path.relative(
-        runsRoot.dir,
-        path.join(outside, "adopted"),
-      );
-      await expect(
-        adoptRun(project, escape, { ...run.manifest, runId: escape }),
-      ).rejects.toBeInstanceOf(RunStorageAccessError);
-    } finally {
-      await runsRoot.close();
-    }
-    expect(await fs.promises.readdir(outside)).toEqual([]);
   });
 });

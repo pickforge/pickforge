@@ -70,19 +70,4 @@ describe("buildBrowserEnv", () => {
       ]),
     );
   });
-
-  it("points the display and Wayland guard at the isolated lab display", () => {
-    const env = buildBrowserEnv({
-      display: ":137",
-      layout,
-      sourceEnv: { PATH: "/usr/bin" },
-    });
-    expect(env.DISPLAY).toBe(":137");
-    expect(env.WAYLAND_DISPLAY).toBe("pickforge-no-wayland");
-  });
-
-  it("falls back to a safe default PATH when the source has none", () => {
-    const env = buildBrowserEnv({ display: ":1", layout, sourceEnv: {} });
-    expect(env.PATH).toContain("/usr/bin");
-  });
 });

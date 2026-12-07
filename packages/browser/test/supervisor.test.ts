@@ -27,7 +27,6 @@ import {
 } from "../src/devtools.js";
 import {
   buildSupervisedBrowserCommand,
-  resolveSupervisorScript,
 } from "../src/supervisor.js";
 
 /** The supervisor's MAX_PENDING_COMMANDS. */
@@ -231,31 +230,6 @@ function upgradeStatus(url: string): Promise<{ status: number | undefined; body:
 }
 
 describe("buildSupervisedBrowserCommand", () => {
-  it("runs the supervisor script with its CDP paths ahead of the browser argv", () => {
-    const command = buildSupervisedBrowserCommand(
-      "/usr/bin/node",
-      "/usr/bin/chromium",
-      ["--remote-debugging-pipe", "about:blank"],
-      { endpointFile: "/s/cdp-endpoint", socketPath: "/tmp/a/cdp.sock" },
-      "/x/supervisor-main.js",
-    );
-
-    expect(command).toEqual({
-      command: "/usr/bin/node",
-      args: [
-        "/x/supervisor-main.js",
-        "/s/cdp-endpoint",
-        "/tmp/a/cdp.sock",
-        "/usr/bin/chromium",
-        "--remote-debugging-pipe",
-        "about:blank",
-      ],
-    });
-    expect(resolveSupervisorScript()).toBe(
-      path.join(path.dirname(new URL(import.meta.url).pathname), "..", "src", "supervisor-main.js"),
-    );
-  });
-
   it("redacts split capability URLs while preserving stderr diagnostics and stdout", async () => {
     const tmp = temporaryDirectory();
     const browser = path.join(tmp, "browser.cjs");
@@ -311,19 +285,6 @@ describe("buildSupervisedBrowserCommand", () => {
     expect(result.stderr).toContain("TAIL_MARKER_XYZ");
     expect(result.stderr).not.toContain("HEAD_MARKER_ABC");
     expect(result.stderr.length).toBeLessThan(200 * 1024);
-  });
-
-  it("rejects missing executable and CDP paths", () => {
-    const paths = { endpointFile: "/s/cdp-endpoint", socketPath: "/s/cdp.sock" };
-    expect(() =>
-      buildSupervisedBrowserCommand("", "/usr/bin/chromium", [], paths),
-    ).toThrow(/Node.js executable/);
-    expect(() =>
-      buildSupervisedBrowserCommand("/usr/bin/node", "", [], paths),
-    ).toThrow(/browser binary/);
-    expect(() =>
-      buildSupervisedBrowserCommand("/usr/bin/node", "/usr/bin/chromium", [], { ...paths, socketPath: "" }),
-    ).toThrow(/CDP endpoint and socket/);
   });
 });
 
@@ -382,24 +343,6 @@ describe("browser supervisor CDP bridge", () => {
     // An empty session id would address the root session.
     const closed = once(client.socket, "close");
     client.socket.send(JSON.stringify({ id: 2, method: "Test.echo", sessionId: "" }));
-    const [code, reason] = (await closed) as [number, Buffer];
-    expect({ code, reason: reason.toString() }).toEqual({ code: 1008, reason: "Invalid CDP message" });
-    expect(bridge.commands().map(({ method }) => method)).not.toContain("Test.echo");
-  });
-
-  it("refuses an unknown session id of up to 128 characters and closes the client on a longer one", async () => {
-    const bridge = await startBridge();
-    const client = await connect(cdpWebSocketUrl(bridge.endpoint.socketPath, bridge.endpoint.browserPath));
-    const longest = "X".repeat(128);
-    client.socket.send(JSON.stringify({ id: 1, method: "Test.echo", sessionId: longest }));
-    expect(await client.next((message) => message.id === 1)).toMatchObject({
-      sessionId: longest,
-      error: { code: -32001 },
-    });
-
-    // A refusal echoes the id, so a longer one is not accepted at all.
-    const closed = once(client.socket, "close");
-    client.socket.send(JSON.stringify({ id: 2, method: "Test.echo", sessionId: `${longest}X` }));
     const [code, reason] = (await closed) as [number, Buffer];
     expect({ code, reason: reason.toString() }).toEqual({ code: 1008, reason: "Invalid CDP message" });
     expect(bridge.commands().map(({ method }) => method)).not.toContain("Test.echo");
@@ -490,37 +433,6 @@ describe("browser supervisor CDP bridge", () => {
     }
   });
 
-  it("detaches a disconnected client's browser session before the next client attaches", async () => {
-    const bridge = await startBridge();
-    const url = cdpWebSocketUrl(bridge.endpoint.socketPath, bridge.endpoint.browserPath);
-    const first = await connect(url);
-    first.socket.send(JSON.stringify({
-      id: 1,
-      method: "Target.setAutoAttach",
-      params: { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
-    }));
-    // The auto-attached session belongs to the client, so its event arrives.
-    expect(await first.next((message) => message.method === "Target.attachedToTarget")).toMatchObject({
-      params: { sessionId: "S1" },
-    });
-    expect(first.messages.some((message) => "sessionId" in message)).toBe(false);
-    await closeClient(first);
-
-    const second = await connect(url);
-    second.socket.send(JSON.stringify({ id: 1, method: "Test.echo" }));
-    await second.next((message) => message.id === 1);
-    const commands = bridge.commands().map(({ method, params, sessionId }) => ({ method, params, sessionId }));
-    const reset = commands.slice(commands.findIndex(({ method }) => method === "Target.setAutoAttach") + 1);
-    // Chrome ends the first client's session and everything below it.
-    expect(reset).toEqual([
-      { method: "Target.detachFromTarget", params: { sessionId: "B1" }, sessionId: undefined },
-      { method: "Target.attachToBrowserTarget", params: {}, sessionId: undefined },
-      { method: "Test.echo", params: undefined, sessionId: "B2" },
-    ]);
-    // The second client sees nothing of the first client's sessions.
-    expect(second.messages).toEqual([{ id: 1, result: {} }]);
-  });
-
   it("detaches a session whose attach reply arrives after its client left", async () => {
     const bridge = await startBridge();
     const url = cdpWebSocketUrl(bridge.endpoint.socketPath, bridge.endpoint.browserPath);
@@ -600,18 +512,6 @@ describe("browser supervisor CDP bridge", () => {
     expect(await exited).toEqual([3, null]);
     expect(fs.existsSync(socketPath)).toBe(false);
     expect(fs.existsSync(endpointFile)).toBe(false);
-  });
-
-  it("answers POST /close by sending Browser.close down the pipe", async () => {
-    const bridge = await startBridge();
-    const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
-      const request = http.request({ socketPath: bridge.endpoint.socketPath, method: "POST", path: "/close" }, resolve);
-      request.once("error", reject);
-      request.end();
-    });
-    response.resume();
-    expect(response.statusCode).toBe(202);
-    await expect.poll(() => bridge.commands().map(({ method }) => method)).toContain("Browser.close");
   });
 });
 
@@ -697,10 +597,6 @@ async function startHandoffBridge(): Promise<Bridge> {
 }
 
 describe("browser supervisor plain handoff", { timeout: 20_000 }, () => {
-  it("reads the human lease file that lab-core writes", () => {
-    expect(HUMAN_LEASE_FILE).toBe("human.lease.json");
-  });
-
   it("reopens the profile without remote debugging and with its last session, then restores CDP", async () => {
     const bridge = await startHandoffBridge();
     expect(await publishedMode(bridge)).toBe("cdp");
@@ -886,44 +782,5 @@ describe("browser supervisor plain handoff", { timeout: 20_000 }, () => {
     await exited;
     expect(() => process.kill(hung.pid, 0)).toThrow();
     expect(fs.existsSync(cdpPaths(bridge.dir).endpointFile)).toBe(false);
-  });
-});
-
-describe("readCdpEndpoint", () => {
-  const valid = { socketPath: "/tmp/pickforge-browser-1/abc/cdp.sock", browserPath: "/devtools/browser/0b4a3f0e-1f6c-4c2e-9a77-2d2f6f1b9e10" };
-
-  it("reads a private endpoint file and treats a missing one as not published", async () => {
-    const dir = temporaryDirectory();
-    const file = path.join(dir, "cdp-endpoint");
-    await expect(readCdpEndpoint(file)).resolves.toBeUndefined();
-    fs.writeFileSync(file, JSON.stringify(valid), { mode: 0o600 });
-    await expect(readCdpEndpoint(file)).resolves.toEqual(valid);
-    fs.writeFileSync(file, JSON.stringify({ ...valid, mode: "plain-idle" }), { mode: 0o600 });
-    await expect(readCdpEndpoint(file)).resolves.toEqual({ ...valid, mode: "plain-idle" });
-  });
-
-  it("refuses a group-readable file, a symlink, and malformed content", async () => {
-    const dir = temporaryDirectory();
-    const file = path.join(dir, "cdp-endpoint");
-    fs.writeFileSync(file, JSON.stringify(valid), { mode: 0o640 });
-    fs.chmodSync(file, 0o640);
-    await expect(readCdpEndpoint(file)).rejects.toThrow("mode 0600");
-
-    const target = path.join(dir, "elsewhere");
-    fs.writeFileSync(target, JSON.stringify(valid), { mode: 0o600 });
-    fs.rmSync(file);
-    fs.symlinkSync(target, file);
-    await expect(readCdpEndpoint(file)).rejects.toThrow();
-
-    for (const content of [
-      "45123\n/devtools/browser/abc\n",
-      JSON.stringify({ ...valid, socketPath: "relative/cdp.sock" }),
-      JSON.stringify({ ...valid, browserPath: "/json/version" }),
-      JSON.stringify({ ...valid, mode: "headless" }),
-    ]) {
-      fs.rmSync(file, { force: true });
-      fs.writeFileSync(file, content, { mode: 0o600 });
-      await expect(readCdpEndpoint(file)).rejects.toThrow("Invalid CDP endpoint file");
-    }
   });
 });

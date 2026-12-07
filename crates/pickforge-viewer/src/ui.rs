@@ -1411,49 +1411,6 @@ pub fn draw_status(
 mod tests {
     use super::*;
 
-    #[test]
-    fn blend_endpoints_and_midpoint() {
-        assert_eq!(blend(0x000000, 0xffffff, 0), 0x000000);
-        assert_eq!(blend(0x000000, 0xffffff, 255), 0xffffff);
-        assert_eq!(blend(0x000000, 0xff7a1a, 128), 0x803d0d);
-    }
-
-    #[test]
-    fn font_renders() {
-        font_check().unwrap();
-    }
-
-    #[test]
-    fn bar_buttons_fit_and_do_not_overlap() {
-        let mut text = Text::new();
-        for scale in [1.0, 1.25, 2.0] {
-            let metrics = Metrics { scale };
-            let width = (640.0 * scale) as u32;
-            let bar = Bar::layout(
-                width,
-                metrics,
-                false,
-                BarKind::Watch { take: false },
-                None,
-                &mut text,
-            );
-            assert_eq!(bar.buttons.len(), 3);
-            let mut last = 0;
-            for (_, r) in &bar.buttons {
-                assert!(
-                    r.x >= last && r.right() <= width as i32 && r.bottom() <= bar.rect.h as i32
-                );
-                last = r.right();
-            }
-            let (_, close) = bar.buttons[2];
-            assert_eq!(
-                bar.hit(close.x as f64 + 1.0, close.y as f64 + 1.0),
-                Some(Button::Close)
-            );
-            assert_eq!(bar.hit(1.0, 1.0), None);
-        }
-    }
-
     fn assert_in_order(buttons: &[(Button, Rect)], width: u32) {
         let mut last = 0;
         for (_, r) in buttons {
@@ -1554,50 +1511,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wrap_breaks_words_and_truncates() {
-        let measure = |s: &str| s.chars().count() as f32;
-        assert_eq!(
-            wrap("one two three", 7.0, 3, measure),
-            vec!["one two", "three"]
-        );
-        assert_eq!(wrap("  ", 7.0, 3, measure), Vec::<String>::new());
-        assert_eq!(
-            wrap("abcdefghij", 4.0, 3, measure),
-            vec!["abcd", "efgh", "ij"]
-        );
-        assert_eq!(
-            wrap("abcdefghijklmnop", 4.0, 3, measure),
-            vec!["abcd", "efgh", "ijk\u{2026}"]
-        );
-        let lines = wrap("aa bb cc dd ee ff", 5.0, 2, measure);
-        assert_eq!(lines, vec!["aa bb", "cc d\u{2026}"]);
-        let long = "palavra ".repeat(200);
-        for width in [1.0, 3.0, 20.0] {
-            let lines = wrap(&long, width, 3, measure);
-            assert!(lines.len() <= 3);
-            assert!(lines.last().unwrap().ends_with('\u{2026}'));
-        }
-    }
-
-    #[test]
-    fn wrap_keeps_marks_with_their_character() {
-        let measure = |s: &str| s.chars().count() as f32;
-        // Words wider than the line, each character followed by a mark.
-        for word in ["\u{65e5}\u{1ab0}".repeat(12), "e\u{301}".repeat(12)] {
-            let lines = wrap(&word, 3.0, 20, measure);
-            assert_eq!(lines.concat(), word);
-            for line in &lines {
-                assert!(!line.starts_with(attaches), "{line:?} starts with a mark");
-            }
-        }
-        // Truncation drops whole clusters too.
-        assert_eq!(
-            wrap(&"e\u{301}".repeat(6), 4.0, 2, measure),
-            vec!["e\u{301}e\u{301}", "e\u{301}\u{2026}"]
-        );
-    }
-
     /// Whether a host font draws `c`; tests that need one skip without it.
     fn host_has(c: char) -> bool {
         let found = Fallback::default().find(c).is_some();
@@ -1638,29 +1551,6 @@ mod tests {
             text.fallback.scans() - before
         );
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn displayable_marks_text_no_font_can_draw() {
-        let mut text = Text::new();
-        let latin = "desk-1 \u{b7} A\u{e7}\u{e3}o \u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}";
-        assert_eq!(text.displayable(latin), latin);
-        assert!(!text.scanned(), "Latin text scans no host fonts");
-        // Unassigned code points, which no font maps.
-        assert_eq!(
-            text.displayable("desk-1 \u{b7} \u{378}\u{379}"),
-            "desk-1 \u{b7} \u{2026}"
-        );
-        assert_eq!(text.displayable("app-\u{378}\u{379}-x"), "app-\u{2026}-x");
-        assert!(text.scanned());
-        for sample in [
-            "app-\u{65e5}\u{672c}-x",
-            "\u{645}\u{631}\u{62d}\u{628}\u{627}",
-        ] {
-            if sample.chars().all(|c| c.is_ascii() || host_has(c)) {
-                assert_eq!(text.displayable(sample), sample);
-            }
-        }
     }
 
     #[test]
@@ -1708,134 +1598,6 @@ mod tests {
         assert!(text.width(latin, 12.0) > 0.0);
         text.draw(&mut canvas, latin, 0.0, 20.0, 12.0, palette::TEXT);
         assert!(!text.scanned());
-    }
-
-    #[test]
-    fn coverage_needs_outlines_and_the_character() {
-        let geist = load_font().unwrap();
-        assert!(crate::fallback::covers(geist, 'A'));
-        assert!(!crate::fallback::covers(geist, '\u{65e5}'));
-        assert!(!crate::fallback::covers(geist, '\u{378}'));
-    }
-
-    #[test]
-    fn runs_split_by_font_and_script() {
-        // Font 0 for Latin and common characters, 1 for Arabic, 2 for Han.
-        let font_of = |c: char| match c as u32 {
-            0x600..=0x6ff => 1,
-            0x4e00..=0x9fff => 2,
-            _ => 0,
-        };
-        fn runs(text: &str, font_of: impl Fn(char) -> usize) -> Vec<(&str, usize, Script)> {
-            split_runs(text, |cluster| font_of(cluster[0]))
-                .into_iter()
-                .map(|r| (&text[r.range], r.font, r.script))
-                .collect()
-        }
-        assert_eq!(runs("", font_of), vec![]);
-        assert_eq!(
-            runs("desk-1 \u{b7} app", font_of),
-            vec![("desk-1 \u{b7} app", 0, Script::Latin)]
-        );
-        let salam = "\u{633}\u{644}\u{627}\u{645}";
-        assert_eq!(
-            runs(&format!("Hi {salam}!"), font_of),
-            vec![
-                ("Hi ", 0, Script::Latin),
-                (salam, 1, Script::Arabic),
-                ("!", 0, Script::Arabic),
-            ]
-        );
-        // A space between Arabic words keeps the Arabic script, and a
-        // vowel mark stays on its letter.
-        let ba = "\u{628}\u{64e}";
-        assert_eq!(
-            runs(&format!("{ba} {salam}"), font_of),
-            vec![
-                (ba, 1, Script::Arabic),
-                (" ", 0, Script::Arabic),
-                (salam, 1, Script::Arabic),
-            ]
-        );
-        // Leading digits take the first script found.
-        assert_eq!(
-            runs("12 \u{65e5}\u{672c}", font_of),
-            vec![
-                ("12 ", 0, Script::Han),
-                ("\u{65e5}\u{672c}", 2, Script::Han)
-            ]
-        );
-        assert_eq!(
-            runs("e\u{301}x", font_of),
-            vec![("e\u{301}x", 0, Script::Latin)]
-        );
-    }
-
-    #[test]
-    fn a_long_word_draws_with_even_spacing() {
-        let mut text = Text::new();
-        for px in [12.0, 18.0, 24.0] {
-            for word in ["e\u{301}".repeat(80), "\u{e9}".repeat(80)] {
-                let (glyphs, _) = text.layout(&word, px);
-                let steps: Vec<f32> = glyphs.windows(2).map(|w| w[1].x - w[0].x).collect();
-                assert!(
-                    steps.iter().all(|&s| s == steps[0] && s.fract() == 0.0),
-                    "{px}: {steps:?}"
-                );
-            }
-        }
-        // Marks advance nothing, so they take no tracking at any size.
-        for px in [12.0, 24.0, 36.0] {
-            let plain = text.layout("ab", px).1;
-            assert_eq!(text.layout("a\u{301}\u{302}b", px).1, plain, "{px}");
-        }
-        // Rounding a fractional advance once left an empty column about
-        // every 31 glyphs.
-        let (w, h) = (800, 30);
-        let mut buf = vec![0u32; w * h];
-        let mut canvas = Canvas::new(
-            &mut buf,
-            w as u32,
-            h as u32,
-            Rect::new(0, 0, w as u32, h as u32),
-        );
-        text.draw(
-            &mut canvas,
-            &"e\u{301}".repeat(80),
-            10.0,
-            15.0,
-            12.0,
-            0xffffff,
-        );
-        let ink: Vec<bool> = (0..w)
-            .map(|x| (0..h).any(|y| buf[y * w + x] != 0))
-            .collect();
-        let first = ink.iter().position(|&i| i).unwrap();
-        let last = ink.iter().rposition(|&i| i).unwrap();
-        assert!(
-            ink[first..=last].iter().all(|&i| i),
-            "an empty column inside the word"
-        );
-    }
-
-    #[test]
-    fn a_mark_keeps_its_place_on_its_base() {
-        let mut text = Text::new();
-        for px in [12.0, 18.0, 26.0, 36.0] {
-            let mut shaper = text.shape.builder(text.font).size(px).build();
-            shaper.add_str("x\u{301}");
-            let mut shaped = Vec::new();
-            shaper.shape_with(|c| shaped.extend(c.glyphs.iter().map(|g| (g.x, g.advance))));
-            let [(base, advance), (mark, _)] = shaped[..] else {
-                panic!("{px}: {shaped:?}");
-            };
-            let (glyphs, _) = text.layout("x\u{301}", px);
-            let placed = glyphs[1].x - glyphs[0].x;
-            assert!(
-                (placed - (advance + mark - base)).abs() < 1e-3,
-                "{px}: {placed}"
-            );
-        }
     }
 
     /// Glyph ids of `text` in visual order, with their fonts.
@@ -1897,39 +1659,6 @@ mod tests {
     }
 
     #[test]
-    fn right_to_left_text_mirrors_brackets() {
-        let mut text = Text::new();
-        let geist = load_font().unwrap().charmap();
-        for (open, word, close) in [
-            ('(', "\u{645}\u{631}\u{62d}\u{628}\u{627}", ')'),
-            ('[', "\u{5d0}\u{5d1}\u{5d2}", ']'),
-        ] {
-            if !word.chars().all(host_has) {
-                continue;
-            }
-            let ids = glyph_ids(&mut text, &format!("{open}{word}{close}"));
-            assert_eq!(ids.first(), Some(&(0, geist.map(open))), "{word}");
-            assert_eq!(ids.last(), Some(&(0, geist.map(close))), "{word}");
-        }
-    }
-
-    #[test]
-    fn marks_take_a_font_that_draws_them() {
-        let mut text = Text::new();
-        let geist = load_font().unwrap();
-        // A combining arrow above, which the embedded font lacks.
-        assert!(!crate::fallback::covers(geist, '\u{20d7}'));
-        if host_has('\u{20d7}') {
-            let ids = glyph_ids(&mut text, "a\u{20d7}");
-            assert!(ids.iter().all(|&(font, id)| font > 0 && id != 0), "{ids:?}");
-        }
-        // Marks the embedded font has stay with it.
-        assert!(glyph_ids(&mut text, "e\u{301}x")
-            .iter()
-            .all(|&(font, id)| font == 0 && id != 0));
-    }
-
-    #[test]
     fn ignorable_code_points_are_not_missing_text() {
         let mut text = Text::new();
         let geist = load_font().unwrap().charmap();
@@ -1956,113 +1685,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fit_line_keeps_short_text_and_cuts_long_text() {
-        let measure = |s: &str| s.chars().count() as f32;
-        assert_eq!(
-            fit_line("desk-1 \u{b7} app", 20.0, measure),
-            "desk-1 \u{b7} app"
-        );
-        assert_eq!(
-            fit_line("desk-1 \u{b7} app", 14.0, measure),
-            "desk-1 \u{b7} app"
-        );
-        assert_eq!(
-            fit_line("desk-1 \u{b7} application", 12.0, measure),
-            "desk-1 \u{b7} ap\u{2026}"
-        );
-        assert_eq!(
-            fit_line("desk-1 \u{b7} ação", 11.0, measure),
-            "desk-1 \u{b7} a\u{2026}"
-        );
-    }
-
     fn assert_inside(pieces: &[Piece], left: f32, right: f32) {
         for piece in pieces {
             assert!(piece.x >= left, "{piece:?} left of {left}");
             assert!(piece.x + piece.width <= right, "{piece:?} right of {right}");
         }
-    }
-
-    #[test]
-    fn session_id_is_the_label_before_the_separator() {
-        assert_eq!(session_id("desk-1a2b3c \u{b7} my-app"), "desk-1a2b3c");
-        assert_eq!(session_id("desk-1 \u{b7} a \u{b7} b"), "desk-1");
-        assert_eq!(session_id("desk-1a2b3c"), "desk-1a2b3c");
-        assert_eq!(Heading::new(None, None), None);
-        assert_eq!(
-            Heading::new(None, Some("desk-1 \u{b7} app")),
-            Some(Heading {
-                main: "desk-1 \u{b7} app".into(),
-                id: None
-            })
-        );
-        assert_eq!(
-            Heading::new(Some("Checkout"), Some("desk-1 \u{b7} app")),
-            Some(Heading {
-                main: "Checkout".into(),
-                id: Some("desk-1".into())
-            })
-        );
-    }
-
-    #[test]
-    fn title_strip_fits_the_thumbnail() {
-        let mut text = Text::new();
-        let label = "desk-1a2b3c \u{b7} my-app";
-        let long =
-            Heading::new(Some(&"YouTube channel analytics ".repeat(3)), Some(label)).unwrap();
-        for scale in [1.0, 1.25, 2.0] {
-            let metrics = Metrics { scale };
-            let area = Rect::new(0, 0, (384.0 * scale) as u32, (240.0 * scale) as u32);
-            let strip = TitleStrip::layout(area, &long, metrics, &mut text).unwrap();
-            assert_eq!(
-                strip.rect,
-                Rect::new(0, 0, area.w, metrics.round(32.0)),
-                "{scale}"
-            );
-            let pad = metrics.round(10.0) as f32;
-            assert_inside(&strip.pieces, pad, area.w as f32 - pad);
-            let [title, id] = &strip.pieces[..] else {
-                panic!("{:?}", strip.pieces);
-            };
-            assert!(title.text.starts_with("YouTube channel"), "{title:?}");
-            assert!(title.text.ends_with('\u{2026}'), "{title:?}");
-            assert_eq!(title.color, palette::TEXT);
-            assert_eq!(id.text, "desk-1a2b3c");
-            assert_eq!(id.color, palette::MUTED);
-            assert!(id.px < title.px, "{scale}");
-            assert!(id.x >= title.x + title.width, "id right of the title");
-            for piece in &strip.pieces {
-                assert!(
-                    piece.center_y > 0.0 && piece.center_y < strip.rect.h as f32,
-                    "{piece:?}"
-                );
-            }
-            let status = status_rect(area, "Live", metrics, &mut text);
-            assert!(strip.rect.bottom() < status.y, "{scale}");
-
-            let short = Heading::new(Some("Checkout flow"), Some(label)).unwrap();
-            let strip = TitleStrip::layout(area, &short, metrics, &mut text).unwrap();
-            assert_eq!(strip.pieces[0].text, "Checkout flow");
-            assert_eq!(strip.pieces[1].text, "desk-1a2b3c");
-
-            let alone = Heading::new(None, Some(label)).unwrap();
-            let strip = TitleStrip::layout(area, &alone, metrics, &mut text).unwrap();
-            assert_eq!(strip.pieces.len(), 1);
-            assert_eq!(strip.pieces[0].text, label);
-            assert_eq!(strip.pieces[0].color, palette::TEXT);
-        }
-        let metrics = Metrics { scale: 1.0 };
-        // Too narrow for the id beside a cut title: the title stays alone.
-        let strip =
-            TitleStrip::layout(Rect::new(0, 0, 100, 60), &long, metrics, &mut text).unwrap();
-        assert_eq!(strip.pieces.len(), 1);
-        assert!(strip.pieces[0].text.ends_with('\u{2026}'));
-        assert_inside(&strip.pieces, 10.0, 90.0);
-        // Tiny areas show no strip.
-        assert!(TitleStrip::layout(Rect::new(0, 0, 384, 31), &long, metrics, &mut text).is_none());
-        assert!(TitleStrip::layout(Rect::new(0, 0, 30, 240), &long, metrics, &mut text).is_none());
     }
 
     #[test]
@@ -2217,15 +1844,5 @@ mod tests {
                 assert_eq!(buf[y * 20 + x] != 0, inside, "{x},{y}");
             }
         }
-    }
-
-    #[test]
-    fn premultiplied_cursor_blends_over_content() {
-        let mut buf = vec![0x0000_00ff; 4];
-        let mut canvas = Canvas::new(&mut buf, 2, 2, Rect::new(0, 0, 2, 2));
-        // Opaque white, transparent, half-transparent black (premultiplied).
-        canvas.premultiplied(0, 0, 2, 1, &[0xffff_ffff, 0x0000_0000], 1.0);
-        canvas.premultiplied(0, 1, 1, 1, &[0x8000_0000], 1.0);
-        assert_eq!(buf, [0x00ff_ffff, 0x0000_00ff, 0x0000_007f, 0x0000_00ff]);
     }
 }

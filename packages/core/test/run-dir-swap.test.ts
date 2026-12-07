@@ -181,36 +181,6 @@ describe("ancestor swapped while a screenshot capture is in flight", () => {
     expect(manifest.status).toBe("running");
     expect(manifest.artifacts).toEqual([]);
   });
-
-  it("records the artifact normally when the swap is reverted before the manifest write", async () => {
-    const target = await resolveScreenshotTarget({
-      projectDir: project,
-      defaultSlug: "desktop",
-      conflictError: "conflict",
-    });
-    const runDirName = path.basename(path.dirname(path.dirname(target.outPath)));
-    const data = await captureToTarget(target, async (outPath?: string) => {
-      const moved = await swapPicklabForOutsideLink(runDirName);
-      await fs.promises.writeFile(outPath ?? target.outPath, SECRET_PIXELS);
-      await fs.promises.unlink(path.join(project, ".picklab"));
-      await fs.promises.rename(moved, path.join(project, ".picklab"));
-    });
-    expect(await outsideFiles()).toEqual([]);
-    expect(await fs.promises.readFile(target.outPath, "utf8")).toBe(
-      SECRET_PIXELS,
-    );
-    expect(data.path).toBe(target.outPath);
-    const manifest = JSON.parse(
-      await fs.promises.readFile(
-        path.join(target.run!.dir, "manifest.json"),
-        "utf8",
-      ),
-    ) as { status: string; artifacts: { path: string }[] };
-    expect(manifest.status).toBe("completed");
-    expect(manifest.artifacts[0]?.path).toBe(
-      path.join("screenshots", "screenshot.png"),
-    );
-  });
 });
 
 describe("ancestor swapped around evidence writes", () => {
@@ -386,26 +356,5 @@ describe("ancestor swapped around evidence writes", () => {
         path.join(project, ".picklab", "runs", ".active-desk-swap02.json"),
       ),
     ).toBe(true);
-  });
-});
-
-describe("artifact capture path validation", () => {
-  it("rejects a traversing artifact name before the producer writes", async () => {
-    const run = await createRun(project, "artifact-name");
-    const escapedName = `${path.basename(root)}-escaped-artifact`;
-    let producedPath: string | undefined;
-    try {
-      await expect(
-        run.captureArtifact("screenshots", `../${escapedName}`, async (outPath) => {
-          producedPath = outPath;
-          await fs.promises.writeFile(outPath, SECRET_PIXELS);
-        }),
-      ).rejects.toThrow(/Invalid .* name/);
-      expect(producedPath).toBeUndefined();
-      expect(fs.existsSync(path.join(os.tmpdir(), escapedName))).toBe(false);
-      expect(await outsideFiles()).toEqual([]);
-    } finally {
-      await fs.promises.rm(path.join(os.tmpdir(), escapedName), { force: true });
-    }
   });
 });

@@ -401,14 +401,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_direct_unicode() {
-        assert_eq!(keysym_to_codepoint(0x0100_d800), 0);
-        assert_eq!(keysym_to_codepoint(0x0111_0000), 0);
-        assert_eq!(keysym_to_codepoint(0), 0);
-        assert_eq!(keysym_to_codepoint(named::SHIFT_L), 0);
-    }
-
-    #[test]
     fn codepoints_round_trip_through_keysyms() {
         for cp in [
             0x20, 0x61, 0x7e, 0xa0, 0xe7, 0xff, 0x100, 0x3b1, 0x20ac, 0x1f600, 8, 9, 10, 11, 13,

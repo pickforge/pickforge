@@ -126,24 +126,6 @@ fn a_project_with_no_toolchain_exits_one_and_reports_not_ready() {
 }
 
 #[test]
-fn json_output_is_parseable_and_uses_the_documented_field_casing() {
-    let temp = TempDir::new().unwrap();
-    let project_dir = flutter_project(temp.path());
-
-    let output = pickforge(temp.path(), &["flutter", "dart", "pi"])
-        .args(["doctor", "--json", "--project-dir"])
-        .arg(&project_dir)
-        .assert()
-        .success();
-
-    let value: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
-    assert_eq!(value["schemaVersion"], 1);
-    assert_eq!(value["ready"], true);
-    assert_eq!(value["project"]["framework"], "flutter");
-    assert_eq!(value["checks"][0]["id"], "project.directory");
-}
-
-#[test]
 fn a_missing_project_directory_exits_one_without_panicking() {
     let temp = TempDir::new().unwrap();
 

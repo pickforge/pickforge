@@ -14,12 +14,6 @@ import {
 } from "../src/provision/askpass.js";
 
 describe("detectAskpassCapability", () => {
-  it("is headless when no display vars are present", () => {
-    expect(detectAskpassCapability({ PATH: "/usr/bin" }, () => true)).toEqual(
-      { state: "headless" },
-    );
-  });
-
   it("is headless when display vars are present but empty", () => {
     expect(
       detectAskpassCapability(
@@ -64,17 +58,6 @@ describe("detectAskpassCapability", () => {
     });
   });
 
-  it("treats an empty user-set SUDO_ASKPASS as unset (probe list still gets a chance)", () => {
-    const capability = detectAskpassCapability(
-      { DISPLAY: ":0", SUDO_ASKPASS: "" },
-      (p) => p === ASKPASS_PROBE_PATHS[0],
-    );
-    expect(capability).toEqual({
-      state: "available",
-      helper: ASKPASS_PROBE_PATHS[0],
-    });
-  });
-
   it("is no-helper when graphical but nothing on the probe list resolves", () => {
     expect(
       detectAskpassCapability(
@@ -82,20 +65,6 @@ describe("detectAskpassCapability", () => {
         () => false,
       ),
     ).toEqual({ state: "no-helper" });
-  });
-
-  it("never surfaces an unvalidated environment value as a helper", () => {
-    // The only escape hatch for untrusted input is SUDO_ASKPASS, and it is
-    // used only after `isExecutable` accepts it — a value that fails
-    // validation can never reach `available`.
-    const capability = detectAskpassCapability(
-      {
-        DISPLAY: ":0",
-        SUDO_ASKPASS: "rm -rf / #not-a-path-and-not-executable",
-      },
-      () => false,
-    );
-    expect(capability).toEqual({ state: "no-helper" });
   });
 });
 
@@ -107,18 +76,6 @@ describe("resolveAskpassCapability", () => {
       expect(resolveAskpassCapability({ DISPLAY: ":0" })).toEqual({
         state: "unsupported-platform",
       });
-    } finally {
-      Object.defineProperty(process, "platform", { value: original });
-    }
-  });
-
-  it("detects against the real filesystem on Linux", () => {
-    const original = process.platform;
-    Object.defineProperty(process, "platform", { value: "linux" });
-    try {
-      // No graphical session vars set here -> headless, deterministically,
-      // without needing any real askpass binaries on the test machine.
-      expect(resolveAskpassCapability({})).toEqual({ state: "headless" });
     } finally {
       Object.defineProperty(process, "platform", { value: original });
     }

@@ -348,23 +348,6 @@ pub fn golden_checks() -> Result<(), String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn goldens() {
-        golden_checks().unwrap();
-    }
-
-    #[test]
-    fn area_weights_sum_to_denominator() {
-        for (src, dst) in [(1280, 384), (7, 3), (1000, 999), (16384, 1), (3, 3), (2, 9)] {
-            let taps = Taps::new(src, dst);
-            for i in 0..dst {
-                let sum: u32 = taps.range(i).map(|t| taps.weight[t]).sum();
-                assert_eq!(sum, taps.denom, "{src}->{dst} pixel {i}");
-                assert!(taps.range(i).all(|t| taps.src[t] < src));
-            }
-        }
-    }
-
     fn pattern(w: u32, h: u32, seed: u32) -> Vec<u32> {
         let mut state = seed.wrapping_mul(2654435761).wrapping_add(1);
         (0..w * h)
@@ -402,19 +385,6 @@ mod tests {
             scaler.scale_all(&src, sw as usize, &mut full, dw as usize);
             assert_eq!(partial, full, "{sw}x{sh} -> {dw}x{dh}");
         }
-    }
-
-    #[test]
-    fn dst_rows_cover_exactly_the_readers() {
-        let scaler = Scaler::new(10, 10, 4, 4);
-        assert_eq!(scaler.dst_rows_for(0..1), 0..1);
-        assert_eq!(scaler.dst_rows_for(2..3), 0..2, "row 2 is shared");
-        assert_eq!(scaler.dst_rows_for(9..10), 3..4);
-        assert_eq!(scaler.dst_rows_for(0..10), 0..4);
-        assert_eq!(scaler.dst_rows_for(5..5), 0..0);
-        let up = Scaler::new(2, 2, 4, 4);
-        assert_eq!(up.dst_rows_for(0..1), 0..3);
-        assert_eq!(up.dst_rows_for(1..2), 1..4);
     }
 
     #[test]

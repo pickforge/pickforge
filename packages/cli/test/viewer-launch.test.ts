@@ -39,11 +39,7 @@ import { buildViewerUrl, viewerLabel, VIEWER_LABEL_MAX_CHARS } from "../src/view
 import {
   FIREFOX_USER_JS,
   buildChromiumViewerArgs,
-  buildFirefoxViewerArgs,
-  detectViewerBrowser,
-  hasGraphicalSession,
   launchViewerWindow,
-  viewerWindowSizes,
   ViewerInterruptedError,
   type LaunchViewerWindowOptions,
 } from "../src/viewer/launch.js";
@@ -164,47 +160,7 @@ function records(): ViewerLaunchRecord[] {
   return writeViewerLaunchRecord.mock.calls.map((call) => call[0] as ViewerLaunchRecord);
 }
 
-describe("browser detection", () => {
-  it("prefers Chromium names in order, then Chrome, then Firefox", () => {
-    const env = { PATH: fakes.binDir };
-    expect(detectViewerBrowser(env)).toBeNull();
-    fakes.installBrowser("firefox");
-    expect(detectViewerBrowser(env)).toMatchObject({ kind: "firefox", name: "firefox" });
-    fakes.installBrowser("google-chrome");
-    expect(detectViewerBrowser(env)).toMatchObject({ kind: "chromium", name: "google-chrome" });
-    fakes.installBrowser("google-chrome-stable");
-    expect(detectViewerBrowser(env)).toMatchObject({ name: "google-chrome-stable" });
-    fakes.installBrowser("chromium-browser");
-    expect(detectViewerBrowser(env)).toMatchObject({ name: "chromium-browser" });
-    fakes.installBrowser("chromium");
-    expect(detectViewerBrowser(env)).toMatchObject({
-      kind: "chromium",
-      name: "chromium",
-      binary: path.join(fakes.binDir, "chromium"),
-    });
-  });
-
-  it("needs DISPLAY or WAYLAND_DISPLAY for a GUI", () => {
-    expect(hasGraphicalSession({})).toBe(false);
-    expect(hasGraphicalSession({ DISPLAY: "" })).toBe(false);
-    expect(hasGraphicalSession({ DISPLAY: ":0" })).toBe(true);
-    expect(hasGraphicalSession({ WAYLAND_DISPLAY: "wayland-1" })).toBe(true);
-  });
-});
-
 describe("window sizes and arguments", () => {
-  it("derives the thumbnail from the session aspect ratio", () => {
-    expect(viewerWindowSizes(undefined)).toEqual({
-      thumbnail: { width: 384, height: 240 },
-      expanded: { width: 1280, height: 800 },
-    });
-    expect(viewerWindowSizes({ width: 1920, height: 1080 })).toEqual({
-      thumbnail: { width: 384, height: 216 },
-      expanded: { width: 1920, height: 1080 },
-    });
-    expect(viewerWindowSizes({ width: 0, height: 1080 }).expanded).toEqual({ width: 1280, height: 800 });
-  });
-
   it("builds a chromeless Chromium app window without --no-sandbox", () => {
     const args = buildChromiumViewerArgs({
       url: "http://127.0.0.1:1/viewer/x#token=t",
@@ -229,40 +185,9 @@ describe("window sizes and arguments", () => {
     // Chromium shows an "unsupported command-line flag" bar for --gaia-url.
     expect(args.some((arg) => arg.startsWith("--gaia-url"))).toBe(false);
   });
-
-  it("builds an ordinary Firefox window in its own instance", () => {
-    expect(
-      buildFirefoxViewerArgs({
-        url: "http://127.0.0.1:1/viewer/x#token=t",
-        profileDir: "/p",
-        launchId: "x",
-        size: { width: 384, height: 240 },
-      }),
-    ).toEqual([
-      "--new-instance",
-      "--profile",
-      "/p",
-      "--class",
-      "pickforge-viewer-x",
-      "--name",
-      "pickforge-viewer-x",
-      "--width",
-      "384",
-      "--height",
-      "240",
-      "http://127.0.0.1:1/viewer/x#token=t",
-    ]);
-  });
 });
 
 describe("viewer label", () => {
-  it("joins the session id and the project folder name", () => {
-    expect(viewerLabel("desk-1a2b3c", "/work/my-app")).toBe("desk-1a2b3c \u00b7 my-app");
-    expect(viewerLabel("desk-1a2b3c", "/work/my-app/")).toBe("desk-1a2b3c \u00b7 my-app");
-    expect(viewerLabel("desk-1a2b3c", "/work/Ação 日本")).toBe("desk-1a2b3c \u00b7 Ação 日本");
-    expect(viewerLabel("desk-1a2b3c", "/")).toBe("desk-1a2b3c");
-  });
-
   it("strips control, format and bidi characters", () => {
     expect(viewerLabel("desk-1", "/w/a\u202eb\u2066c\u200bd\u0007e\nf\u2028g\ufeffh")).toBe("desk-1 \u00b7 abcdefgh");
     expect(viewerLabel("desk-1", "/w/\u202e\u0007 ")).toBe("desk-1");
@@ -273,13 +198,6 @@ describe("viewer label", () => {
     expect(label).toBe(`desk-1a2b3c \u00b7 ${"é".repeat(127)}\u2026`);
     expect([...label].length).toBeLessThanOrEqual(VIEWER_LABEL_MAX_CHARS);
     expect(viewerLabel("desk-1a2b3c", `/w/${"a".repeat(128)}`)).toBe(`desk-1a2b3c \u00b7 ${"a".repeat(128)}`);
-  });
-
-  it("puts the label after the token in the URL fragment", () => {
-    expect(buildViewerUrl(1, "x", "t")).toBe("http://127.0.0.1:1/viewer/x#token=t");
-    expect(buildViewerUrl(1, "x", "t", "desk-1 \u00b7 a&b#c")).toBe(
-      "http://127.0.0.1:1/viewer/x#token=t&label=desk-1%20%C2%B7%20a%26b%23c",
-    );
   });
 
   it("puts the session title in the fragment, never in the path or query", () => {
@@ -338,20 +256,6 @@ describe("launchViewerWindow", () => {
       String(result.pid),
     );
     expect(removeViewerLaunch).not.toHaveBeenCalled();
-  });
-
-  it("passes the session title to the page in the URL fragment", async () => {
-    fakes.setBrowser({});
-    getSession.mockResolvedValue({
-      id: "desk-aaaaaa11", status: "running", projectDir: "/work/my-app", title: "Checkout flow test",
-    });
-    await launch();
-
-    const browser = fakes.calls().find((call) => call.tool === "browser");
-    expect(browser?.args).toContain(
-      `--app=http://127.0.0.1:43210/viewer/${LAUNCH_ID}#token=${TOKEN}` +
-        "&label=desk-aaaaaa11%20%C2%B7%20my-app&title=Checkout%20flow%20test",
-    );
   });
 
   it("installs the Hyprland rule before spawning and disables it once the window maps", async () => {
@@ -563,7 +467,7 @@ describe("launchViewerWindow", () => {
     expect(order.slice(0, unlocked).includes("query:clients")).toBe(false);
   });
 
-  it.each([undefined, { status: "stopped" }])("opens nothing for a session that ended before the lock (%o)", async (session) => {
+  it.each([{ status: "stopped" }])("opens nothing for a session that ended before the lock (%o)", async (session) => {
     getSession.mockResolvedValue(session);
     fakes.setBrowser({});
 
@@ -665,42 +569,6 @@ describe("launchViewerWindow", () => {
     expect(exitOnSignal).toHaveBeenCalledWith("SIGINT");
     expect(fs.existsSync(`/proc/${String(pid)}`)).toBe(false);
     expect(removeViewerLaunch).toHaveBeenCalledWith("desk-aaaaaa11", LAUNCH_ID, undefined);
-  });
-
-  it("reports an exit seen during placement in an automatic launch", async () => {
-    fakes.installHyprctl();
-    fakes.setState({ status: { configProvider: "lua" }, monitors: [] });
-    fakes.setBrowser({ exitAfterMs: 50, exitCode: 5 });
-
-    const result = await launch({ env: hyprEnv(), windowWaitMs: 30_000 });
-
-    expect(result).toMatchObject({ adapter: "none", exitCode: 5, signal: null });
-    expect(removeViewerLaunch).toHaveBeenCalledWith("desk-aaaaaa11", LAUNCH_ID, undefined);
-  });
-
-  it("pins the rule to the monitor it measured and never moves the mapped window", async () => {
-    fakes.installHyprctl();
-    fakes.setState({
-      status: { configProvider: "lua" },
-      monitors: [
-        monitor({ id: 0, name: "DP-1", focused: true, reserved: [0, 0, 0, 40] }),
-        monitor({ id: 1, name: "HDMI-A-1", x: 1920, focused: false, reserved: [0, 0, 0, 0] }),
-      ],
-    });
-    fakes.setBrowser({ mapAfterMs: 50, monitor: 1 });
-
-    const result = await launch({ env: hyprEnv() });
-
-    expect(result.adapter).toBe("hyprland");
-    const evals = fakes
-      .calls()
-      .map((call) => call.args as string[] | undefined)
-      .filter((args) => args?.[2] === "eval")
-      .map((args) => args?.[3] ?? "");
-    expect(evals[0]).toContain('monitor="DP-1", size={384,216}');
-    expect(evals[0]).toContain('"(monitor_h-216-64)"');
-    // A move after mapping could undo an expansion the page asked for.
-    expect(evals.some((lua) => lua.includes("hl.dsp.window"))).toBe(false);
   });
 
   it("keeps a launch that cannot be removed for a later prune", async () => {

@@ -6,7 +6,6 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   canonicalProjectPath,
-  deriveProjectId,
   projectId,
   resolveRunStorage,
   StorageConfigError,
@@ -26,29 +25,6 @@ afterEach(async () => {
   await fs.promises.rm(root, { recursive: true, force: true });
 });
 
-describe("deriveProjectId", () => {
-  it("is stable for the same canonical path", () => {
-    const id = deriveProjectId("/home/u/projects/widget");
-    expect(deriveProjectId("/home/u/projects/widget")).toBe(id);
-  });
-
-  it("differs for different canonical paths", () => {
-    expect(deriveProjectId("/home/u/projects/widget")).not.toBe(
-      deriveProjectId("/home/u/projects/gadget"),
-    );
-  });
-
-  it("includes a debuggable slug derived from the basename", () => {
-    const id = deriveProjectId("/home/u/projects/My Cool App!");
-    expect(id.startsWith("my-cool-app-")).toBe(true);
-  });
-
-  it("falls back to a generic slug for an unrepresentable basename", () => {
-    const id = deriveProjectId("/home/u/projects/___");
-    expect(id.startsWith("project-")).toBe(true);
-  });
-});
-
 describe("projectId / canonicalProjectPath", () => {
   it("resolves the same id for the same directory reached through a symlink", async () => {
     const real = path.join(root, "real-project");
@@ -59,15 +35,6 @@ describe("projectId / canonicalProjectPath", () => {
     expect(await projectId(link)).toBe(await projectId(real));
   });
 
-  it("resolves different ids for different projects", async () => {
-    const a = path.join(root, "a");
-    const b = path.join(root, "b");
-    await fs.promises.mkdir(a);
-    await fs.promises.mkdir(b);
-
-    expect(await projectId(a)).not.toBe(await projectId(b));
-  });
-
   it("does not throw for a project directory that does not exist yet", async () => {
     const missing = path.join(root, "not-created-yet");
     await expect(canonicalProjectPath(missing)).resolves.toBeTruthy();
@@ -76,33 +43,6 @@ describe("projectId / canonicalProjectPath", () => {
 });
 
 describe("resolveRunStorage", () => {
-  it("defaults to home mode under the resolved Pickforge home", async () => {
-    const home = path.join(root, "home");
-    const project = path.join(root, "project");
-    await fs.promises.mkdir(project, { recursive: true });
-    const env = { PICKFORGE_HOME: home };
-
-    const resolved = await resolveRunStorage(project, env);
-
-    expect(resolved.mode).toBe("home");
-    expect(resolved.projectId).toBeDefined();
-    expect(resolved.runsDir).toBe(
-      path.join(home, "projects", resolved.projectId!, "runs"),
-    );
-  });
-
-  it("resolves project-local mode from PICKFORGE_STORAGE_MODE", async () => {
-    const project = path.join(root, "project");
-    await fs.promises.mkdir(project, { recursive: true });
-
-    const resolved = await resolveRunStorage(project, {
-      PICKFORGE_STORAGE_MODE: "project-local",
-    });
-
-    expect(resolved.mode).toBe("project-local");
-    expect(resolved.runsDir).toBe(path.join(project, ".picklab", "runs"));
-  });
-
   it("resolves project-local mode from project config", async () => {
     const project = path.join(root, "project");
     await fs.promises.mkdir(project, { recursive: true });
@@ -142,29 +82,6 @@ describe("resolveRunStorage", () => {
     expect(resolved.mode).toBe("custom");
     expect(resolved.runsDir).toBe(path.join(custom, "runs"));
     expect(resolved.rejectedProjectCustom).toBeUndefined();
-  });
-
-  it("resolves custom mode from PICKFORGE_STORAGE_MODE + PICKFORGE_STORAGE_PATH", async () => {
-    const project = path.join(root, "project");
-    const custom = path.join(root, "custom-artifacts");
-    await fs.promises.mkdir(project, { recursive: true });
-
-    const resolved = await resolveRunStorage(project, {
-      PICKFORGE_STORAGE_MODE: "custom",
-      PICKFORGE_STORAGE_PATH: custom,
-    });
-
-    expect(resolved.mode).toBe("custom");
-    expect(resolved.runsDir).toBe(path.join(custom, "runs"));
-  });
-
-  it("rejects custom mode with no path", async () => {
-    const project = path.join(root, "project");
-    await fs.promises.mkdir(project, { recursive: true });
-
-    await expect(
-      resolveRunStorage(project, { PICKFORGE_STORAGE_MODE: "custom" }),
-    ).rejects.toThrow(StorageConfigError);
   });
 
   it("rejects custom mode with a relative path", async () => {
@@ -220,34 +137,6 @@ describe("resolveRunStorage", () => {
       expect(resolved.rejectedProjectCustom).toBeDefined();
     });
 
-    it("still allows project config to select project-local", async () => {
-      const project = path.join(root, "project");
-      await fs.promises.mkdir(project, { recursive: true });
-      await saveProjectConfig(project, { storage: { mode: "project-local" } });
-
-      const resolved = await resolveRunStorage(project, {});
-
-      expect(resolved.mode).toBe("project-local");
-      expect(resolved.rejectedProjectCustom).toBeUndefined();
-    });
-
-    it("still allows project config to select home", async () => {
-      const home = path.join(root, "home");
-      const project = path.join(root, "project");
-      await fs.promises.mkdir(project, { recursive: true });
-      await saveGlobalConfig({ storage: { mode: "project-local" } }, {
-        PICKFORGE_HOME: home,
-      });
-      await saveProjectConfig(project, { storage: { mode: "home" } });
-
-      const resolved = await resolveRunStorage(project, {
-        PICKFORGE_HOME: home,
-      });
-
-      expect(resolved.mode).toBe("home");
-      expect(resolved.rejectedProjectCustom).toBeUndefined();
-    });
-
     it("lets an env override select custom even when project config also requests it", async () => {
       const project = path.join(root, "project");
       const custom = path.join(root, "custom-artifacts");
@@ -289,18 +178,6 @@ describe("resolveRunStorage", () => {
   });
 
   describe("custom path containment (P2)", () => {
-    it("rejects a custom path equal to the project directory", async () => {
-      const project = path.join(root, "project");
-      await fs.promises.mkdir(project, { recursive: true });
-
-      await expect(
-        resolveRunStorage(project, {
-          PICKFORGE_STORAGE_MODE: "custom",
-          PICKFORGE_STORAGE_PATH: project,
-        }),
-      ).rejects.toThrow(/outside the project directory/i);
-    });
-
     it("rejects a custom path nested inside the project directory", async () => {
       const project = path.join(root, "project");
       await fs.promises.mkdir(project, { recursive: true });

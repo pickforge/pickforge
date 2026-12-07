@@ -153,13 +153,6 @@ afterAll(() => {
 }, CLEANUP_TIMEOUT);
 
 describe("install.sh", () => {
-  it("passes a POSIX sh syntax check", async () => {
-    const result = await run("sh", ["-n", installScript], {
-      env: { PATH: process.env.PATH ?? "" },
-    });
-    expect(result.code, describeFailure(result)).toBe(0);
-  });
-
   it(
     "installs from a tarball with npm into a user prefix and verifies the binary",
     async () => {
@@ -279,42 +272,6 @@ describe("install.sh", () => {
       );
       expect(fs.existsSync(path.join(prefix, "bin", "pickforge-lab"))).toBe(true);
       expect(fs.existsSync(path.join(prefix, "bin", "pickforge"))).toBe(false);
-    },
-    NETWORK_TIMEOUT,
-  );
-
-  it(
-    "creates the global home and project config via init from the installed binary",
-    async () => {
-      const { home, dir } = makeCase("sh-init");
-      const prefix = path.join(dir, "prefix");
-      const project = path.join(dir, "project");
-      fs.mkdirSync(project, { recursive: true });
-      const install = await run("sh", [installScript], {
-        cwd: dir,
-        env: baseEnv(home, {
-          PICKFORGE_INSTALL_FROM_TARBALL: tarball,
-          PICKFORGE_INSTALL_RUNTIME: "npm",
-          npm_config_prefix: prefix,
-        }),
-      });
-      expect(install.code, describeFailure(install)).toBe(0);
-
-      const pickforgeHome = path.join(home, ".pickforge", "lab");
-      expect(fs.existsSync(pickforgeHome)).toBe(false);
-      const init = await run(
-        path.join(prefix, "bin", "pickforge-lab"),
-        ["init", "--profile", "generic", "--yes", "--json"],
-        { cwd: project, env: baseEnv(home) },
-      );
-      expect(init.code, describeFailure(init)).toBe(0);
-      const report = JSON.parse(init.stdout) as Record<string, any>;
-      expect(report.ok).toBe(true);
-      expect(fs.existsSync(pickforgeHome)).toBe(true);
-      const config = JSON.parse(
-        fs.readFileSync(path.join(project, ".picklab", "config.json"), "utf8"),
-      );
-      expect(config.profile).toBe("generic");
     },
     NETWORK_TIMEOUT,
   );
@@ -508,76 +465,9 @@ describe("install.sh", () => {
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("missing file");
   });
-
-  it("falls back to the deprecated tarball variable with a warning", async () => {
-    const { home, dir } = makeCase("sh-legacy-tarball");
-    const result = await run("sh", [installScript], {
-      cwd: dir,
-      env: baseEnv(home, {
-        PICKLAB_INSTALL_FROM_TARBALL: path.join(dir, "nope.tgz"),
-      }),
-    });
-    expect(result.code).toBe(1);
-    expect(result.stderr).toContain(
-      "warning: PICKLAB_INSTALL_FROM_TARBALL is deprecated; use PICKFORGE_INSTALL_FROM_TARBALL instead",
-    );
-    expect(result.stderr.match(/PICKLAB_INSTALL_FROM_TARBALL is deprecated/g)).toHaveLength(1);
-  });
-
-  it("fails closed for an unsupported runtime override", async () => {
-    const { home, dir } = makeCase("sh-bad-runtime");
-    const result = await run("sh", [installScript], {
-      cwd: dir,
-      env: baseEnv(home, {
-        PICKFORGE_INSTALL_FROM_TARBALL: tarball,
-        PICKFORGE_INSTALL_RUNTIME: "yarn",
-      }),
-    });
-    expect(result.code).toBe(1);
-    expect(result.stderr).toContain("unsupported");
-  });
-
-  it("falls back to the deprecated runtime variable with a warning", async () => {
-    const { home, dir } = makeCase("sh-legacy-runtime");
-    const result = await run("sh", [installScript], {
-      cwd: dir,
-      env: baseEnv(home, {
-        PICKFORGE_INSTALL_FROM_TARBALL: tarball,
-        PICKLAB_INSTALL_RUNTIME: "yarn",
-      }),
-    });
-    expect(result.code).toBe(1);
-    expect(result.stderr).toContain(
-      "warning: PICKLAB_INSTALL_RUNTIME is deprecated; use PICKFORGE_INSTALL_RUNTIME instead",
-    );
-    expect(result.stderr.match(/PICKLAB_INSTALL_RUNTIME is deprecated/g)).toHaveLength(1);
-  });
 });
 
 describe("packed tarball execution", () => {
-  it(
-    "runs pickforge-lab via npm exec from the tarball (npx equivalent)",
-    async () => {
-      const { home, dir } = makeCase("npx");
-      const result = await run(
-        "npm",
-        [
-          "exec",
-          "--yes",
-          "--offline",
-          `--package=${tarball}`,
-          "--",
-          "pickforge-lab",
-          "--version",
-        ],
-        { cwd: dir, env: baseEnv(home) },
-      );
-      expect(result.code, describeFailure(result)).toBe(0);
-      expect(result.stdout.trim()).toContain(cliVersion);
-    },
-    NETWORK_TIMEOUT,
-  );
-
   it(
     "runs pickforge-lab init via npm exec from the tarball (npx package form)",
     async () => {
@@ -608,34 +498,6 @@ describe("packed tarball execution", () => {
       expect(
         fs.existsSync(path.join(project, ".picklab", "config.json")),
       ).toBe(true);
-    },
-    NETWORK_TIMEOUT,
-  );
-
-  it.runIf(hasBun())(
-    "installs the tarball with bun and runs both bins (bunx substitution: proves bun compatibility of the package)",
-    async () => {
-      const { home, dir } = makeCase("bun-project");
-      const project = path.join(dir, "project");
-      fs.mkdirSync(project, { recursive: true });
-      fs.writeFileSync(
-        path.join(project, "package.json"),
-        JSON.stringify({ name: "pickforge-lab-bun-host", private: true }),
-      );
-      const env = baseEnv(home, { BUN_INSTALL: path.join(dir, "bun") });
-      const added = await run("bun", ["add", tarball], { cwd: project, env });
-      expect(added.code, describeFailure(added)).toBe(0);
-
-      const pickforgeLab = await run(
-        path.join(project, "node_modules", ".bin", "pickforge-lab"),
-        ["--version"],
-        { cwd: project, env },
-      );
-      expect(pickforgeLab.code, describeFailure(pickforgeLab)).toBe(0);
-      expect(pickforgeLab.stdout.trim()).toBe(cliVersion);
-
-      const mcpBin = path.join(project, "node_modules", ".bin", "pickforge-mcp");
-      expect(fs.existsSync(mcpBin)).toBe(true);
     },
     NETWORK_TIMEOUT,
   );

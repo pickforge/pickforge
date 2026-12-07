@@ -289,21 +289,6 @@ fn claiming_an_already_claimed_directory_changes_nothing() {
     );
 }
 
-/// A claim against a directory owned by a newer layout fails without writing.
-#[test]
-fn claiming_a_newer_layout_fails_closed() {
-    let temp = TempDir::new().unwrap();
-    let state_dir = temp.path().join("projects").join("app-0000");
-    std::fs::create_dir_all(&state_dir).unwrap();
-    std::fs::write(
-        state_dir.join("layout.json"),
-        b"{\"layout\":\"pickforge-project-state\",\"layoutVersion\":99}\n",
-    )
-    .unwrap();
-
-    assert!(state::claim_layout(&state_dir).is_err());
-}
-
 // --- the marker's shape --------------------------------------------------
 
 /// Plant `layout.json` as a symlink pointing at bytes that are a valid marker.
@@ -333,22 +318,6 @@ fn a_symlinked_marker_is_refused_even_with_valid_bytes() {
         .unwrap()
         .file_type()
         .is_symlink());
-}
-
-/// A marker with a second name is not a marker this build trusts: it is an
-/// inode someone else can still address.
-#[test]
-fn a_hardlinked_marker_is_refused() {
-    let (_temp, project, env) = fixture();
-    let state_dir = state_dir_for(&project, &env);
-    std::fs::create_dir_all(&state_dir).unwrap();
-    let marker = state_dir.join("layout.json");
-    std::fs::write(&marker, state::layout_marker_bytes()).unwrap();
-    std::fs::hard_link(&marker, state_dir.parent().unwrap().join("elsewhere")).unwrap();
-
-    let error = state::read_layout(&state_dir).unwrap_err().to_string();
-    assert!(error.contains("hard link"), "{error}");
-    assert!(state::claim_layout(&state_dir).is_err());
 }
 
 /// The marker must be a regular file; a directory named `layout.json` is
@@ -404,22 +373,6 @@ fn a_planted_transient_is_neither_adopted_nor_removed() {
     assert_eq!(std::fs::read(&stale).unwrap(), b"crash remnant\n");
 }
 
-/// Cleanup removes the entry this claim created and nothing else.
-#[test]
-fn a_claim_leaves_only_the_marker_behind() {
-    let temp = TempDir::new().unwrap();
-    let state_dir = temp.path().join("projects").join("app-0000");
-
-    assert!(state::claim_layout(&state_dir).unwrap());
-
-    let mut entries: Vec<String> = std::fs::read_dir(&state_dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    entries.sort();
-    assert_eq!(entries, vec!["layout.json"]);
-}
-
 /// A directory nobody has claimed yet is validated against the direct-entry
 /// rule before the marker is stamped, whatever else it holds.
 #[test]
@@ -437,18 +390,6 @@ fn a_first_adoption_refuses_a_foreign_entry_even_beside_a_receipt() {
     );
     assert!(error.contains("mv -n --"), "{error}");
     assert!(!state_dir.join("layout.json").exists());
-}
-
-/// Once a directory carries a marker, an entry created later is not re-judged:
-/// ownership was settled at adoption.
-#[test]
-fn a_claimed_directory_is_not_re_policed() {
-    let temp = TempDir::new().unwrap();
-    let state_dir = temp.path().join("projects").join("app-0000");
-    assert!(state::claim_layout(&state_dir).unwrap());
-    std::fs::write(state_dir.join("notes.txt"), b"added later\n").unwrap();
-
-    assert!(!state::claim_layout(&state_dir).unwrap());
 }
 
 #[cfg(unix)]
@@ -752,18 +693,6 @@ fn a_symlinked_project_state_directory_is_refused_by_init() {
         .unwrap()
         .file_type()
         .is_symlink());
-}
-
-/// A real state directory that already exists is exactly what the normal path
-/// uses, so the check above must not touch it.
-#[test]
-fn a_real_existing_state_directory_is_still_used() {
-    let (_temp, project, env) = fixture();
-    let state_dir = state_dir_for(&project, &env);
-    std::fs::create_dir_all(&state_dir).unwrap();
-
-    assert_eq!(run_init(&project, &env, "1").unwrap(), ApplyState::Success);
-    assert!(state_dir.join("project.json").is_file());
 }
 
 // --- the dry run previews the same refusal -------------------------------

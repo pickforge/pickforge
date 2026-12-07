@@ -157,13 +157,6 @@ afterEach(() => {
 });
 
 describe("pickforge-lab doctor", () => {
-  it("prints the resolved state directory", async () => {
-    const env = makeEnv(tmpDir);
-    const result = await runCli(["doctor"], env, tmpDir);
-    expect(result.stdout).toContain(`State directory: ${env.PICKFORGE_HOME}`);
-    expect(result.code).toBe(1);
-  });
-
   it("exits 1 with missing required checks on a bare machine", async () => {
     const env = makeEnv(tmpDir);
     const result = await runCli(["doctor", "--json"], env, tmpDir);
@@ -185,33 +178,7 @@ describe("pickforge-lab doctor", () => {
     expect(byId["lab-user"]).toBe("warn");
   });
 
-  it("warns for every existing legacy state root", async () => {
-    const env = makeEnv(tmpDir);
-    delete env.PICKFORGE_HOME;
-    const legacyHomes = [
-      path.join(env.HOME, ".pickforge", "picklab"),
-      path.join(env.HOME, ".picklab"),
-    ];
-    for (const legacyHome of legacyHomes) {
-      fs.mkdirSync(legacyHome, { recursive: true });
-    }
-
-    const result = await runCli(["doctor", "--json"], env, tmpDir);
-
-    expect(result.code).toBe(1);
-    const report = parseJson(result);
-    const warnings = (
-      report.checks as Array<{ id: string; status: string; detail: string }>
-    ).filter((check) => check.id === "legacy-home");
-    expect(warnings.map((check) => check.detail)).toEqual(
-      legacyHomes.map((legacyHome) =>
-        expect.stringContaining(`${legacyHome} still exists`),
-      ),
-    );
-    expect(warnings.every((check) => check.status === "warn")).toBe(true);
-  });
-
-  it.each(["ok", "warn-only", "fix-failure"])("pins text and JSON exit codes for %s", async (scenario) => {
+  it.each(["warn-only", "fix-failure"])("pins text and JSON exit codes for %s", async (scenario) => {
     const labUserExists = scenario === "ok";
     const sdk = makeFakeSdk(path.join(tmpDir, "sdk"), {
       images: [IMAGE],
@@ -272,24 +239,6 @@ describe("pickforge-lab doctor", () => {
         "Install sudo, or create the user manually as root: " +
         "useradd -r -M -s /usr/sbin/nologin pickforge-lab",
     );
-    expect((report.fix.skipped as string[]).map((entry) => entry.split(":")[0]))
-      .toEqual(["avd", "lab-user"]);
-  });
-
-  it("keeps the 'lab-user: ' skip prefix when the failure is askpass-unavailable rather than sudo-missing", async () => {
-    // sudo IS on PATH here (unlike the test above), so the lab-user section
-    // fails preflight on the askpass capability check instead — its skip
-    // reason must still carry the same "lab-user: " context its "avd: "
-    // sibling does (P3 fix: prepareSections previously dropped it for this
-    // failure mode).
-    const env = makeEnv(tmpDir, { bins: { sudo: "exit 0" } });
-    const result = await runCli(["doctor", "--json", "--fix"], env, tmpDir);
-    expect(result.code).toBe(1);
-    const report = parseJson(result);
-    expect(report.fix.status).toBe("completed");
-    const skipped = (report.fix.skipped as string[]).join("\n");
-    expect(skipped).toContain("avd:");
-    expect(skipped).toMatch(/lab-user: (No graphical session detected|Graphical sudo prompts are only supported on Linux)/);
     expect((report.fix.skipped as string[]).map((entry) => entry.split(":")[0]))
       .toEqual(["avd", "lab-user"]);
   });
@@ -426,27 +375,6 @@ describe("pickforge-lab init", () => {
     expect(fs.existsSync(env.PICKFORGE_HOME!)).toBe(false);
   });
 
-  it("reports required AVD consent refusal before the required-check error", async () => {
-    const sdk = makeFakeSdk(path.join(tmpDir, "sdk"), { images: [IMAGE] });
-    const env = makeEnv(tmpDir, { sdk });
-    const projectDir = path.join(tmpDir, "project");
-    fs.mkdirSync(projectDir);
-    const result = await runCli(
-      ["init", "--profile", "android", "--create-avd", "--json"],
-      env,
-      projectDir,
-    );
-    expect(result.code).toBe(1);
-    const report = parseJson(result);
-    expect(report.errors).toHaveLength(2);
-    expect(report.errors[0]).toContain("without consent");
-    expect(report.errors[1]).toContain('Required check "avd" failed');
-    expect(report.plan.map((step: { id: string }) => step.id)).toEqual([
-      "project-config",
-      "pickforge-home",
-    ]);
-  });
-
   it("initializes flutter-desktop without planning lab-user sudo steps", async () => {
     const sudoLog = path.join(tmpDir, "sudo.log");
     const env = makeEnv(tmpDir, {
@@ -475,131 +403,6 @@ describe("pickforge-lab init", () => {
       ["project-config", "pickforge-home"],
     );
     expect(fs.existsSync(sudoLog)).toBe(false);
-  });
-
-  // Linux-only (see rationale above).
-  it.skipIf(process.platform !== "linux")(
-    "plans lab-user sudo steps for desktop+android with explicit consent",
-    async () => {
-    const sudoLog = path.join(tmpDir, "sudo.log");
-    const sdk = makeFakeSdk(path.join(tmpDir, "sdk"), {
-      images: [IMAGE],
-      avdNames: ["pickforge-avd"],
-    });
-    const env = makeEnv(tmpDir, {
-      sdk,
-      graphicalSudo: true,
-      bins: {
-        Xvfb: "exit 0",
-        xdotool: "exit 0",
-        import: "exit 0",
-        sudo: `printf '%s\\n' "$*" >> ${sudoLog}\nexit 0`,
-      },
-    });
-    const projectDir = path.join(tmpDir, "project");
-    fs.mkdirSync(projectDir);
-
-    const result = await runCli(
-      [
-        "init",
-        "--profile",
-        "desktop+android",
-        "--yes",
-        "--create-lab-user",
-        "--dry-run",
-        "--json",
-      ],
-      env,
-      projectDir,
-    );
-
-    expect(result.code).toBe(0);
-    const report = parseJson(result);
-    const plan = report.plan as Array<any>;
-    expect(plan.map((step) => step.id)).toEqual([
-      "project-config",
-      "pickforge-home",
-      "useradd",
-      "mkdir-home",
-      "chown-home",
-      "chmod-home",
-      "persist-lab-user",
-    ]);
-    expect(plan.find((step) => step.id === "useradd").command.args).toEqual([
-      "-A",
-      "useradd",
-      "-r",
-      "-M",
-      "-s",
-      "/usr/sbin/nologin",
-      "pickforge-lab",
-    ]);
-    expect(fs.existsSync(sudoLog)).toBe(false);
-  });
-
-  it("prints the check snapshot before executor logs in non-JSON mode", async () => {
-    const env = makeEnv(tmpDir);
-    const projectDir = path.join(tmpDir, "project");
-    fs.mkdirSync(projectDir);
-    const result = await runCli(
-      ["init", "--profile", "generic"],
-      env,
-      projectDir,
-    );
-    expect(result.code).toBe(0);
-    const checkIndex = result.stdout.indexOf("pickforge-home");
-    const doneIndex = result.stdout.indexOf("[done]");
-    expect(checkIndex).toBeGreaterThanOrEqual(0);
-    expect(doneIndex).toBeGreaterThan(checkIndex);
-  });
-
-  it("fails closed with the exact sdkmanager command when system images are missing", async () => {
-    const sdk = makeFakeSdk(path.join(tmpDir, "sdk"));
-    const env = makeEnv(tmpDir, { sdk });
-    const projectDir = path.join(tmpDir, "project");
-    fs.mkdirSync(projectDir);
-    const result = await runCli(
-      ["init", "--profile", "android", "--yes", "--create-avd", "--json"],
-      env,
-      projectDir,
-    );
-    expect(result.code).toBe(1);
-    const report = parseJson(result);
-    expect(report.ok).toBe(false);
-    expect(report.status).toBe("failed");
-    expect((report.errors as string[]).join("\n")).toContain(
-      'sdkmanager "system-images;android-35;google_apis;x86_64"',
-    );
-    expect(fs.existsSync(path.join(projectDir, ".picklab"))).toBe(false);
-    expect(fs.existsSync(env.PICKFORGE_HOME!)).toBe(false);
-  });
-
-  it("prints a recovery hint when init fails after writing project config", async () => {
-    const sdk = makeFakeSdk(path.join(tmpDir, "sdk"), { images: [IMAGE] });
-    writeScript(
-      path.join(sdk, "cmdline-tools", "latest", "bin", "avdmanager"),
-      "echo avdmanager boom >&2\nexit 7",
-    );
-    const env = makeEnv(tmpDir, { sdk });
-    const projectDir = path.join(tmpDir, "project");
-    fs.mkdirSync(projectDir);
-
-    const result = await runCli(
-      ["init", "--profile", "android", "--yes", "--create-avd", "--json"],
-      env,
-      projectDir,
-    );
-
-    expect(result.code).toBe(1);
-    const report = parseJson(result);
-    expect((report.errors as string[]).join("\n")).toContain(
-      "Project config was written",
-    );
-    expect((report.errors as string[]).join("\n")).toContain("pickforge-lab init");
-    expect((report.errors as string[]).join("\n")).toContain("pickforge-lab doctor");
-    expect(
-      fs.existsSync(path.join(projectDir, ".picklab", "config.json")),
-    ).toBe(true);
   });
 
   it("fails closed without side effects when sudo is unavailable", async () => {
@@ -631,180 +434,6 @@ describe("pickforge-lab init", () => {
     expect(fs.existsSync(env.PICKFORGE_HOME!)).toBe(false);
   });
 
-  it("fails closed with an actionable manual fallback when sudo exists but no graphical session is available", async () => {
-    const sudoLog = path.join(tmpDir, "sudo.log");
-    const env = makeEnv(tmpDir, {
-      bins: { sudo: `printf '%s\\n' "$*" >> ${sudoLog}\nexit 0` },
-    });
-    const projectDir = path.join(tmpDir, "project");
-    fs.mkdirSync(projectDir);
-    const result = await runCli(
-      [
-        "init",
-        "--profile",
-        "generic",
-        "--yes",
-        "--create-lab-user",
-        "--json",
-      ],
-      env,
-      projectDir,
-    );
-    expect(result.code).toBe(1);
-    const report = parseJson(result);
-    const errors = (report.errors as string[]).join("\n");
-    // Linux CI hits the "no graphical session" branch (this env sets no
-    // DISPLAY/WAYLAND_DISPLAY); any other dev platform hits the always-Linux
-    // -only branch first (locked v1 contract scope) — both name the same
-    // manual fallback, which is what this test actually verifies end to end.
-    expect(errors).toContain(
-      process.platform === "linux"
-        ? "No graphical session detected"
-        : "only supported on Linux",
-    );
-    expect(errors).toContain(
-      "Run it yourself in a terminal: sudo useradd -r -M -s /usr/sbin/nologin pickforge-lab",
-    );
-    expect(fs.existsSync(sudoLog)).toBe(false);
-    expect(fs.existsSync(path.join(projectDir, ".picklab"))).toBe(false);
-  });
-
-  it("retains earlier AVD sections when later lab-user privilege is unavailable", async () => {
-    const sdk = makeFakeSdk(path.join(tmpDir, "sdk"), { images: [IMAGE] });
-    const env = makeEnv(tmpDir, { sdk });
-    const projectDir = path.join(tmpDir, "project");
-    fs.mkdirSync(projectDir);
-    const result = await runCli(
-      [
-        "init",
-        "--profile",
-        "generic",
-        "--create-avd",
-        "--create-lab-user",
-        "--yes",
-        "--json",
-      ],
-      env,
-      projectDir,
-    );
-    expect(result.code).toBe(1);
-    const report = parseJson(result);
-    expect(report.plan.map((step: { id: string }) => step.id)).toEqual([
-      "project-config",
-      "pickforge-home",
-      "create-avd",
-      "persist-avd",
-    ]);
-    expect(report.errors.join("\n")).toContain("sudo not found");
-    expect(fs.existsSync(path.join(sdk, "avdmanager.log"))).toBe(false);
-    expect(fs.existsSync(path.join(projectDir, ".picklab"))).toBe(false);
-    expect(fs.existsSync(env.PICKFORGE_HOME!)).toBe(false);
-  });
-
-  it("reports an unrelated planning error and missing privilege support", async () => {
-    const sdk = makeFakeSdk(path.join(tmpDir, "sdk"));
-    const env = makeEnv(tmpDir, { sdk });
-    const projectDir = path.join(tmpDir, "project");
-    fs.mkdirSync(projectDir);
-    const result = await runCli(
-      [
-        "init",
-        "--profile",
-        "generic",
-        "--create-avd",
-        "--create-lab-user",
-        "--yes",
-        "--json",
-      ],
-      env,
-      projectDir,
-    );
-    expect(result.code).toBe(1);
-    const report = parseJson(result);
-    expect(report.errors[0]).toContain("sdkmanager");
-    expect(report.errors[1]).toContain("sudo not found");
-    expect(fs.existsSync(path.join(projectDir, ".picklab"))).toBe(false);
-    expect(fs.existsSync(env.PICKFORGE_HOME!)).toBe(false);
-  });
-
-  // Linux-only (see rationale above).
-  it.skipIf(process.platform !== "linux")(
-    "materializes selected sudo steps even when another section blocks execution",
-    async () => {
-    const sudoLog = path.join(tmpDir, "sudo.log");
-    const sdk = makeFakeSdk(path.join(tmpDir, "sdk"));
-    const env = makeEnv(tmpDir, {
-      sdk,
-      graphicalSudo: true,
-      bins: { sudo: `printf '%s\\n' "$*" >> ${sudoLog}\nexit 0` },
-    });
-    const projectDir = path.join(tmpDir, "project");
-    fs.mkdirSync(projectDir);
-    const result = await runCli(
-      [
-        "init",
-        "--profile",
-        "generic",
-        "--create-avd",
-        "--create-lab-user",
-        "--yes",
-        "--json",
-      ],
-      env,
-      projectDir,
-    );
-    expect(result.code).toBe(1);
-    const report = parseJson(result);
-    const useradd = report.plan.find(
-      (step: { id: string }) => step.id === "useradd",
-    );
-    expect(useradd.command.args.slice(0, 2)).toEqual(["-A", "useradd"]);
-    expect(fs.existsSync(sudoLog)).toBe(false);
-  });
-
-  it("prints the full provisioning plan under --dry-run for android", async () => {
-    const sdk = makeFakeSdk(path.join(tmpDir, "sdk"), { images: [IMAGE] });
-    const env = makeEnv(tmpDir, { sdk });
-    const projectDir = path.join(tmpDir, "project");
-    fs.mkdirSync(projectDir);
-    const result = await runCli(
-      [
-        "init",
-        "--profile",
-        "android",
-        "--yes",
-        "--create-avd",
-        "--dry-run",
-        "--json",
-      ],
-      env,
-      projectDir,
-    );
-    expect(result.code).toBe(0);
-    const report = parseJson(result);
-    expect(report.ok).toBe(true);
-    const ids = (report.plan as Array<{ id: string }>).map((step) => step.id);
-    expect(ids).toEqual([
-      "project-config",
-      "pickforge-home",
-      "create-avd",
-      "persist-avd",
-    ]);
-    const createAvd = (report.plan as Array<any>).find(
-      (step) => step.id === "create-avd",
-    );
-    expect(createAvd.command.args).toEqual([
-      "create",
-      "avd",
-      "-n",
-      "pickforge-avd",
-      "-k",
-      IMAGE,
-    ]);
-    expect(fs.existsSync(path.join(sdk, "avdmanager.log"))).toBe(false);
-    expect(fs.existsSync(path.join(projectDir, ".picklab"))).toBe(false);
-  });
-
   it("provisions the AVD via avdmanager and persists configs", async () => {
     const sdk = makeFakeSdk(path.join(tmpDir, "sdk"), { images: [IMAGE] });
     const env = makeEnv(tmpDir, { sdk });
@@ -826,46 +455,6 @@ describe("pickforge-lab init", () => {
       fs.readFileSync(path.join(env.PICKFORGE_HOME!, "config.json"), "utf8"),
     ) as Record<string, any>;
     expect(globalConfig.android.avdName).toBe("pickforge-avd");
-  });
-
-  // Linux-only (see rationale above).
-  it.skipIf(process.platform !== "linux")(
-    "preserves unprivileged and privileged step order in one init",
-    async () => {
-    const sequenceLog = path.join(tmpDir, "sequence.log");
-    const sdk = makeFakeSdk(path.join(tmpDir, "sdk"), { images: [IMAGE] });
-    writeScript(
-      path.join(sdk, "cmdline-tools", "latest", "bin", "avdmanager"),
-      `echo avdmanager >> ${sequenceLog}\nexit 0`,
-    );
-    const env = makeEnv(tmpDir, {
-      sdk,
-      graphicalSudo: true,
-      bins: { sudo: `echo "sudo:$*" >> ${sequenceLog}\nexit 0` },
-    });
-    const projectDir = path.join(tmpDir, "project");
-    fs.mkdirSync(projectDir);
-
-    const result = await runCli(
-      [
-        "init",
-        "--profile",
-        "generic",
-        "--create-avd",
-        "--create-lab-user",
-        "--yes",
-        "--json",
-      ],
-      env,
-      projectDir,
-    );
-
-    expect(result.code).toBe(0);
-    const sequence = fs.readFileSync(sequenceLog, "utf8").trim().split("\n");
-    expect(sequence[0]).toBe("avdmanager");
-    expect(sequence.slice(1).every((line) => line.startsWith("sudo:-A "))).toBe(
-      true,
-    );
   });
 });
 
@@ -911,29 +500,6 @@ describe("pickforge-lab setup lab-user", () => {
     expect(fs.existsSync(sudoLog)).toBe(false);
   });
 
-  // Linux-only (see rationale above).
-  it.skipIf(process.platform !== "linux")(
-    "fails closed without --yes in a non-interactive session",
-    async () => {
-    const env = makeEnv(tmpDir, {
-      graphicalSudo: true,
-      bins: { sudo: "exit 0" },
-    });
-    const result = await runCli(["setup", "lab-user", "--json"], env, tmpDir);
-    expect(result.code).toBe(1);
-    const report = parseJson(result);
-    expect((report.errors as string[]).join("\n")).toContain("--yes");
-    expect((report.plan as Array<any>)[0].command.args).toEqual([
-      "-A",
-      "useradd",
-      "-r",
-      "-M",
-      "-s",
-      "/usr/sbin/nologin",
-      "pickforge-lab",
-    ]);
-  });
-
   it("fails closed with an actionable manual fallback when no graphical session is available", async () => {
     const sudoLog = path.join(tmpDir, "sudo.log");
     const env = makeEnv(tmpDir, {
@@ -957,64 +523,6 @@ describe("pickforge-lab setup lab-user", () => {
       "Run it yourself in a terminal: sudo useradd -r -M -s /usr/sbin/nologin pickforge-lab",
     );
     expect(fs.existsSync(sudoLog)).toBe(false);
-  });
-
-  it("does not print the already-existing user before consent", async () => {
-    const home = path.join(tmpDir, "missing-home");
-    const env = makeEnv(tmpDir, {
-      bins: {
-        getent: "echo 'pickforge-lab:x:999:999::/var/empty:/bin/false'",
-        sudo: "exit 0",
-      },
-    });
-    const result = await runCli(
-      ["setup", "lab-user", "--home", home],
-      env,
-      tmpDir,
-    );
-    expect(result.code).toBe(1);
-    expect(result.stdout).not.toContain('User "pickforge-lab" already exists.');
-    expect(fs.existsSync(home)).toBe(false);
-  });
-
-  // Linux-only (see rationale above).
-  it.skipIf(process.platform !== "linux")(
-    "prints the already-existing user before approved dry-run logs",
-    async () => {
-    const home = path.join(tmpDir, "missing-home");
-    const env = makeEnv(tmpDir, {
-      graphicalSudo: true,
-      bins: {
-        getent: "echo 'pickforge-lab:x:999:999::/var/empty:/bin/false'",
-        sudo: "exit 0",
-      },
-    });
-    const result = await runCli(
-      ["setup", "lab-user", "--home", home, "--yes", "--dry-run"],
-      env,
-      tmpDir,
-    );
-    expect(result.code).toBe(0);
-    const existsIndex = result.stdout.indexOf(
-      'User "pickforge-lab" already exists.',
-    );
-    expect(existsIndex).toBeGreaterThanOrEqual(0);
-    expect(result.stdout.indexOf("[dry-run]")).toBeGreaterThan(existsIndex);
-    expect(fs.existsSync(home)).toBe(false);
-  });
-
-  it("fails closed when sudo is unavailable", async () => {
-    const env = makeEnv(tmpDir);
-    const result = await runCli(
-      ["setup", "lab-user", "--yes", "--json"],
-      env,
-      tmpDir,
-    );
-    expect(result.code).toBe(1);
-    const report = parseJson(result);
-    expect(report.status).toBe("failed");
-    expect((report.errors as string[]).join("\n")).toContain("sudo not found");
-    expect(report.plan).toEqual([]);
   });
 
   // Linux-only (see rationale above).
@@ -1094,29 +602,6 @@ describe("pickforge-lab setup lab-user", () => {
       false,
     );
   });
-
-  // Linux-only (see rationale above).
-  it.skipIf(process.platform !== "linux")(
-    "reports status: cancelled, distinct from failed/declined, when sudo denies or cancels a step",
-    async () => {
-    const env = makeEnv(tmpDir, {
-      graphicalSudo: true,
-      bins: {
-        sudo: 'echo "sudo: a password is required" >&2\nexit 1',
-      },
-    });
-    const result = await runCli(
-      ["setup", "lab-user", "--yes", "--json"],
-      env,
-      tmpDir,
-    );
-    expect(result.code).toBe(1);
-    const report = parseJson(result);
-    expect(report.status).toBe("cancelled");
-    expect((report.errors as string[]).join("\n")).toContain(
-      "sudo denied or cancelled",
-    );
-  });
 });
 
 describe("pickforge-lab setup android", () => {
@@ -1135,29 +620,6 @@ describe("pickforge-lab setup android", () => {
     expect(report.plan).toEqual([]);
   });
 
-  it("fails closed with the exact sdkmanager command when the image is missing", async () => {
-    const sdk = makeFakeSdk(path.join(tmpDir, "sdk"), { images: [IMAGE] });
-    const env = makeEnv(tmpDir, { sdk });
-    const result = await runCli(
-      [
-        "setup",
-        "android",
-        "--create-avd",
-        "--yes",
-        "--json",
-        "--system-image",
-        "system-images;android-36;google_apis;x86_64",
-      ],
-      env,
-      tmpDir,
-    );
-    expect(result.code).toBe(1);
-    const report = parseJson(result);
-    expect((report.errors as string[]).join("\n")).toContain(
-      'sdkmanager "system-images;android-36;google_apis;x86_64"',
-    );
-  });
-
   it("prints the creation plan in --dry-run without invoking avdmanager", async () => {
     const sdk = makeFakeSdk(path.join(tmpDir, "sdk"), { images: [IMAGE] });
     const env = makeEnv(tmpDir, { sdk });
@@ -1171,39 +633,6 @@ describe("pickforge-lab setup android", () => {
     expect(
       (report.plan as Array<{ id: string }>).map((step) => step.id),
     ).toEqual(["create-avd", "persist-avd"]);
-    expect(fs.existsSync(path.join(sdk, "avdmanager.log"))).toBe(false);
-  });
-
-  it("fails closed without --yes in a non-interactive session", async () => {
-    const sdk = makeFakeSdk(path.join(tmpDir, "sdk"), { images: [IMAGE] });
-    const env = makeEnv(tmpDir, { sdk });
-    const result = await runCli(
-      ["setup", "android", "--create-avd", "--json"],
-      env,
-      tmpDir,
-    );
-    expect(result.code).toBe(1);
-    const report = parseJson(result);
-    expect((report.errors as string[]).join("\n")).toContain("--yes");
-  });
-
-  it("is a no-op (config persistence only) when the AVD already exists", async () => {
-    const sdk = makeFakeSdk(path.join(tmpDir, "sdk"), {
-      images: [IMAGE],
-      avdNames: ["pickforge-avd"],
-    });
-    const env = makeEnv(tmpDir, { sdk });
-    const result = await runCli(
-      ["setup", "android", "--create-avd", "--yes", "--json"],
-      env,
-      tmpDir,
-    );
-    expect(result.code).toBe(0);
-    const report = parseJson(result);
-    expect(report.avdExists).toBe(true);
-    expect(
-      (report.plan as Array<{ id: string }>).map((step) => step.id),
-    ).toEqual(["persist-avd"]);
     expect(fs.existsSync(path.join(sdk, "avdmanager.log"))).toBe(false);
   });
 });

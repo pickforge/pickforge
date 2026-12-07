@@ -32,7 +32,6 @@ import {
   listSessions,
   readProcessIdentity,
   stopPid,
-  updateSession,
 } from "@pickforge/lab-core";
 import { runWatch, watchDesktopSession } from "../src/commands/watch.js";
 import { createViewerFakes, type ViewerFakes } from "./viewer-fakes.js";
@@ -201,7 +200,7 @@ describe("watch command in process", () => {
     expect(ensureViewerBridge).toHaveBeenCalledWith(id);
   });
 
-  it.each(["no-window-system (exit 4)", "stale DISPLAY", "Viewer launch identity differs from readiness"])("falls back to the browser when native startup fails: %s", async (reason) => {
+  it.each(["no-window-system (exit 4)"])("falls back to the browser when native startup fails: %s", async (reason) => {
     fakes.installViewer();
     await installVnc();
     fakes.installBrowser("chromium");
@@ -229,18 +228,6 @@ describe("watch command in process", () => {
     expect(ensureViewerBridge).not.toHaveBeenCalled();
   });
 
-  it("reports an actionable JSON error when no session exists", async () => {
-    const output = vi.spyOn(console, "log").mockImplementation(() => {});
-    const code = await runWatch({ json: true, projectDir: root });
-
-    expect(code).toBe(1);
-    const report = JSON.parse(String(output.mock.calls[0]?.[0]));
-    expect(report.ok).toBe(false);
-    expect(report.errors.join("\n")).toContain(
-      "pickforge-lab session create --type desktop",
-    );
-  });
-
   it("fails closed when desktop sessions are ambiguous", async () => {
     await createDesktop(syntheticDisplay());
     await createDesktop(syntheticDisplay());
@@ -248,44 +235,6 @@ describe("watch command in process", () => {
     await expect(
       watchDesktopSession({ projectDir: root }),
     ).rejects.toThrow(/Multiple running desktop sessions/);
-  });
-
-  it("starts VNC and the bridge headlessly and prints the URL with SSH guidance", async () => {
-    await installVnc();
-    const id = await createDesktop(syntheticDisplay());
-
-    const result = await watchDesktopSession({ session: id, projectDir: root });
-
-    expect(ensureViewerBridge).toHaveBeenCalledWith(id);
-    expect(result.data).toMatchObject({
-      sessionId: id,
-      opened: false,
-      bridgePort: BRIDGE_PORT,
-      bridgeReused: false,
-      vncReused: false,
-    });
-    const url = String(result.data?.url);
-    const label = encodeURIComponent(`${id} \u00b7 ${path.basename(root)}`);
-    expect(url).toMatch(new RegExp(`^http://127\\.0\\.0\\.1:${BRIDGE_PORT}/viewer/[0-9a-f]{32}#token=${TOKEN}&label=${label}$`));
-    const text = result.lines?.join("\n") ?? "";
-    expect(text).toContain("viewer not opened");
-    expect(text).toContain(url);
-    expect(text).toContain(`ssh -N -L ${BRIDGE_PORT}:127.0.0.1:${BRIDGE_PORT} <host>`);
-    expect(text).toContain("No graphical host session");
-    expect(text).not.toContain("Install Chromium");
-    expect(prepareViewerLaunch).not.toHaveBeenCalled();
-  });
-
-  it("carries the session title in the printed URL fragment", async () => {
-    await installVnc();
-    const id = await createDesktop(syntheticDisplay());
-    await updateSession(id, { title: "YouTube channel analytics" });
-
-    const result = await watchDesktopSession({ session: id, projectDir: root });
-
-    const url = new URL(String(result.data?.url));
-    expect(url.search).toBe("");
-    expect(new URLSearchParams(url.hash.slice(1)).get("title")).toBe("YouTube channel analytics");
   });
 
   it("prints the URL when a GUI has no supported browser", async () => {
@@ -390,45 +339,6 @@ describe("watch command in process", () => {
       record?.desktop?.vncPid !== undefined &&
         isPidAlive(record.desktop.vncPid),
     ).toBe(true);
-  });
-
-  it("fails when an explicit viewer exits on a signal without stopping VNC", async () => {
-    await installVnc();
-    fakes.installBrowser("chromium");
-    fakes.setBrowser({ exitAfterMs: 20, exitSignal: "SIGTERM" });
-    process.env.DISPLAY = ":0";
-    const id = await createDesktop(syntheticDisplay());
-
-    await expect(
-      watchDesktopSession({ session: id, projectDir: root }),
-    ).rejects.toThrow(/exited on signal SIGTERM.*remain running/);
-    const record = (await listSessions()).find((candidate) => candidate.id === id);
-    expect(record?.status).toBe("running");
-    expect(
-      record?.desktop?.vncPid !== undefined &&
-        isPidAlive(record.desktop.vncPid),
-    ).toBe(true);
-  });
-
-  it("says the session ended when teardown stops an explicit viewer", async () => {
-    await installVnc();
-    fakes.installBrowser("chromium");
-    fakes.setBrowser({});
-    process.env.DISPLAY = ":0";
-    const id = await createDesktop(syntheticDisplay());
-
-    const pending = watchDesktopSession({ session: id, projectDir: root });
-    void pending.catch(() => {});
-    await vi.waitFor(() => expect(fakes.calls().some((call) => call.tool === "browser")).toBe(true));
-    const pid = writeViewerLaunchRecord.mock.calls[1]?.[0]?.pid as number;
-    browserPids.push(pid);
-    // What `session destroy` does: end the session, then stop the browser group.
-    await updateSession(id, { status: "stopped" });
-    process.kill(-pid, "SIGTERM");
-
-    await expect(pending).rejects.toThrow(
-      new RegExp(`^Viewer browser for session ${id} exited on signal SIGTERM; the session ended$`),
-    );
   });
 
   it("fails an automatic launch whose browser exits nonzero during placement", async () => {

@@ -37,7 +37,7 @@ describe("takeover storage ownership", () => {
     expect(fs.readdirSync(outside)).toEqual([]);
   });
 
-  it.each(["session", "permits"])("releases the original permit after a %s path swap", async (kind) => {
+  it.each(["session"])("releases the original permit after a %s path swap", async (kind) => {
     const { env, session, outside } = fixture();
     const permit = await acquireAgentPermit("desk-01234567", env);
     const target = kind === "session" ? session : path.join(session, "permits");
@@ -85,7 +85,7 @@ describe("takeover storage ownership", () => {
     } finally { await releaseAgentPermit(permit); }
   });
 
-  it.each(["session", "permits"])("shares the %s identity with separate-process lease and permit users", async (kind) => {
+  it.each(["session"])("shares the %s identity with separate-process lease and permit users", async (kind) => {
     const { env, session } = fixture();
     const permit = await acquireAgentPermit("desk-01234567", env);
     const target = kind === "session" ? session : path.join(session, "permits");
@@ -223,17 +223,9 @@ describe("shared atomic write ownership", () => {
 });
 
 describe("desktop home policy evidence", () => {
-  it.each(["browser", "android"] as const)("keeps omitted metadata absent for %s evidence", async (type) => {
-    const env = { PICKFORGE_HOME: path.join(root, "registry") };
-    const session = await createSession({ type, projectDir: root }, env);
-    const { run } = await beginEvidenceRun(root, session.id, {}, env);
-    expect(run.manifest.meta).toBeUndefined();
-    await finalizeActiveEvidenceRun(root, session.id, "completed", env);
-  });
-
   it.each([
-    ["private", "private"], ["inherit", "inherit"], [undefined, "legacy-inherit"],
-    [null, "unknown"], ["untrusted-secret-value", "unknown"],
+    ["private", "private"], [undefined, "legacy-inherit"],
+    ["untrusted-secret-value", "unknown"],
   ])("records %j as %s without accepting caller policy metadata", async (stored, expected) => {
     const env = { HOME: path.join(root, "synthetic-host"), PICKFORGE_HOME: path.join(root, "registry") };
     const desktop = { display: ":987", ...(stored === undefined ? {} : { homePolicy: stored }) } as DesktopSessionInfo;

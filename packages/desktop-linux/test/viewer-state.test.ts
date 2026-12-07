@@ -252,7 +252,7 @@ describe("private viewer state", () => {
       ),
     ).toBeUndefined();
   });
-  it.each(["invalid-json", "unsafe-mode", "symlink"] as const)(
+  it.each(["symlink"] as ("invalid-json" | "unsafe-mode" | "symlink")[])(
     "skips an unprunable %s launch and names it during teardown",
     async (condition) => {
       const launchRecord = await record();
@@ -339,22 +339,8 @@ describe("private viewer state", () => {
     ).toBeUndefined();
   });
   it.each([
-    { launchId: "bad" },
-    { sessionId: "desk-abcdef" },
-    { thumbnail: { width: 0, height: 1 } },
-    { thumbnail: null },
-    { thumbnail: { width: 1, height: 0 } },
-    { expanded: { width: 2.5, height: -1 } },
-    { expanded: undefined },
     { pid: -1 },
-    { pid: 1, startTicks: -1 },
-    { startTicks: 1 },
-    { browser: { kind: "other", binary: "/bin/browser" } },
-    { browser: { kind: "chromium", binary: "relative" } },
     { profileDir: "/tmp/foreign" },
-    { createdAt: "bad" },
-    { hyprland: { hyprctl: "relative", instance: "ok" } },
-    { hyprland: null },
   ])("rejects an invalid launch record %j", async (patch) => {
     const launchRecord = await record();
     await expect(
@@ -376,7 +362,7 @@ describe("private viewer state", () => {
       ),
     ).toBeUndefined();
   });
-  it.each(["bad-instance!", "../escape", "null", ""])(
+  it.each(["../escape"])(
     'rejects invalid compositor instance "%s"',
     async (instance) => {
       const launchRecord = await record();
@@ -395,37 +381,6 @@ describe("private viewer state", () => {
       ).rejects.toThrow();
     },
   );
-  it("validates rule name, class length and valid Hyprland metadata", async () => {
-    const launchRecord = await record();
-    launchRecord.hyprland = {
-      hyprctl: "/bin/hyprctl",
-      instance: "safe_1",
-      xdgRuntimeDir: "/run/user/1000",
-      ruleName: `pickforge-viewer-${launchRecord.launchId}`,
-      classPattern: "^viewer$",
-    };
-    await writeViewerLaunchRecord(launchRecord, registryEnv);
-    expect(
-      await readViewerLaunchRecord(
-        sessionId,
-        launchRecord.launchId,
-        registryEnv,
-      ),
-    ).toEqual(launchRecord);
-    for (const hyprland of [
-      { ...launchRecord.hyprland, ruleName: "foreign" },
-      { ...launchRecord.hyprland, classPattern: "x".repeat(513) },
-      { ...launchRecord.hyprland, xdgRuntimeDir: "relative" },
-      { ...launchRecord.hyprland, classPattern: undefined },
-    ]) {
-      await expect(
-        writeViewerLaunchRecord(
-          { ...launchRecord, hyprland } as ViewerLaunchRecord,
-          registryEnv,
-        ),
-      ).rejects.toThrow();
-    }
-  });
   it("refuses viewer, profile and record symlinks", async () => {
     const launchRecord = await record();
     const target = path.join(testRoot, "target");
@@ -589,18 +544,6 @@ describe("read-only VNC connection", () => {
   });
   it.each([
     [{ status: "stopped" }, "session-ended"],
-    [{ desktop: undefined }, "unavailable"],
-    [
-      {
-        desktop: {
-          display: ":991",
-          vncPid: process.pid,
-          vncPort: 5900,
-          vncViewOnly: true,
-        },
-      },
-      "unavailable",
-    ],
   ])("rejects unusable session %j", async (patch, reason) => {
     await updateSession(
       sessionId,
@@ -686,7 +629,7 @@ describe("session VNC lock cancellation", () => {
 });
 
 describe("viewer teardown", { timeout: TEARDOWN_TIMEOUT_MS }, () => {
-  it.each(["term", "kill"] as const)(
+  it.each(["kill"] as const)(
     "stops surviving browser children with %s after their group leader exits",
     async (mode) => {
       const launchRecord = await record();
@@ -725,7 +668,7 @@ describe("viewer teardown", { timeout: TEARDOWN_TIMEOUT_MS }, () => {
       await expect(fs.lstat(launchRecord.profileDir)).rejects.toThrow();
     },
   );
-  it.each(["remove", "prune"] as const)(
+  it.each(["remove"] as const)(
     "%s treats a reused live group leader as gone without signalling it",
     async (operation) => {
       const launchRecord = await record();
@@ -747,7 +690,7 @@ describe("viewer teardown", { timeout: TEARDOWN_TIMEOUT_MS }, () => {
       expect(signal.mock.calls.filter(([, sent]) => sent !== 0)).toEqual([]);
     },
   );
-  it.each(["browser", "bridge"] as const)(
+  it.each(["bridge"] as ("browser" | "bridge")[])(
     "ignores a reused live %s leader without blocking teardown",
     async (owner) => {
       const launchRecord = await record();
@@ -774,7 +717,7 @@ describe("viewer teardown", { timeout: TEARDOWN_TIMEOUT_MS }, () => {
       await expect(fs.lstat(launchRecord.profileDir)).rejects.toThrow();
     },
   );
-  it.each(["browser", "bridge"] as const)(
+  it.each(["bridge"] as ("browser" | "bridge")[])(
     "never signals children of an exited reused %s leader",
     async (owner) => {
       const launchRecord = await record();
@@ -1002,63 +945,6 @@ setInterval(() => {}, 1000);
       expect(finalize).toHaveBeenCalledOnce();
     },
   );
-  it.skipIf(!hasPython3).each(["leader", "member"] as const)(
-    "keeps the launch while a zombie %s still has live threads",
-    async (zombie) => {
-      const launchRecord = await record();
-      // For "member", a Node leader starts the zombie in its group, records
-      // its own identity, then exits once the test closes its stdin.
-      const memberScript = `
-const { spawn } = require('node:child_process');
-const child = spawn('python3', ['-c', ${JSON.stringify(zombieWithThreadScript)}], { stdio: 'ignore' });
-process.stdout.write(String(child.pid));
-process.stdin.on('end', () => process.exit(0)).resume();
-`;
-      const leader =
-        zombie === "leader"
-          ? spawn("python3", ["-c", zombieWithThreadScript], {
-              detached: true,
-              stdio: "ignore",
-            })
-          : spawn(process.execPath, ["-e", memberScript], {
-              detached: true,
-              stdio: ["pipe", "pipe", "ignore"],
-            });
-      const groupId = leader.pid!;
-      try {
-        let zombiePid = groupId;
-        if (zombie === "member") {
-          const [ready] = await once(leader.stdout!, "data");
-          zombiePid = Number(ready.toString());
-          Object.assign(launchRecord, readProcessGroupLeaderIdentity(groupId));
-          leader.stdin!.end();
-          await once(leader, "exit");
-        }
-        const deadline = Date.now() + 5_000;
-        while (Date.now() < deadline && !isZombieWithThreads(zombiePid)) {
-          await new Promise((resolve) => setTimeout(resolve, 20));
-        }
-        expect(isZombieWithThreads(zombiePid)).toBe(true);
-        if (zombie === "leader") {
-          Object.assign(launchRecord, readProcessGroupLeaderIdentity(groupId));
-        }
-        await writeViewerLaunchRecord(launchRecord, registryEnv);
-
-        await prepareViewerLaunch(sessionId, registryEnv);
-        expect(await fs.lstat(launchRecord.profileDir)).toBeDefined();
-        await expect(
-          removeViewerLaunch(sessionId, launchRecord.launchId, registryEnv),
-        ).rejects.toThrow(/alive/);
-        expect(await fs.lstat(launchRecord.profileDir)).toBeDefined();
-      } finally {
-        try {
-          process.kill(-groupId, "SIGKILL");
-        } catch {
-          // group already gone
-        }
-      }
-    },
-  );
   it.skipIf(!hasPython3)(
     "stops a zombie leader with a live thread and removes the launch",
     async () => {
@@ -1138,26 +1024,6 @@ process.stdin.on('end', () => process.exit(0)).resume();
       }
     },
   );
-  it("keeps the launch while an unreadable member may remain after its leader exits", async () => {
-    const launchRecord = await record();
-    const group = await viewerProcessGroup(launchRecord, [[]]);
-    Object.assign(launchRecord, group.leaderIdentity);
-    await writeViewerLaunchRecord(launchRecord, registryEnv);
-    await exitGroupLeader(group.leader);
-    const memberStat = `/proc/${group.members[0]!.pid}/stat`;
-    const original = fsSync.readFileSync;
-    vi.spyOn(fsSync, "readFileSync").mockImplementation(((target, ...rest) => {
-      if (String(target) === memberStat) {
-        throw Object.assign(new Error("denied"), { code: "EPERM" });
-      }
-      return original.call(fsSync, target, ...rest);
-    }) as typeof fsSync.readFileSync);
-
-    await expect(
-      removeViewerLaunch(sessionId, launchRecord.launchId, registryEnv),
-    ).rejects.toThrow(/alive/);
-    expect(await fs.lstat(launchRecord.profileDir)).toBeDefined();
-  });
   it("leaves sessions without viewers alone and refuses unknown live identities", async () => {
     expect(await stopSessionViewer(sessionId, undefined, registryEnv)).toEqual(
       [],

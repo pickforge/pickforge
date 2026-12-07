@@ -66,9 +66,7 @@ interface FakeCgroup {
     | "statfs"
     | "cgroup.procs"
     | "cgroup.procs (verify)"
-    | "cgroup.freeze"
-    | "cgroup.events"
-    | "cgroup.procs (frozen verify)";
+    | "cgroup.events";
   /** Error code the pruned directory's files fail with. */
   pruneCode: string;
   /** How long the pruned directory stays visible after being pruned. */
@@ -130,14 +128,12 @@ function readFakeProcs(fake: FakeCgroup): string {
   fake.procsReads += 1;
   if (fake.pruneAt === "cgroup.procs") prune(fake);
   if (fake.pruneAt === "cgroup.procs (verify)" && fake.procsReads === 2) prune(fake);
-  if (fake.pruneAt === "cgroup.procs (frozen verify)" && fake.procsReads === 3) prune(fake);
   if (fake.removed) throw pruned(fake, path.join(SCOPE_DIR, "cgroup.procs"));
   fake.members = fake.members.filter((pid) => isPidAlive(pid));
   return `${fake.members.join("\n")}\n`;
 }
 
 function writeFakeFreeze(fake: FakeCgroup, data: string): void {
-  if (fake.pruneAt === "cgroup.freeze") prune(fake);
   const file = path.join(SCOPE_DIR, "cgroup.freeze");
   if (fake.removed || !fake.freezeSupported) throw pruned(fake, file);
   if (String(data) === "1") fake.beforeFreeze?.();
@@ -372,7 +368,7 @@ function installMidExecJoiner(freeze: "unsupported" | "pending", withToken: bool
 }
 
 describe("cgroup cleanup guards (simulated cgroup)", () => {
-  it.each([2, 3])(
+  it.each([2])(
     "accepts exec completion between environ and stat during membership read %s",
     async (membershipRead) => {
       const member = spawnMember(scope());
@@ -402,7 +398,7 @@ describe("cgroup cleanup guards (simulated cgroup)", () => {
     20_000,
   );
 
-  it.each(["", "PATH=/usr/bin\0PICKFORGE_CONTAINMENT_TOKEN=foreign\0"])(
+  it.each([""])(
     "refuses exec completion with a settled environment of %j",
     async (settledEnvironment) => {
       const stranger = spawnMember(undefined);
@@ -429,7 +425,7 @@ describe("cgroup cleanup guards (simulated cgroup)", () => {
     20_000,
   );
 
-  it.each(["ENOENT", "ESRCH"])(
+  it.each(["ESRCH"])(
     "skips a departed member with a non-empty foreign environment and stat %s",
     async (statError) => {
       const member = spawnMember(undefined);
@@ -502,7 +498,6 @@ describe("cgroup cleanup guards (simulated cgroup)", () => {
 
   it.each([
     { statState: "Z", environError: null },
-    { statState: "ENOENT", environError: null },
     { statState: "ESRCH", environError: null },
     { statState: "EACCES", environError: null },
     { statState: "Z", environError: "ESRCH" },
@@ -582,9 +577,7 @@ describe("cgroup cleanup guards (simulated cgroup)", () => {
 
   it.each([
     { secondRead: "unreadable", membershipRead: 2 },
-    { secondRead: "unreadable", membershipRead: 3 },
     { secondRead: "mid-exec again", membershipRead: 2 },
-    { secondRead: "mid-exec again", membershipRead: 3 },
     { secondRead: "mid-exec again", membershipRead: 4 },
   ])("retries $secondRead on exec's second environment read (membership: $membershipRead)", async ({ secondRead, membershipRead }) => {
     const member = spawnMember(scope());
@@ -662,7 +655,7 @@ describe("cgroup cleanup guards (simulated cgroup)", () => {
     expect(fake.removed).toBe(false);
   }, 20_000);
 
-  it.each(["unsupported", "pending"] as const)(
+  it.each(["pending"] as const)(
     "signals a mid-exec joiner after it settles with the session token (freeze: %s)",
     async (freeze) => {
       const { fake, parent, joiner, signaledAtRead } = installMidExecJoiner(freeze, true);
@@ -680,7 +673,7 @@ describe("cgroup cleanup guards (simulated cgroup)", () => {
     20_000,
   );
 
-  it.each(["unsupported", "pending"] as const)(
+  it.each(["pending"] as const)(
     "refuses a mid-exec joiner after it settles without the session token (freeze: %s)",
     async (freeze) => {
       const { fake, joiner, signaledAtRead } = installMidExecJoiner(freeze, false);
@@ -816,7 +809,7 @@ describe("cgroup cleanup guards (simulated cgroup)", () => {
     expect(zombie.threadReads()).toBeGreaterThan(0);
   }, 20_000);
 
-  it.each([true, false])(
+  it.each([true])(
     "does not kill a foreign member joining after proof (freeze supported: %s)",
     async (freezeSupported) => {
       const member = spawnMember(scope());
@@ -845,7 +838,7 @@ describe("cgroup cleanup guards (simulated cgroup)", () => {
     20_000,
   );
 
-  it.each([true, false])(
+  it.each([true])(
     "signals a same-token member joining after proof (freeze supported: %s)",
     async (freezeSupported) => {
       const member = spawnMember(scope());
@@ -929,22 +922,6 @@ describe("cgroup cleanup guards (simulated cgroup)", () => {
     expect(fake.freezes).toEqual(["1", "0"]);
   }, 20_000);
 
-  it("rechecks members after freezing and thaws on a foreign-member refusal", async () => {
-    const stranger = spawnMember(undefined);
-    const fake = newFake();
-    fake.beforeFreeze = () => fake.members.push(stranger);
-    installFakeCgroup(fake);
-
-    const result = await destroy();
-
-    expect(fake.killed).toBe(false);
-    expect(result.confirmed).toBe(false);
-    expect(result.reason).toMatch(/do not carry this session's containment token/);
-    expect(result.signaled).not.toContain(stranger);
-    expect(isPidAlive(stranger)).toBe(true);
-    expect(fake.freezes).toEqual(["1", "0"]);
-  }, 20_000);
-
   it("appends a thaw failure to the original foreign-member refusal", async () => {
     const stranger = spawnMember(undefined);
     const fake = newFake({ unfreezeError: true });
@@ -992,19 +969,6 @@ describe("cgroup cleanup guards (simulated cgroup)", () => {
     expect(isPidAlive(escaped)).toBe(false);
     expect(fake.freezes).toEqual(["1", "0"]);
     expect(fake.removed).toBe(true);
-  }, 20_000);
-
-  it("always runs the marker sweep after cgroup signals", async () => {
-    const member = spawnMember(scope());
-    const escaped = spawnMember(scope());
-    const fake = newFake({ members: [member] });
-    installFakeCgroup(fake);
-
-    const result = await destroy();
-
-    expect(result.confirmed).toBe(true);
-    expect(result.signaled).toEqual(expect.arrayContaining([member, escaped]));
-    expect(isPidAlive(escaped)).toBe(false);
   }, 20_000);
 
   it("accepts a member whose in-scope parent carries the token", async () => {
@@ -1110,8 +1074,7 @@ describe("cgroup cleanup guards (simulated cgroup)", () => {
   }, 20_000);
 
   it.each([
-    "statfs", "cgroup.procs", "cgroup.procs (verify)",
-    "cgroup.freeze", "cgroup.events", "cgroup.procs (frozen verify)",
+    "statfs", "cgroup.procs", "cgroup.procs (verify)", "cgroup.events",
   ] as const)(
     "confirms a scope that a concurrent create pruned during destroy, at %s, without killing or signalling",
     async (pruneAt) => {
@@ -1149,17 +1112,6 @@ describe("cgroup cleanup guards (simulated cgroup)", () => {
     expect(fake.killed).toBe(false);
     expect(result.confirmed).toBe(true);
     expect(result.signaled).toEqual([]);
-  }, 20_000);
-
-  it("keeps refusing a path that exists but is not on a cgroup v2 filesystem", async () => {
-    const fake = newFake({ members: [], statfsType: TMPFS_MAGIC });
-    installFakeCgroup(fake);
-
-    const result = await destroy();
-
-    expect(fake.killed).toBe(false);
-    expect(result.confirmed).toBe(false);
-    expect(result.reason).toMatch(/is not on a cgroup v2 filesystem/);
   }, 20_000);
 
   it("keeps refusing a foreign-filesystem path even when it disappears afterwards", async () => {

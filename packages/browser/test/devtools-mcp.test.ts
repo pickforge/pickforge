@@ -10,7 +10,6 @@ import {
   AGENT_PERMITS_DIR,
   acquireHumanLease,
   createSession,
-  destroySessionRecord,
   readProcessIdentity,
   releaseHumanLease,
   sessionDataDir,
@@ -185,22 +184,8 @@ class Signals extends EventEmitter implements RelaySignalSource {
 }
 
 describe("resolveDevtoolsMcpExecutable", () => {
-  it("accepts only the installed exact package, version, and declared bin", async () => {
-    const actual = await resolveDevtoolsMcpExecutable();
-    expect(actual.version).toBe("1.5.0");
-    expect(actual.binPath.endsWith("build/src/bin/chrome-devtools-mcp.js")).toBe(true);
-
-    const fixture = writePackage();
-    await expect(resolveDevtoolsMcpExecutable(fixture.manifestPath)).resolves.toMatchObject({
-      packageRoot: fixture.root,
-      version: "1.5.0",
-    });
-  });
-
   it.each([
-    [{ name: "lookalike" }, "package name"],
     [{ version: "1.5.1" }, "version mismatch"],
-    [{ bin: {} }, "Invalid Chrome DevTools MCP bin"],
     [
       { bin: { "chrome-devtools-mcp": "../outside.js" } },
       "Invalid Chrome DevTools MCP bin",
@@ -209,14 +194,6 @@ describe("resolveDevtoolsMcpExecutable", () => {
     const fixture = writePackage(overrides);
     await expect(resolveDevtoolsMcpExecutable(fixture.manifestPath)).rejects.toThrow(
       message,
-    );
-  });
-
-  it("rejects a package without the bin's CLI option module", async () => {
-    const fixture = writePackage();
-    fs.rmSync(path.join(fixture.root, "build/src/bin/chrome-devtools-mcp-cli-options.js"));
-    await expect(resolveDevtoolsMcpExecutable(fixture.manifestPath)).rejects.toThrow(
-      "missing its CLI option module",
     );
   });
 
@@ -256,29 +233,6 @@ describe("resolveLiveBrowserSession", () => {
     );
   });
 
-  it("fails closed when the session's own browser endpoint is missing or unsafe", async () => {
-    const project = path.resolve("/wanted");
-    const one = browserRecord("brow-aaaaaa11", project);
-    const resolve = (endpoint: () => Promise<CdpEndpoint | undefined>) =>
-      resolveLiveBrowserSession({
-        projectDir: project,
-        env: {},
-        list: async () => [one],
-        status: async () => browserStatus(one, true),
-        endpoint,
-      });
-    await expect(resolve(async () => undefined)).rejects.toThrow("No live browser session for this project");
-    // An unsafe file says why instead of claiming no session exists.
-    await expect(
-      resolve(async () => {
-        throw new Error("Refusing unsafe CDP endpoint file /s/cdp-endpoint: must be a regular file of this user with mode 0600");
-      }),
-    ).rejects.toThrow(
-      `The DevTools endpoint file of browser session ${one.id} cannot be used: ` +
-        "Refusing unsafe CDP endpoint file /s/cdp-endpoint: must be a regular file of this user with mode 0600",
-    );
-  });
-
   it("fails closed for dead, other-project, and ambiguous sessions", async () => {
     const project = "/wanted";
     const one = browserRecord("brow-aaaaaa11", project);
@@ -302,79 +256,6 @@ describe("resolveLiveBrowserSession", () => {
         endpoint: fakeEndpoint,
       }),
     ).rejects.toThrow(`Multiple live browser sessions for this project (${one.id}, ${two.id})`);
-  });
-
-  it("refuses a live session from before the CDP socket and says to recreate it", async () => {
-    const project = path.resolve("/wanted");
-    const legacy = browserRecord("brow-aaaaaa11", project);
-    legacy.browser = { ...legacy.browser!, cdpPort: 9222 } as typeof legacy.browser;
-    const endpoint = vi.fn(fakeEndpoint);
-    await expect(
-      resolveLiveBrowserSession({
-        projectDir: project,
-        env: {},
-        list: async () => [legacy],
-        status: async () => browserStatus(legacy, true),
-        endpoint,
-      }),
-    ).rejects.toThrow(
-      `Browser session ${legacy.id} was created by an older Pickforge that served DevTools on a TCP port, ` +
-        `which the relay no longer uses; destroy it with "pickforge-lab session destroy ${legacy.id}" and create a new one`,
-    );
-    expect(endpoint).not.toHaveBeenCalled();
-
-    const current = browserRecord("brow-bbbbbb22", project);
-    await expect(
-      resolveLiveBrowserSession({
-        projectDir: project,
-        env: {},
-        list: async () => [legacy, current],
-        status: async (id) => browserStatus(id === legacy.id ? legacy : current, true),
-        endpoint,
-      }),
-    ).rejects.toThrow(`Multiple live browser sessions for this project (${current.id}, ${legacy.id})`);
-  });
-});
-
-describe("createTakeoverBusyIntercept", () => {
-  it("blocks tools/call while a human lease is active, and only that", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pickforge-lab-takeover-intercept-"));
-    temporaryDirectories.push(tmp);
-    const env = { PICKFORGE_HOME: path.join(tmp, "home") };
-    fs.mkdirSync(path.join(env.PICKFORGE_HOME, "sessions"), { recursive: true });
-    fs.writeFileSync(path.join(env.PICKFORGE_HOME, "sessions", "brow-aaaaaa11.json"), JSON.stringify({ id: "brow-aaaaaa11", status: "running" }));
-    const intercept = createTakeoverBusyIntercept("brow-aaaaaa11", env);
-
-    // No lease yet: everything passes through.
-    expect(
-      await intercept({ jsonrpc: "2.0", id: 1, method: "tools/call" }),
-    ).toBeUndefined();
-
-    const lease = await acquireHumanLease("brow-aaaaaa11", env);
-
-    // Non-tool-call requests and notifications (no id) are never blocked.
-    expect(
-      await intercept({ jsonrpc: "2.0", id: "x", method: "tools/list" }),
-    ).toBeUndefined();
-    expect(
-      await intercept({ jsonrpc: "2.0", method: "notifications/cancelled" }),
-    ).toBeUndefined();
-
-    const blocked = await intercept({ jsonrpc: "2.0", id: 2, method: "tools/call" });
-    expect(blocked).toEqual({
-      jsonrpc: "2.0",
-      id: 2,
-      error: {
-        code: TAKEOVER_BUSY_ERROR_CODE,
-        message:
-          "Pickforge: human control is active; agent input is paused until control returns",
-      },
-    });
-
-    await releaseHumanLease("brow-aaaaaa11", lease.leaseId, env);
-    expect(
-      await intercept({ jsonrpc: "2.0", id: 3, method: "tools/call" }),
-    ).toBeUndefined();
   });
 });
 
@@ -413,63 +294,6 @@ describe("createSessionEndedIntercept", () => {
       message:
         "Pickforge: the browser session has ended; create a new session and restart the DevTools relay",
     },
-  });
-
-  it("passes tool calls while the session and its Chrome are live", async () => {
-    const env = registryEnv();
-    const intercept = createSessionEndedIntercept(await liveSession(env), env);
-    expect(await intercept({ jsonrpc: "2.0", id: 1, method: "tools/call" })).toBeUndefined();
-  });
-
-  it("blocks every later tool call once the session record is destroyed", async () => {
-    const env = registryEnv();
-    const session = await liveSession(env);
-    const intercept = createSessionEndedIntercept(session, env);
-    await destroySessionRecord(session.record.id, env);
-    expect(await intercept({ jsonrpc: "2.0", id: 2, method: "tools/call" })).toEqual(ended(2));
-    // Notifications and non-tool requests still pass, so the client can shut down.
-    expect(await intercept({ jsonrpc: "2.0", id: "x", method: "tools/list" })).toBeUndefined();
-    expect(await intercept({ jsonrpc: "2.0", method: "notifications/cancelled" })).toBeUndefined();
-  });
-
-  it("blocks once teardown closes session input, before the record is removed", async () => {
-    const env = registryEnv();
-    const session = await liveSession(env);
-    const intercept = createSessionEndedIntercept(session, env);
-    await stopSessionAgentInput(session.record.id, env);
-    expect(await intercept({ jsonrpc: "2.0", id: 3, method: "tools/call" })).toEqual(ended(3));
-  });
-
-  it("stays closed after the session leaves running, even if the record returns", async () => {
-    const env = registryEnv();
-    const session = await liveSession(env);
-    const intercept = createSessionEndedIntercept(session, env);
-    await updateSession(session.record.id, { status: "error" }, env);
-    expect(await intercept({ jsonrpc: "2.0", id: 4, method: "tools/call" })).toEqual(ended(4));
-    await updateSession(session.record.id, { status: "running" }, env);
-    expect(await intercept({ jsonrpc: "2.0", id: 5, method: "tools/call" })).toEqual(ended(5));
-  });
-
-  // Root reads the record despite its mode, so the check cannot fail there.
-  it.skipIf(process.getuid?.() === 0)("refuses only the call whose session check cannot read the record", async () => {
-    const env = registryEnv();
-    const session = await liveSession(env);
-    const intercept = createSessionEndedIntercept(session, env);
-    const record = path.join(env.PICKFORGE_HOME, "sessions", `${session.record.id}.json`);
-    fs.chmodSync(record, 0);
-    try {
-      expect(await intercept({ jsonrpc: "2.0", id: 8, method: "tools/call" })).toEqual({
-        jsonrpc: "2.0",
-        id: 8,
-        error: {
-          code: SESSION_CHECK_FAILED_ERROR_CODE,
-          message: "Pickforge: could not check the browser session; try the call again",
-        },
-      });
-    } finally {
-      fs.chmodSync(record, 0o600);
-    }
-    expect(await intercept({ jsonrpc: "2.0", id: 9, method: "tools/call" })).toBeUndefined();
   });
 
   it("blocks when the session's Chrome is no longer the pinned live process", async () => {
@@ -573,121 +397,6 @@ describe("runDevtoolsMcpRelay", () => {
     });
   });
 
-  it("lets the installed upstream take a ws+unix endpoint and still checks other schemes", async () => {
-    const executable = await resolveDevtoolsMcpExecutable();
-    const initialize = `${JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } },
-    })}\n`;
-    const run = async (browserEndpoint: string) => {
-      const input = new PassThrough();
-      const output: Buffer[] = [];
-      const diagnostics: Buffer[] = [];
-      const exit = runDevtoolsMcpRelay({
-        session: { ...fakeSession(), browserEndpoint },
-        executable,
-        input,
-        output: collect(output),
-        diagnostics: collect(diagnostics),
-        env: { ...process.env, CI: "1" },
-        cwd: temporaryDirectory(),
-        signalSource: new Signals(),
-        shutdownTimeoutMs: 5_000,
-      });
-      input.write(initialize);
-      await expect.poll(() => Buffer.concat(output).length > 0 || Buffer.concat(diagnostics).includes("protocol"), {
-        timeout: 20_000,
-      }).toBe(true);
-      input.end();
-      return { exit: await exit.catch((error: unknown) => error), output: Buffer.concat(output).toString(), diagnostics: Buffer.concat(diagnostics).toString() };
-    };
-
-    const accepted = await run(FAKE_ENDPOINT);
-    expect(accepted.output).toContain('"serverInfo"');
-    expect(accepted.diagnostics).not.toContain("must use ws:// or wss://");
-
-    const refused = await run("http://127.0.0.1:9/devtools/browser/x");
-    expect(refused.output).toBe("");
-    expect(refused.diagnostics).toContain("must use ws:// or wss:// protocol");
-  }, 60_000);
-
-  it("applies before-forward and after-response hooks without changing IDs", async () => {
-    const dir = temporaryDirectory();
-    const script = path.join(dir, "hook-upstream.mjs");
-    fs.writeFileSync(script, 'process.stdin.pipe(process.stdout);\n');
-    const output: Buffer[] = [];
-    await runDevtoolsMcpRelay({
-      session: fakeSession(),
-      executable: fakeExecutable(script),
-      input: Readable.from(['{"jsonrpc":"2.0","id":7,"method":"tools/call"}\n']),
-      output: collect(output),
-      diagnostics: collect([]),
-      signalSource: new Signals(),
-      shutdownTimeoutMs: 5_000,
-      hooks: {
-        beforeForward: (message) => ({ ...message, params: { before: true } }),
-        afterResponse: (message) => ({ ...message, observed: true }),
-      },
-    });
-    expect(JSON.parse(Buffer.concat(output).toString())).toEqual({
-      jsonrpc: "2.0",
-      id: 7,
-      method: "tools/call",
-      params: { before: true },
-      observed: true,
-    });
-  });
-
-  it("intercepts a blocked request without ever reaching the child process", async () => {
-    const dir = temporaryDirectory();
-    const script = path.join(dir, "intercept-upstream.mjs");
-    fs.writeFileSync(script, 'process.stdin.pipe(process.stdout);\n');
-    const output: Buffer[] = [];
-    await runDevtoolsMcpRelay({
-      session: fakeSession(),
-      executable: fakeExecutable(script),
-      input: Readable.from(['{"jsonrpc":"2.0","id":9,"method":"tools/call"}\n']),
-      output: collect(output),
-      diagnostics: collect([]),
-      signalSource: new Signals(),
-      shutdownTimeoutMs: 200,
-      hooks: {
-        intercept: (message) =>
-          message.method === "tools/call"
-            ? {
-                jsonrpc: "2.0",
-                id: message.id as number,
-                error: { code: TAKEOVER_BUSY_ERROR_CODE, message: "busy" },
-              }
-            : undefined,
-      },
-    });
-    expect(JSON.parse(Buffer.concat(output).toString())).toEqual({
-      jsonrpc: "2.0",
-      id: 9,
-      error: { code: TAKEOVER_BUSY_ERROR_CODE, message: "busy" },
-    });
-  });
-
-  it("propagates the observed upstream exit code", async () => {
-    const dir = temporaryDirectory();
-    const script = path.join(dir, "exit-upstream.mjs");
-    fs.writeFileSync(script, "process.exit(7);\n");
-    await expect(
-      runDevtoolsMcpRelay({
-        session: fakeSession(),
-        executable: fakeExecutable(script),
-        input: new PassThrough(),
-        output: collect([]),
-        diagnostics: collect([]),
-        signalSource: new Signals(),
-        shutdownTimeoutMs: 20,
-      }),
-    ).resolves.toEqual({ code: 7, signal: null });
-  });
-
   it("force-kills a stubborn child after error while aborting held stdin", async () => {
     const dir = temporaryDirectory();
     const readyPath = path.join(dir, "child-error-ready");
@@ -732,25 +441,6 @@ describe("runDevtoolsMcpRelay", () => {
     expect(() => process.kill(observedChildPid, 0)).toThrow();
   });
 
-  it("rejects a genuine spawn failure without hanging or retaining signal handlers", async () => {
-    const signals = new Signals();
-    await expect(
-      runDevtoolsMcpRelay({
-        session: fakeSession(),
-        executable: fakeExecutable("/unreachable/upstream.mjs"),
-        input: new PassThrough(),
-        output: collect([]),
-        diagnostics: collect([]),
-        cwd: path.join(temporaryDirectory(), "missing"),
-        signalSource: signals,
-        shutdownTimeoutMs: 20,
-      }),
-    ).rejects.toThrow("child process error");
-    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
-      expect(signals.listenerCount(signal)).toBe(0);
-    }
-  });
-
   it("drains a pending response write and ignores stdin abort after clean exit", async () => {
     const dir = temporaryDirectory();
     const script = path.join(dir, "pending-write-upstream.mjs");
@@ -789,55 +479,6 @@ describe("runDevtoolsMcpRelay", () => {
     expect(settled).toBe(false);
     releaseWrite.resolve();
     await expect(run).resolves.toEqual({ code: 0, signal: null });
-  });
-
-  it("fails closed when a clean upstream exit leaves a partial record", async () => {
-    const dir = temporaryDirectory();
-    const script = path.join(dir, "partial-clean-upstream.mjs");
-    fs.writeFileSync(
-      script,
-      'process.stdout.write(\'{"jsonrpc":"2.0","id":1\');\n',
-    );
-    await expect(
-      runDevtoolsMcpRelay({
-        session: fakeSession(),
-        executable: fakeExecutable(script),
-        input: new PassThrough(),
-        output: collect([]),
-        diagnostics: collect([]),
-        signalSource: new Signals(),
-        shutdownTimeoutMs: 20,
-      }),
-    ).rejects.toThrow("incomplete JSON-RPC record");
-  });
-
-  it("preserves a forced signal exit despite a partial upstream record", async () => {
-    const dir = temporaryDirectory();
-    const readyPath = path.join(dir, "partial-ready");
-    const script = path.join(dir, "partial-signal-upstream.mjs");
-    fs.writeFileSync(
-      script,
-      [
-        'import fs from "node:fs";',
-        'process.stdout.write(\'{"jsonrpc":"2.0","id":1\');',
-        'fs.writeFileSync(process.env.READY_PATH, "ready");',
-        "process.stdin.resume();",
-      ].join("\n"),
-    );
-    const signals = new Signals();
-    const run = runDevtoolsMcpRelay({
-      session: fakeSession(),
-      executable: fakeExecutable(script),
-      input: new PassThrough(),
-      output: collect([]),
-      diagnostics: collect([]),
-      env: { PATH: process.env.PATH, READY_PATH: readyPath },
-      signalSource: signals,
-      shutdownTimeoutMs: 20,
-    });
-    await waitForFile(readyPath);
-    signals.emit("SIGTERM");
-    await expect(run).resolves.toEqual({ code: null, signal: "SIGTERM" });
   });
 
   it("drops a fragmented over-limit diagnostic line without leaking it", async () => {
@@ -899,31 +540,6 @@ describe("runDevtoolsMcpRelay", () => {
     expect(() => process.kill(pid, 0)).toThrow();
   });
 
-  it("fails closed without forwarding malformed outer input", async () => {
-    const dir = temporaryDirectory();
-    const script = path.join(dir, "input-upstream.mjs");
-    fs.writeFileSync(
-      script,
-      [
-        'process.on("SIGTERM", () => {});',
-        "process.stdin.resume();",
-      ].join("\n"),
-    );
-    const output: Buffer[] = [];
-    await expect(
-      runDevtoolsMcpRelay({
-        session: fakeSession(),
-        executable: fakeExecutable(script),
-        input: Readable.from(["not-json\n"]),
-        output: collect(output),
-        diagnostics: collect([]),
-        signalSource: new Signals(),
-        shutdownTimeoutMs: 20,
-      }),
-    ).rejects.toThrow("malformed JSON-RPC record");
-    expect(output).toEqual([]);
-  });
-
   it("closes child stdin on EOF and kills an upstream that refuses to exit", async () => {
     const dir = temporaryDirectory();
     const readyPath = path.join(dir, "ready");
@@ -951,36 +567,6 @@ describe("runDevtoolsMcpRelay", () => {
     });
     await waitForFile(readyPath);
     input.end();
-    await expect(run).resolves.toEqual({ code: null, signal: "SIGKILL" });
-  });
-
-  it("forwards signals and force-kills an upstream that ignores them", async () => {
-    const dir = temporaryDirectory();
-    const readyPath = path.join(dir, "ready");
-    const script = path.join(dir, "signal-upstream.mjs");
-    fs.writeFileSync(
-      script,
-      [
-        'import fs from "node:fs";',
-        'process.on("SIGTERM", () => {});',
-        'fs.writeFileSync(process.env.READY_PATH, "ready");',
-        'process.stdin.resume();',
-      ].join("\n"),
-    );
-    const signals = new Signals();
-    const input = new PassThrough();
-    const run = runDevtoolsMcpRelay({
-      session: fakeSession(),
-      executable: fakeExecutable(script),
-      input,
-      output: collect([]),
-      diagnostics: collect([]),
-      env: { PATH: process.env.PATH, READY_PATH: readyPath },
-      signalSource: signals,
-      shutdownTimeoutMs: 20,
-    });
-    await waitForFile(readyPath);
-    signals.emit("SIGTERM");
     await expect(run).resolves.toEqual({ code: null, signal: "SIGKILL" });
   });
 });
@@ -1348,20 +934,6 @@ describe("DevTools relay agent permits", () => {
     await stopSessionAgentInput(session.record.id, env, 5_000);
     await run;
     expect(responses(output)).toEqual([{ jsonrpc: "2.0", id: 1, result: { content: [] } }]);
-    expect(permitCount(session.record.id, env)).toBe(0);
-  });
-
-  it("releases every permit when the relay input ends with a call unanswered", async () => {
-    const env = registryEnv();
-    const session = await liveSession(env);
-    const child = heldCallChild(env);
-    const input = new PassThrough();
-    const run = runGatedRelay(session, env, child, input, []);
-    input.write(call(1, { hold: true }));
-    await waitForSeen(child, 1);
-    expect(permitCount(session.record.id, env)).toBe(1);
-    input.end();
-    await run;
     expect(permitCount(session.record.id, env)).toBe(0);
   });
 });

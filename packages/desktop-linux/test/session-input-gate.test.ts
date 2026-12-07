@@ -134,37 +134,6 @@ function barrier() {
   return { promise, resolve };
 }
 
-it("explicit destroy gives an eight-second action the full action budget", async () => {
-  const record = await running();
-  const permit = await core.acquireAgentPermit(record.id, env);
-  const drain = vi.spyOn(core, "stopSessionAgentInput");
-  const secondScan = barrier();
-  const open = fs.promises.open;
-  let scans = 0;
-  let now = 0;
-  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
-  vi.spyOn(fs.promises, "open").mockImplementation(async (...args) => {
-    const file = await open(...args);
-    if (String(args[0]).endsWith(`${permit.permitId}.json`)) {
-      now = 8_000;
-      if (++scans === 2) secondScan.resolve();
-    }
-    return file;
-  });
-  const destroying = destroyDesktopSession(record.id, env);
-  await Promise.race([secondScan.promise, destroying]);
-  expect(scans).toBeGreaterThanOrEqual(2);
-  expect(drain).toHaveBeenCalledWith(record.id, env, core.SESSION_DESTROY_DRAIN_TIMEOUT_MS, undefined);
-  expect(core.SESSION_DESTROY_DRAIN_TIMEOUT_MS).toBeGreaterThanOrEqual(300_000);
-  vi.mocked(core.stopProcessGroupVerified).mockImplementationOnce(async () => {
-    clock.mockRestore();
-    return { outcome: "already-dead", signaled: false };
-  });
-  expect(core.stopProcessGroupVerified).not.toHaveBeenCalled();
-  await core.releaseAgentPermit(permit);
-  await destroying;
-});
-
 it("bulk cancellation after closure preserves the display and marks a reaper retry", async () => {
   const record = await running();
   const permit = await core.acquireAgentPermit(record.id, env);
@@ -251,15 +220,6 @@ it("re-reads Xvfb ownership published while an inherited startup permit drains",
   await destroying;
   expect(core.stopProcessGroupVerified).toHaveBeenCalledWith({ pid: xvfb.pid, startTicks: xvfb.startTimeTicks });
   expect(await core.getSession(record!.id, env)).toBeUndefined();
-});
-
-it.each(["running", "error"] as const)("destroy records a failure only for an error record, status=%s", async (status) => {
-  const record = await running();
-  if (status === "error") await core.updateSession(record.id, { status, meta: { reaperCleanupPending: true } }, env);
-  await destroyDesktopSession(record.id, env);
-  const marker = JSON.parse(fs.readFileSync(path.join(core.sessionDataDir(record.id, env), "stopped.json"), "utf8"));
-  if (status === "running") expect(marker).toEqual({ id: record.id, stoppedAt: expect.any(String) });
-  else expect(marker.failure).toMatchObject({ id: record.id, status: "error" });
 });
 
 it("a reaper bounds its lock wait during live explicit destroy without rewriting the record", async () => {

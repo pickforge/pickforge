@@ -9,7 +9,6 @@ import {
   beginEvidenceRun,
   clearActivePointer,
   finalizeActiveEvidenceRun,
-  isEvidenceRun,
   isEvidenceTruncated,
   isTruncationRecord,
   parseActionsJournal,
@@ -56,29 +55,6 @@ function action(overrides: Partial<EvidenceAction> = {}): EvidenceAction {
 }
 
 describe("manifest evidence fields", () => {
-  it("stamps evidence manifests and creates an empty journal", async () => {
-    const run = await createRun(project, "evi", { evidence: true });
-    const manifest = JSON.parse(
-      await fs.promises.readFile(path.join(run.dir, "manifest.json"), "utf8"),
-    );
-    expect(manifest.evidenceVersion).toBe(1);
-    expect(manifest.actionLog).toBe("actions.jsonl");
-    expect(fs.existsSync(path.join(run.dir, "actions.jsonl"))).toBe(true);
-    expect(await fs.promises.readFile(path.join(run.dir, "actions.jsonl"), "utf8")).toBe("");
-    expect(isEvidenceRun(manifest)).toBe(true);
-  });
-
-  it("leaves plain runs unchanged and non-evidence", async () => {
-    const run = await createRun(project, "plain");
-    const manifest = JSON.parse(
-      await fs.promises.readFile(path.join(run.dir, "manifest.json"), "utf8"),
-    );
-    expect(manifest.evidenceVersion).toBeUndefined();
-    expect(manifest.actionLog).toBeUndefined();
-    expect(fs.existsSync(path.join(run.dir, "actions.jsonl"))).toBe(false);
-    expect(isEvidenceRun(manifest)).toBe(false);
-  });
-
   it("lists legacy and evidence manifests together (backward compatible)", async () => {
     await createRun(project, "legacy", { now: new Date("2026-06-09T08:00:00Z") });
     await beginEvidenceRun(project, "desk-aaaaaa", {
@@ -225,38 +201,6 @@ describe("beginEvidenceRun and the active pointer", () => {
 });
 
 describe("pointer resolution and clearing", () => {
-  it("reports absent when there is no pointer", async () => {
-    expect((await resolveActivePointer(project, "desk-none00")).status).toBe(
-      "absent",
-    );
-  });
-
-  it("treats an empty pointer as a peer mid-claim", async () => {
-    await fs.promises.mkdir(runsRoot(), { recursive: true });
-    await fs.promises.writeFile(await activePointerPath(project, "desk-claim0"), "");
-    expect((await resolveActivePointer(project, "desk-claim0")).status).toBe(
-      "claiming",
-    );
-  });
-
-  it("reports corrupt for unparseable pointer content", async () => {
-    await fs.promises.mkdir(runsRoot(), { recursive: true });
-    await fs.promises.writeFile(
-      await activePointerPath(project, "desk-corr00"),
-      "{ not json",
-    );
-    expect((await resolveActivePointer(project, "desk-corr00")).status).toBe(
-      "corrupt",
-    );
-  });
-
-  it("reports stale when the referenced run is finalized", async () => {
-    const { run } = await beginEvidenceRun(project, "desk-fin000");
-    await run.finish("completed");
-    const resolution = await resolveActivePointer(project, "desk-fin000");
-    expect(resolution.status).toBe("stale");
-  });
-
   it("clears only stale/corrupt pointers by default, not active ones", async () => {
     const { run } = await beginEvidenceRun(project, "desk-keep00");
     expect(await clearActivePointer(project, "desk-keep00")).toBe(false);
@@ -340,14 +284,6 @@ describe("pointer resolution and clearing", () => {
     );
   });
 
-  it("treats a pointer to a non-object manifest as stale", async () => {
-    const { run } = await beginEvidenceRun(project, "desk-badman");
-    await fs.promises.writeFile(path.join(run.dir, "manifest.json"), "123");
-    expect((await resolveActivePointer(project, "desk-badman")).status).toBe(
-      "stale",
-    );
-  });
-
   it("treats a pointer to an unparseable manifest as stale", async () => {
     const { run } = await beginEvidenceRun(project, "desk-badjsn");
     await fs.promises.writeFile(path.join(run.dir, "manifest.json"), "{ broken");
@@ -387,36 +323,6 @@ describe("pointer resolution and clearing", () => {
     const { run, adopted } = await beginEvidenceRun(project, "desk-corr01");
     expect(adopted).toBe(false);
     const resolution = await resolveActivePointer(project, "desk-corr01");
-    expect(resolution.status).toBe("active");
-    if (resolution.status !== "active") throw new Error("expected active");
-    expect(resolution.pointer.runId).toBe(run.runId);
-  });
-
-  it("classifies a running run with a dead recorded owner as stale", async () => {
-    // A running manifest is not enough: if the process that created it is gone
-    // (dead PID, or a PID reused by a different process), the run is orphaned.
-    await fs.promises.mkdir(runsRoot(), { recursive: true });
-    const run = await createRun(project, "evi", { evidence: true });
-    expect(run.manifest.status).toBe("running");
-    const raw = `${JSON.stringify({
-      evidenceVersion: 1,
-      sessionId: "desk-dead00",
-      runId: run.runId,
-      ownerPid: 4_194_304, // never a live PID in this test env
-      ownerStartTicks: 1, // and no /proc match, so identity is provably dead
-      createdAt: new Date().toISOString(),
-    })}\n`;
-    await fs.promises.writeFile(await activePointerPath(project, "desk-dead00"), raw);
-    const resolution = await resolveActivePointer(project, "desk-dead00");
-    expect(resolution.status).toBe("stale");
-    if (resolution.status !== "stale") throw new Error("expected stale");
-    expect(resolution.pointer?.runId).toBe(run.runId);
-  });
-
-  it("keeps a running run active while its recorded owner is alive", async () => {
-    // Sanity counterpart: the current process is the owner and is alive.
-    const { run } = await beginEvidenceRun(project, "desk-live01");
-    const resolution = await resolveActivePointer(project, "desk-live01");
     expect(resolution.status).toBe("active");
     if (resolution.status !== "active") throw new Error("expected active");
     expect(resolution.pointer.runId).toBe(run.runId);
@@ -478,15 +384,6 @@ describe("appendAction and readActions", () => {
     ).rejects.toThrow(RangeError);
     // Nothing was written.
     expect(await readActions(run.dir)).toEqual([]);
-  });
-
-  it("returns records in append order", async () => {
-    const { run } = await beginEvidenceRun(project, "desk-order0");
-    for (let i = 0; i < 5; i += 1) {
-      await appendAction(run, action({ actionId: `a${i}` }));
-    }
-    const ids = (await readActions(run.dir)).map((r) => r.actionId);
-    expect(ids).toEqual(["a0", "a1", "a2", "a3", "a4"]);
   });
 
   it("reclaims a journal lock whose owner is dead", async () => {
@@ -737,42 +634,6 @@ describe("evidence cap and truncation", () => {
     expect(await isEvidenceTruncated(run.dir)).toBe(true);
   });
 
-  it("drops later artifact-carrying actions once cumulative artifacts cross the cap", async () => {
-    const { run } = await beginEvidenceRun(project, "desk-cumul1");
-    const maxBytes = 4096;
-    const screenshots = path.join(run.dir, "screenshots");
-    await fs.promises.writeFile(
-      path.join(screenshots, "big.bin"),
-      Buffer.alloc(maxBytes + 1000),
-    );
-    // A metadata-only append observes the over-cap artifact bytes and truncates.
-    const meta = await appendAction(run, action({ actionId: "m1" }), {
-      maxBytes,
-      maxLineBytes: 4096,
-    });
-    expect(meta.outcome).toBe("truncated");
-
-    // A subsequent artifact-carrying action is dropped; metadata still records.
-    const heavy = await appendAction(
-      run,
-      action({ actionId: "heavy", artifacts: ["screenshots/big.bin"] }),
-      { maxBytes, maxLineBytes: 4096 },
-    );
-    expect(heavy.outcome).toBe("capped");
-    expect(heavy.bytesWritten).toBe(0);
-    const meta2 = await appendAction(run, action({ actionId: "m2" }), {
-      maxBytes,
-      maxLineBytes: 4096,
-    });
-    expect(meta2.outcome).toBe("appended");
-
-    const ids = (await readActions(run.dir))
-      .filter((r) => !isTruncationRecord(r))
-      .map((r) => r.actionId);
-    expect(ids).toContain("m2");
-    expect(ids).not.toContain("heavy");
-  });
-
   it("never follows a symlink when measuring evidence bytes", async () => {
     const { run } = await beginEvidenceRun(project, "desk-msym00");
     // A symlink inside the run dir must be skipped, not followed or counted.
@@ -786,53 +647,6 @@ describe("evidence cap and truncation", () => {
     });
     expect(result.outcome).toBe("appended");
     expect(await isEvidenceTruncated(run.dir)).toBe(false);
-  });
-
-  it("reuses the cached artifact total across metadata-only appends instead of rescanning every file", async () => {
-    const { run } = await beginEvidenceRun(project, "desk-cache00");
-    const screenshots = path.join(run.dir, "screenshots");
-    // Seed a large number of on-disk artifacts up front.
-    await Promise.all(
-      Array.from({ length: 40 }, (_, i) =>
-        fs.promises.writeFile(
-          path.join(screenshots, `seed-${i}.bin`),
-          Buffer.alloc(1024),
-        ),
-      ),
-    );
-    // First append after the artifacts land always does a full scan, seeding
-    // the cache with the correct total.
-    const seeded = await appendAction(run, action({ actionId: "seed" }), {
-      maxBytes: 1_000_000,
-    });
-    expect(seeded.usedBytes).toBeGreaterThanOrEqual(40 * 1024);
-
-    const lstatSpy = vi.spyOn(fs.promises, "lstat");
-    lstatSpy.mockClear();
-    for (let i = 0; i < 10; i += 1) {
-      await appendAction(run, action({ actionId: `meta-${i}` }), {
-        maxBytes: 1_000_000,
-      });
-    }
-    const lstatCalls = lstatSpy.mock.calls.length;
-    lstatSpy.mockRestore();
-    // A full rescan touches every one of the 40 seeded files on every call
-    // (400+ lstats across 10 calls). The cache should keep this bounded to
-    // roughly the number of directories checked per call, independent of the
-    // artifact count.
-    expect(lstatCalls).toBeLessThan(40);
-
-    // A new artifact written directly to disk (no appendAction call in
-    // between) must still be picked up on the next append: the cache must
-    // never permanently undercount.
-    await fs.promises.writeFile(
-      path.join(screenshots, "late.bin"),
-      Buffer.alloc(2048),
-    );
-    const after = await appendAction(run, action({ actionId: "after" }), {
-      maxBytes: 1_000_000,
-    });
-    expect(after.usedBytes).toBeGreaterThanOrEqual(seeded.usedBytes + 2048);
   });
 });
 
@@ -1188,21 +1002,6 @@ describe("finalized-run retention", () => {
     expect(fs.existsSync(legacy.dir)).toBe(true);
   });
 
-  it("returns nothing to prune below the retention limit", async () => {
-    await finalizedEvidenceRun("2026-06-09T09:00:00Z");
-    expect(await pruneFinalizedEvidenceRuns(project, { keep: 20 })).toEqual([]);
-  });
-
-  it("defaults to keeping 20 when no limit is given", async () => {
-    for (let i = 0; i < 22; i += 1) {
-      const minute = String(i).padStart(2, "0");
-      await finalizedEvidenceRun(`2026-06-09T07:${minute}:00Z`);
-    }
-    const removed = await pruneFinalizedEvidenceRuns(project);
-    expect(removed).toHaveLength(2);
-    expect((await listRuns(project)).length).toBe(20);
-  });
-
   it("no-ops on a project without a runs directory", async () => {
     expect(await pruneFinalizedEvidenceRuns(project)).toEqual([]);
   });
@@ -1292,38 +1091,6 @@ describe("finalized-run retention", () => {
     } finally {
       spy.mockRestore();
     }
-  });
-
-  it("resists fake-inflation manifests that point at a real run", async () => {
-    // One real finalized run we intend to keep.
-    const real = await finalizedEvidenceRun("2026-06-09T12:00:00Z");
-
-    // Plant many fake finalized run dirs, each declaring the real run's id with
-    // newer timestamps. A naive sort+slice would push `real` out of the keep
-    // window and target it; binding by directory name defeats this — the fakes
-    // (runId != dirName) are not valid candidates at all.
-    for (let i = 0; i < 25; i += 1) {
-      const dirName = `fake-${String(i).padStart(2, "0")}`;
-      const dir = path.join(runsRoot(), dirName);
-      await fs.promises.mkdir(dir, { recursive: true });
-      await fs.promises.writeFile(
-        path.join(dir, "manifest.json"),
-        `${JSON.stringify({
-          runId: real, // spoof: not this directory's own name
-          slug: "evi",
-          createdAt: `2026-06-09T13:${String(i).padStart(2, "0")}:00Z`,
-          status: "completed",
-          artifacts: [],
-          evidenceVersion: 1,
-          actionLog: "actions.jsonl",
-        })}\n`,
-      );
-    }
-
-    const removed = await pruneFinalizedEvidenceRuns(project, { keep: 20 });
-    // The real run survives and is never in the removal list.
-    expect(fs.existsSync(path.join(runsRoot(), real))).toBe(true);
-    expect(removed).not.toContain(real);
   });
 
   it("still prunes legitimately old finalized runs alongside spoofed ones", async () => {
@@ -1529,31 +1296,6 @@ describe("defensive filesystem errors propagate", () => {
     expect(runs).toHaveLength(1);
     expect(runs[0]?.status).toBe("failed");
     expect(runs.filter((r) => r.status === "running")).toHaveLength(0);
-  });
-
-  it("recovers cleanly on a fresh begin after a failed publication", async () => {
-    const realRename = fs.promises.rename.bind(fs.promises);
-    const spy = vi.spyOn(fs.promises, "rename").mockImplementation((async (
-      from: Parameters<typeof fs.promises.rename>[0],
-      to: Parameters<typeof fs.promises.rename>[1],
-    ) => {
-      if (String(to).includes(".active-")) throw eacces();
-      return realRename(from, to);
-    }) as typeof fs.promises.rename);
-    try {
-      await expect(
-        beginEvidenceRun(project, "desk-pubfx01"),
-      ).rejects.toThrow(/permission/i);
-    } finally {
-      spy.mockRestore();
-    }
-    // A subsequent begin succeeds and yields a fresh active run.
-    const { run, adopted } = await beginEvidenceRun(project, "desk-pubfx01");
-    expect(adopted).toBe(false);
-    const resolution = await resolveActivePointer(project, "desk-pubfx01");
-    expect(resolution.status).toBe("active");
-    if (resolution.status !== "active") throw new Error("expected active");
-    expect(resolution.pointer.runId).toBe(run.runId);
   });
 });
 

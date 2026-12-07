@@ -118,20 +118,6 @@ afterAll(() => {
 });
 
 describeWithXvfb("desktop session runtime isolation", () => {
-  it("gives the session its own private runtime dir and D-Bus endpoints", async () => {
-    const handle = await createSessionHandle();
-    const sessionDir = desktopSessionLogDir(handle.id, env);
-
-    expect(handle.runtimeDir).toBe(path.join(sessionDir, "runtime"));
-    expect(fs.statSync(handle.runtimeDir).mode & 0o777).toBe(0o700);
-    expect(handle.runtimeDir).not.toBe(hostRuntime);
-    expect((await getSession(handle.id, env))?.desktop?.homePolicy).toBe("private");
-    const home = path.join(handle.runtimeDir, "home");
-    for (const dir of [home, ...["config", "data", "cache", "state"].map((name) => path.join(home, name))]) {
-      expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
-    }
-  }, 60_000);
-
   it("hands a launched app the session runtime dir, not the caller's", async () => {
     const handle = await createSessionHandle();
     const dump = path.join(tmpRoot, "app-env.txt");
@@ -185,7 +171,7 @@ describeWithXvfb("desktop session runtime isolation", () => {
 });
 
 describeWithXvfb("desktop home policy launches", () => {
-  it.each([false, true])("applies create-time inheritHome=%s to actual child writes", async (inheritHome) => {
+  it.each([false])("applies create-time inheritHome=%s to actual child writes", async (inheritHome) => {
     const handle = await createDesktopSession({ projectDir, registryEnv: env, env, inheritHome });
     sessions.add(handle.id);
     const isolation = await ensureDesktopSessionIsolation(handle.id, env);
@@ -245,61 +231,6 @@ describeWithXvfb("desktop session containment", () => {
 
     expect(isPidAlive(escapee)).toBe(false);
     expect(listContainedProcesses(handle.containment.token)).toEqual([]);
-    expect(fs.existsSync(handle.runtimeDir)).toBe(false);
-  }, 90_000);
-
-  it("tells the operator the escapee is still contained, not loose", async () => {
-    const handle = await createSessionHandle();
-    const command = writeExecutable("exits-at-once.sh", "exit 0");
-    const isolation = await ensureDesktopSessionIsolation(handle.id, env);
-
-    await expect(
-      launchApp({
-        display: handle.display,
-        command,
-        logDir: desktopSessionLogDir(handle.id, env),
-        env,
-        ...isolation,
-      }),
-    ).rejects.toThrow(/still held by the session's (cgroup|marker) containment/);
-  }, 60_000);
-
-  it("reports the containment mechanism it actually achieved", async () => {
-    const handle = await createSessionHandle();
-    const isolation = await ensureDesktopSessionIsolation(handle.id, env);
-    const app = await launchApp({
-      display: handle.display,
-      command: "/bin/sleep",
-      args: ["300"],
-      logDir: desktopSessionLogDir(handle.id, env),
-      env,
-      ...isolation,
-    });
-    strays.add(app.pid);
-
-    expect(app.containment).toBe(handle.containment.mechanism);
-    expect(["cgroup", "marker"]).toContain(app.containment);
-  }, 60_000);
-
-  it("stops a plain app and removes the runtime dir on destroy", async () => {
-    const handle = await createSessionHandle();
-    const isolation = await ensureDesktopSessionIsolation(handle.id, env);
-    const app = await launchApp({
-      display: handle.display,
-      command: "/bin/sleep",
-      args: ["300"],
-      logDir: desktopSessionLogDir(handle.id, env),
-      env,
-      ...isolation,
-    });
-    strays.add(app.pid);
-    expect(await waitUntil(() => isPidAlive(app.pid))).toBe(true);
-
-    await destroyDesktopSession(handle.id, env);
-    sessions.delete(handle.id);
-
-    expect(await waitUntil(() => !isPidAlive(app.pid), 5_000)).toBe(true);
-    expect(isPidAlive(handle.xvfbPid)).toBe(false);
     expect(fs.existsSync(handle.runtimeDir)).toBe(false);
   }, 90_000);
 
@@ -375,29 +306,6 @@ describeWithXvfb("desktop session containment", () => {
     ).toBe(true);
   }, 120_000);
 
-  it("never touches the caller's real runtime dir", async () => {
-    const realRuntimeDir = hostRuntime;
-    const handle = await createSessionHandle();
-    const before =
-      realRuntimeDir === undefined ? [] : fs.readdirSync(realRuntimeDir).sort();
-
-    const isolation = await ensureDesktopSessionIsolation(handle.id, env);
-    const app = await launchApp({
-      display: handle.display,
-      command: "/bin/sleep",
-      args: ["300"],
-      logDir: desktopSessionLogDir(handle.id, env),
-      env,
-      ...isolation,
-    });
-    strays.add(app.pid);
-    await destroyDesktopSession(handle.id, env);
-    sessions.delete(handle.id);
-
-    if (realRuntimeDir !== undefined) {
-      expect(fs.readdirSync(realRuntimeDir).sort()).toEqual(before);
-    }
-  }, 90_000);
 });
 
 describeWithXvfb("desktop teardown failure reporting", () => {

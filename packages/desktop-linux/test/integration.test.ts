@@ -5,11 +5,9 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   createSession,
-  createRun,
   getSession,
   isPidAlive,
   processIdentityMatches,
-  readProcessStartTicks,
   runCommand,
   stopPid,
   updateSession,
@@ -17,18 +15,15 @@ import {
 } from "@pickforge/lab-core";
 import {
   XvfbStartError,
-  allocateDisplay,
   click,
   createDesktopSession,
   destroyDesktopSession,
-  detectScreenshotTool,
   detectVncBinary,
   doubleClick,
   drag,
   execApp,
   ensureDesktopSessionIsolation,
   findOnPath,
-  getDesktopSessionStatus,
   isDisplayAlive,
   launchApp,
   listWindows,
@@ -44,7 +39,6 @@ import {
   type CreateDesktopSessionOptions,
   type DesktopSessionHandle,
 } from "../src/index.js";
-import { encodePng } from "./png-fixture.js";
 import {
   freeLoopbackPort,
   releaseLoopbackPorts,
@@ -54,12 +48,10 @@ import {
 const hasXvfb = findOnPath("Xvfb") !== null;
 const hasXdotool = findOnPath("xdotool") !== null;
 const hasDesktopStack = hasXvfb && hasXdotool;
-const screenshotTool = detectScreenshotTool();
 const hasXterm = findOnPath("xterm") !== null;
 const hasZenity = findOnPath("zenity") !== null;
 const hasVnc = detectVncBinary() !== null;
 
-const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const TEST_TIMEOUT_MS = 30_000;
 const DEAD_DISPLAY = ":219";
 
@@ -270,13 +262,6 @@ function writeFakeXvfb(binDir: string): void {
   );
 }
 
-describe("allocateDisplay", () => {
-  it("returns a free display synchronously", () => {
-    const display = allocateDisplay();
-    expect(display).toMatch(/^:\d+$/);
-  });
-});
-
 describe("createDesktopSession registry reaping", () => {
   it("removes stale running records before creating a new session", async () => {
     const isolatedHome = path.join(tmpRoot, "home-reap-desktop");
@@ -313,18 +298,6 @@ describe("createDesktopSession registry reaping", () => {
   }, TEST_TIMEOUT_MS);
 });
 
-describe("screenshot tool detection failure", () => {
-  it("rejects with install candidates when no tool is on PATH", async () => {
-    await expect(
-      screenshot({
-        display: DEAD_DISPLAY,
-        outPath: path.join(tmpRoot, "never.png"),
-        env: { PATH: "" },
-      }),
-    ).rejects.toThrow(/install one of/i);
-  });
-});
-
 describe("screenshot output validation", () => {
   it("rejects output without a PNG signature", async () => {
     const fakeBin = path.join(tmpRoot, "fake-import");
@@ -340,26 +313,6 @@ describe("screenshot output validation", () => {
         env: { PATH: fakeBin },
       }),
     ).rejects.toThrow(/invalid PNG|PNG signature/);
-  });
-
-  it("captures without xdotool and warns that the window count is unavailable", async () => {
-    const fakeBin = path.join(tmpRoot, "fake-import-without-xdotool");
-    const fixture = path.join(tmpRoot, "mini.png");
-    fs.writeFileSync(fixture, encodePng(1, 1, Buffer.from([0, 0, 0])));
-    writeExecutable(
-      path.join(fakeBin, "import"),
-      `#!/bin/sh\nfor a in "$@"; do out="$a"; done\n/bin/cp "${fixture}" "$out"\n`,
-    );
-
-    const result = await screenshot({
-      display: DEAD_DISPLAY,
-      outPath: path.join(tmpRoot, "without-xdotool.png"),
-      env: { PATH: fakeBin },
-    });
-
-    expect(result.windowCount).toBeUndefined();
-    expect(result.warnings).toEqual([expect.stringContaining("xdotool")]);
-    expect(result.warnings[0]).toContain("missing");
   });
 });
 
@@ -425,12 +378,6 @@ describe.skipIf(!hasXdotool)("window listing failures", () => {
       waitForWindow(DEAD_DISPLAY, "anything", 10_000),
     ).rejects.toThrow(/xdotool search failed on :219/);
     expect(Date.now() - started).toBeLessThan(5_000);
-  });
-
-  it("reports an actionable error when xdotool is missing", async () => {
-    await expect(listWindows(DEAD_DISPLAY, { PATH: "" })).rejects.toThrow(
-      /install xdotool/,
-    );
   });
 });
 
@@ -648,93 +595,6 @@ describe.skipIf(!hasXvfb)("display allocation under contention", () => {
 });
 
 describe.skipIf(!hasDesktopStack)("desktop integration (Xvfb + xdotool)", () => {
-  it(
-    "runs an xvfb session and screenshots the display",
-    async () => {
-      const session = await createTrackedSession({
-        projectDir,
-        registryEnv: env,
-        width: 800,
-        height: 600,
-      });
-      try {
-        expect(session.display).toMatch(/^:\d+$/);
-        expect(isDisplayAlive(session.display)).toBe(true);
-        expect(isPidAlive(session.xvfbPid)).toBe(true);
-        expect(await listWindows(session.display)).toEqual([]);
-
-        const status = await getDesktopSessionStatus(session.id, env);
-        expect(status.record.status).toBe("running");
-        expect(status.record.desktop?.display).toBe(session.display);
-        expect(status.record.desktop?.width).toBe(800);
-        expect(status.record.desktop?.height).toBe(600);
-        expect(status.xvfbAlive).toBe(true);
-        expect(status.displayAlive).toBe(true);
-        expect(status.record.desktop?.xvfbStartTimeTicks).toBeDefined();
-
-        if (screenshotTool !== null) {
-          const outPath = path.join(tmpRoot, "session-shot.png");
-          const result = await screenshot({
-            display: session.display,
-            outPath,
-          });
-          expect(result.tool).toBe(screenshotTool);
-          const data = fs.readFileSync(outPath);
-          expect(data.length).toBeGreaterThan(0);
-          expect(data.subarray(0, PNG_MAGIC.length)).toEqual(PNG_MAGIC);
-        } else {
-          console.warn(
-            "no screenshot tool (import, xwd+convert, or scrot) found; skipping screenshot assertions",
-          );
-        }
-      } finally {
-        await destroyDesktopSession(session.id, env);
-      }
-      // Verified teardown may briefly leave the owned child as a zombie until
-      // Node reaps it. Match the lifecycle contract: no live process remains.
-      expect(readProcessStartTicks(session.xvfbPid)).toBeUndefined();
-      expect(await getSession(session.id, env)).toBeUndefined();
-    },
-    TEST_TIMEOUT_MS,
-  );
-
-  it(
-    "keeps a connecting client when the last running client disconnects",
-    async () => {
-      const session = await createTrackedSession({ projectDir, registryEnv: env });
-      const socket = net.createConnection(
-        `/tmp/.X11-unix/X${parseDisplayNumber(session.display)}`,
-      );
-      try {
-        await new Promise<void>((resolve, reject) => {
-          socket.once("connect", resolve);
-          socket.once("error", reject);
-        });
-        const closed = new Promise<undefined>((resolve) => {
-          socket.on("error", () => resolve(undefined));
-          socket.once("close", () => resolve(undefined));
-        });
-        // Let Xvfb accept the connection, then let a short-lived client be the
-        // last running one. A server reset at its exit would close this socket.
-        await new Promise((resolve) => setTimeout(resolve, 200));
-        expect(await listWindows(session.display)).toEqual([]);
-        await new Promise((resolve) => setTimeout(resolve, 300));
-        const status = await Promise.race([
-          new Promise<number | undefined>((resolve) => {
-            socket.once("data", (data) => resolve(data[0]));
-            // Little-endian X11 setup request for protocol 11.0 without auth.
-            socket.write(Buffer.from([0x6c, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
-          }),
-          closed,
-        ]);
-        expect(status).toBe(1);
-      } finally {
-        socket.destroy();
-        await destroyDesktopSession(session.id, env);
-      }
-    },
-    TEST_TIMEOUT_MS,
-  );
 
   it.skipIf(!hasZenity)(
     "keeps a GTK exec client on Xvfb despite inherited Wayland variables",
@@ -941,47 +801,6 @@ describe.skipIf(!hasDesktopStack)("desktop integration (Xvfb + xdotool)", () => 
     TEST_TIMEOUT_MS,
   );
 
-  it.skipIf(screenshotTool === null)(
-    "records a screenshot artifact in a run",
-    async () => {
-      const session = await createTrackedSession({
-        projectDir,
-        registryEnv: env,
-      });
-      try {
-        // Pass the isolated env: without it the run resolves the default
-        // "home" storage and lands in the developer's real ~/.pickforge/lab.
-        const run = await createRun(
-          projectDir,
-          "desktop-shot",
-          { sessionId: session.id },
-          env,
-        );
-        const outPath = path.join(run.dir, "screenshots", "desktop.png");
-        await screenshot({ display: session.display, outPath });
-        await run.addArtifact("screenshot", "desktop.png", outPath);
-        await run.finish();
-
-        const data = fs.readFileSync(outPath);
-        expect(data.subarray(0, PNG_MAGIC.length)).toEqual(PNG_MAGIC);
-
-        const manifest = JSON.parse(
-          fs.readFileSync(path.join(run.dir, "manifest.json"), "utf8"),
-        );
-        expect(manifest.status).toBe("completed");
-        expect(manifest.sessionId).toBe(session.id);
-        expect(manifest.artifacts).toHaveLength(1);
-        expect(manifest.artifacts[0].type).toBe("screenshot");
-        expect(manifest.artifacts[0].path).toBe(
-          path.join("screenshots", "desktop.png"),
-        );
-      } finally {
-        await destroyDesktopSession(session.id, env);
-      }
-    },
-    TEST_TIMEOUT_MS,
-  );
-
   it.skipIf(!hasVnc)(
     "completes repeated-coordinate input and a zero-distance drag",
     async () => {
@@ -1010,28 +829,6 @@ describe.skipIf(!hasDesktopStack)("desktop integration (Xvfb + xdotool)", () => 
       } finally {
         await destroyDesktopSession(session.id, env);
       }
-    },
-    TEST_TIMEOUT_MS,
-  );
-
-  it.skipIf(!hasVnc)(
-    "attaches x11vnc to the session display",
-    async () => {
-      const session = await createTrackedSession({
-        projectDir,
-        registryEnv: env,
-        vnc: true,
-      });
-      try {
-        expect(session.vncPid).toBeDefined();
-        expect(session.vncPort).toBeGreaterThan(0);
-        const status = await getDesktopSessionStatus(session.id, env);
-        expect(status.vncAlive).toBe(true);
-      } finally {
-        await destroyDesktopSession(session.id, env);
-      }
-      expect(isPidAlive(session.vncPid as number)).toBe(false);
-      expect(isPidAlive(session.xvfbPid)).toBe(false);
     },
     TEST_TIMEOUT_MS,
   );

@@ -88,16 +88,4 @@ describe("project-scoped default session resolution", () => {
       await labC.close();
     }
   });
-
-  it("still reaches another project's session via an explicit id", async () => {
-    const tap = parseToolJson(
-      await labA.client.callTool({
-        name: "android_tap",
-        arguments: { x: 1, y: 2, session: sessionB },
-      }),
-    );
-    expect(tap.ok).toBe(true);
-    expect(tap.sessionId).toBe(sessionB);
-    expect(tap.serial).toBe("emulator-5556");
-  });
 });

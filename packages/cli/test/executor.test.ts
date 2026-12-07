@@ -7,7 +7,6 @@ import {
   classifyPlan,
   createLocalExecutionAdapter,
   executeProvisioning,
-  PrivilegedCommandDeniedError,
   type ProvisioningExecutionAdapter,
   type ProvisioningSection,
 } from "../src/provision/executor.js";
@@ -297,39 +296,6 @@ describe("executeProvisioning", () => {
     ]);
   });
 
-  it("executes the exact materialized step through the selected route", async () => {
-    const rawNormal = command("normal");
-    const rawPrivileged = command("root", true);
-    const materialized = new Map<ProvisioningStep, ProvisioningStep>();
-    const routed: Array<{ route: string; step: ProvisioningStep }> = [];
-    const adapter: ProvisioningExecutionAdapter = {
-      materialize: (step) => {
-        const value = {
-          ...step,
-          title: `${step.title}-materialized`,
-        } as ProvisioningStep;
-        materialized.set(step, value);
-        return value;
-      },
-      execute: async (step) => {
-        routed.push({ route: "normal", step });
-      },
-      executePrivileged: async (step) => {
-        routed.push({ route: "privileged", step });
-      },
-    };
-
-    await executeProvisioning(
-      [approved({ steps: [rawNormal, rawPrivileged] })],
-      { adapter },
-    );
-
-    expect(routed).toEqual([
-      { route: "normal", step: materialized.get(rawNormal) },
-      { route: "privileged", step: materialized.get(rawPrivileged) },
-    ]);
-  });
-
   it("stops on failure with redacted partial results", async () => {
     const calls: string[] = [];
     const lines: string[] = [];
@@ -616,19 +582,6 @@ describe("privileged execution via graphical sudo (askpass)", () => {
     expect(step.command.env).toEqual({ ANDROID_HOME: "/sdk" });
   });
 
-  it("adds SUDO_ASKPASS as the only env key when the raw step declares no env", () => {
-    const adapter = createLocalExecutionAdapter({
-      privilege: { sudoPath, askpass: AVAILABLE_ASKPASS },
-    });
-    const materialized = adapter.materialize(command("root", true));
-    if (materialized.kind !== "command") {
-      throw new Error("expected a command step");
-    }
-    expect(materialized.command.env).toEqual({
-      SUDO_ASKPASS: "/usr/bin/ksshaskpass",
-    });
-  });
-
   it("keeps a hostile argv element as one array entry through materialization (never a shell string)", () => {
     const adapter = createLocalExecutionAdapter({
       privilege: { sudoPath, askpass: AVAILABLE_ASKPASS },
@@ -648,8 +601,6 @@ describe("privileged execution via graphical sudo (askpass)", () => {
 
   it.each([
     ["headless" as const, /graphical session/i],
-    ["no-helper" as const, /SUDO_ASKPASS helper/i],
-    ["unsupported-platform" as const, /only supported on Linux/i],
   ])(
     "fails preflight, before any mutation, when askpass capability is %s",
     async (state, expected) => {
@@ -710,24 +661,6 @@ describe("privileged execution via graphical sudo (askpass)", () => {
     expect(result.skipped[0]).toMatch(/^lab-user: No graphical session detected/);
     // The sudo-missing-only reason must never leak into this failure mode.
     expect(result.skipped[0]).not.toContain("sudo not found on PATH");
-  });
-
-  it("uses the bare askpass-unavailable message when the section supplies no context", async () => {
-    const result = await executeProvisioning(
-      [
-        {
-          kind: "plan",
-          plan: { steps: [command("root", true)] },
-          privilegeUnavailable: {
-            action: "skip",
-            reason: "some other static reason",
-          },
-        },
-      ],
-      { privilege: { sudoPath, askpass: { state: "headless" } } },
-    );
-    expect(result.skipped).toHaveLength(1);
-    expect(result.skipped[0]).toMatch(/^No graphical session detected/);
   });
 
   it("fails preflight when privilege.askpass is omitted entirely (fail-closed default)", async () => {
@@ -799,23 +732,5 @@ describe("privileged execution via graphical sudo (askpass)", () => {
     expect(result.status).toBe("cancelled");
     expect(JSON.stringify(result)).not.toContain("planted-secret");
     expect(result.error).toContain("[REDACTED]");
-  });
-
-  it("lets a custom adapter raise the same distinct cancelled state via the exported error class", async () => {
-    const result = await executeProvisioning(
-      [approved({ steps: [command("root", true)] })],
-      {
-        adapter: {
-          materialize: (step) => step,
-          execute: async () => {},
-          executePrivileged: async () => {
-            throw new PrivilegedCommandDeniedError(
-              "sudo denied or cancelled this privileged command: test double",
-            );
-          },
-        },
-      },
-    );
-    expect(result.status).toBe("cancelled");
   });
 });

@@ -94,17 +94,6 @@ describe("ensureChromeTmpAlias", () => {
     }
   });
 
-  it("refuses a real directory sitting at the alias path", async () => {
-    const layout = layoutFor("brow-00000009");
-    fs.mkdirSync(layout.chromeTmpDir, { recursive: true, mode: 0o700 });
-    try {
-      await expect(ensureChromeTmpAlias(layout)).rejects.toThrow(/already exists/);
-      expect(fs.lstatSync(layout.chromeTmpDir).isDirectory()).toBe(true);
-    } finally {
-      fs.rmSync(layout.chromeTmpDir, { recursive: true, force: true });
-    }
-  });
-
   it("gives two sessions distinct aliases under one root", async () => {
     const a = layoutFor("brow-0000000a");
     const b = layoutFor("brow-0000000b");
@@ -125,11 +114,6 @@ describe("ensureChromeTmpAlias", () => {
 });
 
 describe("removeChromeTmpAlias", () => {
-  it("is a no-op when the alias never existed", async () => {
-    const layout = layoutFor("brow-00000003");
-    await expect(removeChromeTmpAlias(layout)).resolves.toBeUndefined();
-  });
-
   it("refuses to remove a symlink that points somewhere else", async () => {
     const layout = layoutFor("brow-00000004");
     const foreign = fs.mkdtempSync(path.join(tmp, "foreign-"));

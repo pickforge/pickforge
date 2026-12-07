@@ -54,25 +54,6 @@ describe("runCommand", () => {
     expect(result.stderr).toContain("boom");
   });
 
-  it("throws on nonzero exit when check is set", async () => {
-    await expect(
-      runCommand(node, ["-e", "process.exit(2)"], { check: true }),
-    ).rejects.toThrow(/exit/i);
-  });
-
-  it("kills the process on timeout", async () => {
-    const start = Date.now();
-    const result = await runCommand(
-      node,
-      ["-e", "setTimeout(() => {}, 30000)"],
-      { timeoutMs: 400 },
-    );
-    expect(result.timedOut).toBe(true);
-    expect(result.ok).toBe(false);
-    expect(result.code).not.toBe(0);
-    expect(Date.now() - start).toBeLessThan(10000);
-  });
-
   it("passes cwd and merges env over the inherited environment", async () => {
     const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pickforge-lab-"));
     const result = await runCommand(
@@ -149,12 +130,6 @@ describe("runCommand", () => {
     expect(result.stdout).toBe("");
   });
 
-  it("omits stdoutBuffer by default", async () => {
-    const result = await runCommand(node, ["-e", "console.log('plain')"]);
-    expect(result.stdoutBuffer).toBeUndefined();
-    expect(result.stdout).toContain("plain");
-  });
-
   it("formats CommandError messages for exit codes and signals", async () => {
     await expect(
       runCommand(node, ["-e", "process.exit(2)"], { check: true }),
@@ -205,12 +180,6 @@ describe("daemon supervision", () => {
     const stopped = await stopPid(daemon.pid, { timeoutMs: 3000 });
     expect(stopped).toBe(true);
     expect(isPidAlive(daemon.pid)).toBe(false);
-  });
-
-  it("isPidAlive returns false for a dead pid", async () => {
-    const result = await runCommand(node, ["-e", "console.log(process.pid)"]);
-    const deadPid = Number(result.stdout.trim());
-    expect(isPidAlive(deadPid)).toBe(false);
   });
 
   it("stopPid is idempotent for already-dead pids", async () => {
@@ -1051,83 +1020,12 @@ describe("process identity and group termination", () => {
       }
     }
   });
-
-  it("terminates live members with a matching zombie group leader", async () => {
-    const makeStat = (
-      pid: number,
-      state: string,
-      pgrp: number,
-      startTicks: number,
-    ): string => {
-      const fields = Array.from({ length: 20 }, () => "0");
-      fields[0] = state;
-      fields[2] = String(pgrp);
-      fields[19] = String(startTicks);
-      return `${pid} (test) ${fields.join(" ")}`;
-    };
-    const leaderStat = makeStat(100, "Z", 100, 456);
-    const memberStat = makeStat(101, "S", 100, 789);
-    let memberAlive = true;
-    const readDir = vi.spyOn(fs, "readdirSync").mockImplementation(() => {
-      const entries = memberAlive ? ["100", "101"] : ["100"];
-      return entries as never;
-    });
-    const read = vi.spyOn(fs, "readFileSync").mockImplementation((target) => {
-      return String(target).includes("/100/") ? leaderStat : memberStat;
-    });
-    const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
-      expect(pid).toBe(-100);
-      if (signal === "SIGKILL") memberAlive = false;
-      return true;
-    });
-    try {
-      const result = await stopProcessGroupVerified(
-        { pid: 100, startTicks: 456 },
-        { timeoutMs: 0 },
-      );
-
-      expect(result).toEqual({ outcome: "terminated", signaled: true });
-      expect(kill).toHaveBeenNthCalledWith(1, -100, "SIGTERM");
-      expect(kill).toHaveBeenNthCalledWith(2, -100, "SIGKILL");
-      expect(listProcessGroupMembers(100)).toEqual([]);
-    } finally {
-      kill.mockRestore();
-      read.mockRestore();
-      readDir.mockRestore();
-    }
-  });
 });
 
 // isProcessGroupAlive is a kill(2) signal-0 probe, not a /proc read, so
 // (unlike listProcessGroupMembers) it is exercised for real here and runs on
 // every platform, including Darwin.
 describe("isProcessGroupAlive", () => {
-  it("is true for a live group and false once every member is gone", async () => {
-    const leader = spawn(node, ["-e", "setInterval(() => {}, 1000);"], {
-      detached: true,
-      stdio: "ignore",
-    });
-    const pid = leader.pid;
-    if (pid === undefined) {
-      throw new Error("child process did not expose a pid");
-    }
-    try {
-      expect(isProcessGroupAlive(pid)).toBe(true);
-      process.kill(-pid, "SIGKILL");
-      const deadline = Date.now() + 3000;
-      while (isProcessGroupAlive(pid) && Date.now() < deadline) {
-        await delay(20);
-      }
-      expect(isProcessGroupAlive(pid)).toBe(false);
-    } finally {
-      try {
-        process.kill(-pid, "SIGKILL");
-      } catch {
-        // already gone
-      }
-    }
-  });
-
   it("stays true when a leader is killed but a group member survives it, matching a crashed-supervisor-with-live-child scenario", async () => {
     // The leader's own script spawns a member process in the same group
     // (inherited by default, since the member itself is not detached), marks

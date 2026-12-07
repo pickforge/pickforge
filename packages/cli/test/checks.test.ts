@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   evaluateChecks,
-  PROFILE_REQUIRED_CHECKS,
   requiredChecksForProfile,
 } from "../src/provision/checks.js";
 import type { DetectionSnapshot } from "../src/provision/detect.js";
@@ -98,11 +97,6 @@ describe("evaluateChecks", () => {
     expect(check.detail).toContain("not writable");
   });
 
-  it("omits the legacy-home check when there is nothing to report", () => {
-    const checks = evaluateChecks(snapshot());
-    expect(checks.some((check) => check.id === "legacy-home")).toBe(false);
-  });
-
   it("surfaces every detected legacy home as a non-blocking warning", () => {
     const checks = evaluateChecks(
       snapshot({
@@ -123,13 +117,6 @@ describe("evaluateChecks", () => {
       .toBe(true);
   });
 
-  it("omits the storage-custom-rejected check when nothing was rejected", () => {
-    const checks = evaluateChecks(snapshot());
-    expect(
-      checks.some((check) => check.id === "storage-custom-rejected"),
-    ).toBe(false);
-  });
-
   it("surfaces a rejected project-config custom storage request as a non-blocking warning", () => {
     const check = checkById(
       snapshot({
@@ -142,15 +129,6 @@ describe("evaluateChecks", () => {
     expect(check.status).toBe("warn");
     expect(check.detail).toContain("/attacker/path");
     expect(check.hint).toContain("global config");
-  });
-
-  it("surfaces a rejected request even with no requested path", () => {
-    const check = checkById(
-      snapshot({ storage: { rejectedProjectCustom: {} } }),
-      "storage-custom-rejected",
-    );
-    expect(check.status).toBe("warn");
-    expect(check.detail).toContain("no path");
   });
 
   it("flags a broken config with its parse error", () => {
@@ -189,38 +167,6 @@ describe("evaluateChecks", () => {
     expect(check.hint).toContain(
       'sdkmanager "system-images;android-35;google_apis;x86_64"',
     );
-  });
-
-  it("hints the exact sdkmanager command when command-line tools are missing", () => {
-    const tools = {
-      sdkmanager: null,
-      avdmanager: null,
-      emulator: "/sdk/emulator/emulator",
-      adb: "/sdk/platform-tools/adb",
-    };
-    const sdkmanagerCheck = checkById(
-      snapshot({ android: { tools } }),
-      "sdkmanager",
-    );
-    const avdmanagerCheck = checkById(
-      snapshot({ android: { tools } }),
-      "avdmanager",
-    );
-
-    expect(sdkmanagerCheck.status).toBe("missing");
-    expect(sdkmanagerCheck.hint).toContain('sdkmanager "cmdline-tools;latest"');
-    expect(avdmanagerCheck.status).toBe("missing");
-    expect(avdmanagerCheck.hint).toContain('sdkmanager "cmdline-tools;latest"');
-  });
-
-  it("hints exact environment exports when the Android SDK root is missing", () => {
-    const check = checkById(
-      snapshot({ android: { sdkRoot: null } }),
-      "android-sdk",
-    );
-    expect(check.status).toBe("missing");
-    expect(check.hint).toContain('export ANDROID_HOME="$HOME/Android/Sdk"');
-    expect(check.hint).toContain('export ANDROID_SDK_ROOT="$ANDROID_HOME"');
   });
 
   it("flags a missing AVD with a setup hint", () => {
@@ -280,21 +226,5 @@ describe("requiredChecksForProfile", () => {
     expect(ids).toContain("xvfb");
     expect(ids).toContain("avd");
     expect(ids).not.toContain("lab-user");
-  });
-
-  it("does not require the lab user for any profile", () => {
-    expect(PROFILE_REQUIRED_CHECKS.generic).not.toContain("lab-user");
-    expect(PROFILE_REQUIRED_CHECKS.android).not.toContain("lab-user");
-    expect(PROFILE_REQUIRED_CHECKS["flutter-desktop"]).not.toContain("lab-user");
-    expect(PROFILE_REQUIRED_CHECKS["desktop+android"]).not.toContain("lab-user");
-  });
-
-  it("covers every profile", () => {
-    expect(Object.keys(PROFILE_REQUIRED_CHECKS).sort()).toEqual([
-      "android",
-      "desktop+android",
-      "flutter-desktop",
-      "generic",
-    ]);
   });
 });

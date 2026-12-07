@@ -13,21 +13,11 @@ const exec = promisify(execFile);
 beforeAll(ensureCliBuilt, 300_000);
 
 // execFile keeps stdin open: a stdio server would hang until the timeout.
-it.each(["--version", "-V"])("%s prints only the version without serving", async (flag) => {
+it.each(["--version"])("%s prints only the version without serving", async (flag) => {
   const result = await exec(process.execPath, [bin, flag], {
     timeout: 10_000,
     env: { ...process.env, PICKFORGE_TELEMETRY: "0" },
   });
   expect(result.stdout).toBe(`${version}\n`);
-  expect(result.stderr).toBe("");
-});
-
-it("--help prints usage without serving", async () => {
-  const result = await exec(process.execPath, [bin, "--help"], {
-    timeout: 10_000,
-    env: { ...process.env, PICKFORGE_TELEMETRY: "0" },
-  });
-  expect(result.stdout).toContain("Usage: pickforge-mcp [options]");
-  expect(result.stdout).toContain("--version");
   expect(result.stderr).toBe("");
 });

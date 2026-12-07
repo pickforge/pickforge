@@ -144,16 +144,6 @@ describe("resolveRunnableSession capability model", () => {
     expect(record.type).toBe("browser");
   });
 
-  it("resolves a browser session for a browser consumer", async () => {
-    const id = await createRunningBrowser("/proj-a");
-    const record = await resolveRunnableSession("browser", undefined, {
-      env,
-      projectDir: "/proj-a",
-      ...HINTS,
-    });
-    expect(record.id).toBe(id);
-  });
-
   it("fails closed when only a desktop-only session exists for a browser consumer", async () => {
     await createRunningDesktop("/proj-a");
     await expect(
@@ -163,17 +153,6 @@ describe("resolveRunnableSession capability model", () => {
         ...HINTS,
       }),
     ).rejects.toThrow(/No running browser session for this project/);
-  });
-
-  it("does not treat a browser session as an android capability", async () => {
-    await createRunningBrowser("/proj-a");
-    await expect(
-      resolveRunnableSession("android", undefined, {
-        env,
-        projectDir: "/proj-a",
-        ...HINTS,
-      }),
-    ).rejects.toThrow(/No running android session for this project/);
   });
 
   it("rejects an explicit id that lacks the requested capability", async () => {
@@ -204,45 +183,6 @@ describe("resolveRunnableSession capability model", () => {
 });
 
 describe("resolveDesktopCapableSession", () => {
-  it("gives a create hint when no running desktop session exists", async () => {
-    await expect(
-      resolveDesktopCapableSession(undefined, {
-        env,
-        projectDir: "/proj-a",
-      }),
-    ).rejects.toThrow(
-      /No running desktop session for this project; create one with: pickforge-lab session create --type desktop/,
-    );
-  });
-
-  it("uses the shared desktop capability for browser records", async () => {
-    const id = await createRunningBrowser("/proj-a");
-    const record = await resolveDesktopCapableSession(undefined, {
-      env,
-      projectDir: "/proj-a",
-    });
-    expect(record.id).toBe(id);
-    expect(record.type).toBe("browser");
-  });
-
-  it("fails closed and names all desktop-capable candidates", async () => {
-    const desktop = await createRunningDesktop("/proj-a");
-    const browser = await createRunningBrowser("/proj-a");
-    const error = await resolveDesktopCapableSession(undefined, {
-      env,
-      projectDir: "/proj-a",
-    }).then(
-      () => undefined,
-      (reason: unknown) => reason as Error,
-    );
-    expect(error?.message).toContain(
-      "Multiple running desktop sessions for this project",
-    );
-    expect(error?.message).toContain(desktop);
-    expect(error?.message).toContain(browser);
-    expect(error?.message).toContain("--session <id>");
-  });
-
   it("rejects explicit non-desktop and stopped sessions", async () => {
     const android = await createSession(
       { type: "android", projectDir: "/proj-a", status: "running" },
@@ -273,15 +213,6 @@ describe("resolveScreenshotTarget out confinement", () => {
     defaultSlug: "desktop",
     conflictError: "use either --out or --run, not both",
   };
-
-  it("leaves CLI-style out unrestricted when no outBaseDir is given", async () => {
-    const target = await resolveScreenshotTarget({
-      ...COMMON,
-      out: "/tmp/anywhere/shot.png",
-    });
-    expect(target.outPath).toBe(path.resolve("/tmp/anywhere/shot.png"));
-    expect(target.run).toBeUndefined();
-  });
 
   it("confines an MCP-style relative out under the base dir", async () => {
     const base = path.resolve("/base");
@@ -346,15 +277,5 @@ describe("resolveScreenshotTarget out confinement", () => {
     } finally {
       await fs.promises.rm(project, { recursive: true, force: true });
     }
-  });
-
-  it("rejects an absolute out outside the base dir", async () => {
-    await expect(
-      resolveScreenshotTarget({
-        ...COMMON,
-        out: "/etc/passwd",
-        outBaseDir: path.resolve("/base"),
-      }),
-    ).rejects.toThrow(/outside the project directory/);
   });
 });

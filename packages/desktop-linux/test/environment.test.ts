@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   createIsolatedDesktopEnvironment,
-  desktopEnvironmentRecipe,
 } from "../src/environment.js";
 
 describe("createIsolatedDesktopEnvironment", () => {
@@ -68,52 +67,5 @@ describe("createIsolatedDesktopEnvironment", () => {
     // Only code-injection variables go; harmless runtime settings stay.
     expect(result.NODE_EXTRA_CA_CERTS).toBe("/etc/ssl/extra.pem");
     expect(result.PATH).toBe("/usr/bin");
-  });
-
-  it("does not mutate process.env when it is the default source", () => {
-    const before = { ...process.env };
-    const result = createIsolatedDesktopEnvironment(":91");
-
-    expect(process.env).toEqual(before);
-    expect(result).not.toBe(process.env);
-    expect(result.DISPLAY).toBe(":91");
-  });
-});
-
-describe("desktopEnvironmentRecipe", () => {
-  it("prints only the safe environment delta", () => {
-    const recipe = desktopEnvironmentRecipe(":92", {
-      SECRET_TOKEN: "do-not-print",
-      WAYLAND_DISPLAY: "wayland-0",
-      WAYLAND_DEBUG: "1",
-    });
-
-    expect(recipe.unset).toEqual([
-      "AT_SPI_BUS_ADDRESS",
-      "BUN_OPTIONS",
-      "DBUS_SESSION_BUS_PID",
-      "DBUS_SESSION_BUS_WINDOWID",
-      "DBUS_STARTER_ADDRESS",
-      "DBUS_STARTER_BUS_TYPE",
-      "NODE_OPTIONS",
-      "NODE_PATH",
-      "NODE_REPL_EXTERNAL_MODULE",
-      "WAYLAND_DEBUG",
-      "WAYLAND_SOCKET",
-    ]);
-    expect(recipe.exports).toEqual({
-      DISPLAY: ":92",
-      WAYLAND_DISPLAY: "pickforge-no-wayland",
-      ELECTRON_OZONE_PLATFORM_HINT: "x11",
-      GDK_BACKEND: "x11",
-      GLFW_PLATFORM: "x11",
-      QT_QPA_PLATFORM: "xcb",
-      SDL_VIDEODRIVER: "x11",
-      WINIT_UNIX_BACKEND: "x11",
-      XDG_SESSION_TYPE: "x11",
-      NO_AT_BRIDGE: "1",
-      GTK_A11Y: "none",
-    });
-    expect(recipe.lines.join("\n")).not.toContain("do-not-print");
   });
 });

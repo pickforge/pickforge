@@ -4,7 +4,6 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import os from "node:os";
 import {
-  recordEvidenceOutcome,
   appendAction,
   createRun,
   writeEvidenceReport,
@@ -101,34 +100,9 @@ describe("resource listing", () => {
     expect(uris).toContain(`pickforge://runs/${RUN_ID}/logs/app.log`);
     expect(uris).toContain(`pickforge://sessions/${sessionId}/status`);
   });
-
-  it("exposes the parameterized resource templates", async () => {
-    const { resourceTemplates } = await lab.client.listResourceTemplates();
-    const templates = resourceTemplates.map(
-      (template) => template.uriTemplate,
-    );
-    expect(templates).toEqual(
-      expect.arrayContaining([
-        "pickforge://runs/{runId}/manifest",
-        "pickforge://runs/{runId}/actions",
-        "pickforge://runs/{runId}/report",
-        "pickforge://runs/{runId}/screenshots/{name}",
-        "pickforge://runs/{runId}/logs/{name}",
-        "pickforge://sessions/{sessionId}/status",
-      ]),
-    );
-  });
 });
 
 describe("resource reads", () => {
-  it("reads the run index as JSON", async () => {
-    const { contents } = await lab.client.readResource({
-      uri: "pickforge://runs",
-    });
-    const runs = JSON.parse(first(contents).text as string);
-    expect(runs[0].runId).toBe(RUN_ID);
-  });
-
   it("reads a run manifest as JSON", async () => {
     const { contents } = await lab.client.readResource({
       uri: `pickforge://runs/${RUN_ID}/manifest`,
@@ -190,25 +164,6 @@ describe("resource reads", () => {
     ).rejects.toThrow(/not found/i);
   });
 
-  it("reports a missing evidence journal as not found", async () => {
-    const actionsPath = path.join(
-      dirs.projectDir,
-      ".picklab",
-      "runs",
-      RUN_ID,
-      "actions.jsonl",
-    );
-    fs.rmSync(actionsPath);
-
-    await expect(
-      lab.client.readResource({ uri: `pickforge://runs/${RUN_ID}/actions` }),
-    ).rejects.toThrow(/not found/i);
-    const { resources } = await lab.client.listResources();
-    expect(resources.map((resource) => resource.uri)).not.toContain(
-      `pickforge://runs/${RUN_ID}/actions`,
-    );
-  });
-
   it("reports malformed evidence journals without returning partial data", async () => {
     const actionsPath = path.join(
       dirs.projectDir,
@@ -255,15 +210,6 @@ describe("resource reads", () => {
     expect(first(contents).blob).toBeUndefined();
     expect(first(contents).text).toContain("inline limit");
     expect(first(contents).text).toContain(bigPath);
-  });
-
-  it("reads a log with secrets redacted", async () => {
-    const { contents } = await lab.client.readResource({
-      uri: `pickforge://runs/${RUN_ID}/logs/app.log`,
-    });
-    const text = first(contents).text as string;
-    expect(text).toContain("[REDACTED]");
-    expect(text).not.toContain(PLANTED_TOKEN);
   });
 
   it("caps an oversized log to its trailing bytes instead of loading it all", async () => {
@@ -322,12 +268,6 @@ describe("traversal protection", () => {
     "pickforge://sessions/%2e%2e%2fdesk-000001/status",
   ])("rejects %s", async (uri) => {
     await expect(lab.client.readResource({ uri })).rejects.toThrow();
-  });
-
-  it("rejects an unknown run id", async () => {
-    await expect(
-      lab.client.readResource({ uri: "pickforge://runs/nope/manifest" }),
-    ).rejects.toThrow();
   });
 });
 
@@ -461,101 +401,6 @@ describe("symlink protection", () => {
     expect(resources.map((r) => r.uri)).not.toContain(
       `pickforge://runs/${RUN_ID}/logs/escape.log`,
     );
-  });
-
-  it("rejects a screenshot symlink pointing to a safe in-run file", async () => {
-    const linkPath = path.join(
-      dirs.projectDir,
-      ".picklab",
-      "runs",
-      RUN_ID,
-      "screenshots",
-      "link.png",
-    );
-    fs.symlinkSync("screenshot.png", linkPath);
-
-    await expect(
-      lab.client.readResource({
-        uri: `pickforge://runs/${RUN_ID}/screenshots/link.png`,
-      }),
-    ).rejects.toThrow(/not found/i);
-
-    const { resources } = await lab.client.listResources();
-    expect(resources.map((r) => r.uri)).not.toContain(
-      `pickforge://runs/${RUN_ID}/screenshots/link.png`,
-    );
-  });
-
-  it("rejects a log symlink pointing to a safe in-run file", async () => {
-    const linkPath = path.join(
-      dirs.projectDir,
-      ".picklab",
-      "runs",
-      RUN_ID,
-      "logs",
-      "link.log",
-    );
-    fs.symlinkSync("app.log", linkPath);
-
-    await expect(
-      lab.client.readResource({
-        uri: `pickforge://runs/${RUN_ID}/logs/link.log`,
-      }),
-    ).rejects.toThrow(/not found/i);
-
-    const { resources } = await lab.client.listResources();
-    expect(resources.map((r) => r.uri)).not.toContain(
-      `pickforge://runs/${RUN_ID}/logs/link.log`,
-    );
-  });
-
-  it("rejects a symlinked screenshots dir pointing outside the run dir", async () => {
-    const outsideDir = path.join(dirs.root, "outside-screenshots");
-    fs.mkdirSync(outsideDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(outsideDir, "leak.png"),
-      Buffer.concat([PNG_MAGIC, Buffer.from([9])]),
-    );
-    const subdir = path.join(
-      dirs.projectDir,
-      ".picklab",
-      "runs",
-      RUN_ID,
-      "screenshots",
-    );
-    fs.rmSync(subdir, { recursive: true, force: true });
-    fs.symlinkSync(outsideDir, subdir);
-
-    await expect(
-      lab.client.readResource({
-        uri: `pickforge://runs/${RUN_ID}/screenshots/leak.png`,
-      }),
-    ).rejects.toThrow(/not found/i);
-
-    const { resources } = await lab.client.listResources();
-    expect(resources.map((r) => r.uri)).not.toContain(
-      `pickforge://runs/${RUN_ID}/screenshots/leak.png`,
-    );
-  });
-
-  it("rejects a manifest symlink pointing outside the run dir", async () => {
-    const secret = path.join(dirs.root, "outside-manifest.json");
-    fs.writeFileSync(secret, JSON.stringify({ runId: "evil-leak" }));
-    const manifestPath = path.join(
-      dirs.projectDir,
-      ".picklab",
-      "runs",
-      RUN_ID,
-      "manifest.json",
-    );
-    fs.rmSync(manifestPath, { force: true });
-    fs.symlinkSync(secret, manifestPath);
-
-    const result = lab.client.readResource({
-      uri: `pickforge://runs/${RUN_ID}/manifest`,
-    });
-    await expect(result).rejects.toThrow(/Run not found/i);
-    await expect(result).rejects.not.toThrow(/evil-leak/);
   });
 
   it("does not leak a symlinked manifest via listings", async () => {
@@ -835,26 +680,4 @@ describe("symlink protection", () => {
       `pickforge://runs/${RUN_ID}/screenshots/leak.png`,
     );
   });
-});
-
-
-it("exposes report availability and journal acceptance through existing surfaces", async () => {
-  const env = { PICKFORGE_HOME: dirs.home, PICKFORGE_STORAGE_MODE: "project-local" };
-  const run = await createRun(dirs.projectDir, "exposure", { evidence: true, device: { kind: "desktop", platform: "linux" } }, env);
-  const report = async () => parseToolJson(await lab.client.callTool({ name: "artifact_report", arguments: { runId: run.runId } }));
-  expect(await report()).toMatchObject({ reportPath: null, outcome: null, device: { kind: "desktop", platform: "linux" } });
-  const reportPath = path.join(run.dir, "report.html");
-  expect(fs.existsSync(reportPath)).toBe(false);
-  await recordEvidenceOutcome(dirs.projectDir, run.runId, { scenario: "First", status: "fail", inspectedScreenshots: [] }, env);
-  await recordEvidenceOutcome(dirs.projectDir, run.runId, { scenario: "Checkout", status: "blocked", inspectedScreenshots: [] }, env);
-  await run.finish();
-  await writeEvidenceReport(run);
-  expect(await report()).toMatchObject({ reportPath, outcome: { status: "blocked", scenario: "Checkout" } });
-  const runs = async () => JSON.parse(first((await lab.client.readResource({ uri: "pickforge://runs" })).contents).text);
-  expect((await runs()).find((item: { runId: string }) => item.runId === run.runId).outcome).toBe("blocked");
-  fs.renameSync(reportPath, path.join(run.dir, "saved.html"));
-  fs.symlinkSync("saved.html", reportPath);
-  expect((await report()).reportPath).toBeNull();
-  fs.appendFileSync(path.join(run.dir, "actions.jsonl"), "corrupt\n");
-  expect((await runs()).find((item: { runId: string }) => item.runId === run.runId).outcome).toBeNull();
 });

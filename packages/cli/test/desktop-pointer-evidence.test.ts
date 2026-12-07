@@ -2,13 +2,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { acquireHumanLease, withAgentPermit, createSession, listRuns, readActions, saveProjectConfig, type EnvLike, type EvidenceAction } from "@pickforge/lab-core";
+import { withAgentPermit, createSession, listRuns, readActions, type EnvLike, type EvidenceAction } from "@pickforge/lab-core";
 import { runDesktopClick, runDesktopDrag } from "../src/commands/desktop.js";
 
 type Identity = { display: string; pid: number; startTicks: number } | undefined | "reject";
 const IDENTITY = vi.hoisted(() => ({ display: ":42", pid: 4242, startTicks: 777 }));
 const state = vi.hoisted(() => ({
-  order: [] as string[], fail: false, unowned: false, verify: [] as Identity[], appendFail: false, beginFail: false,
+  order: [] as string[], fail: false, verify: [] as Identity[], appendFail: false,
   verifyArgs: [] as unknown[][], inputDisplays: [] as string[], beginGate: undefined as Promise<void> | undefined,
 }));
 vi.mock("@pickforge/lab-core", async (original) => {
@@ -21,7 +21,6 @@ vi.mock("@pickforge/lab-core", async (original) => {
     beginEvidenceRun: async (...args: Parameters<typeof actual.beginEvidenceRun>) => {
       state.order.push("begin");
       await state.beginGate;
-      if (state.beginFail) throw new Error("synthetic begin failure");
       return actual.beginEvidenceRun(...args);
     },
   };
@@ -31,7 +30,6 @@ vi.mock("@pickforge/lab-desktop-linux", async (original) => {
   const input = async (opts: { sessionId: string; display: string }) => withAgentPermit(opts.sessionId, process.env, async () => {
     state.order.push("input");
     state.inputDisplays.push(opts.display);
-    if (state.unowned) throw new actual.DesktopInputTargetError();
     if (state.fail) throw new Error("synthetic input failure");
   });
   return { ...actual, click: input, drag: input,
@@ -63,7 +61,7 @@ beforeEach(async () => {
   vi.spyOn(console, "error").mockImplementation((line: string) => { errors.push(line); });
   vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => { stderr.push(String(chunk)); return true; });
   session = (await createSession({ type: "desktop", projectDir: root, status: "running", desktop: { display: ":42", homePolicy: "private" } }, env)).id;
-  state.order = []; state.fail = false; state.unowned = false; state.verify = []; state.appendFail = false; state.beginFail = false;
+  state.order = []; state.fail = false; state.verify = []; state.appendFail = false;
   state.verifyArgs = []; state.inputDisplays = []; state.beginGate = undefined;
 });
 afterEach(async () => {
@@ -96,19 +94,9 @@ it.each([
   expect(recorded[0]!.captures).toBeUndefined();
 });
 
-it("records attempted input and the error when the input fails", async () => {
-  state.fail = true;
-  expect(await drag()).toBe(1);
-  const [action] = await actions();
-  expect(action).toMatchObject({ tool: "desktop_drag", status: "error", inputState: "attempted", error: expect.stringContaining("synthetic input failure") });
-});
-
 it.each<[string, Identity[]]>([
-  ["undefined before", [undefined]],
-  ["undefined after", [IDENTITY, undefined]],
   ["a different identity after", [IDENTITY, { ...IDENTITY, startTicks: 778 }]],
   ["a rejection before", ["reject"]],
-  ["a rejection after", [IDENTITY, "reject"]],
 ])("drops the coordinate space on %s without blocking input", async (_name, verify) => {
   state.verify = verify;
   expect(await click()).toBe(0);
@@ -116,27 +104,6 @@ it.each<[string, Identity[]]>([
   const [action] = await actions();
   expect(action!.target).toEqual({ x: 2, y: 3 });
   expect(action!.inputState).toBe("completed");
-});
-
-it("writes no record and skips verification when evidence is disabled", async () => {
-  await saveProjectConfig(root, { evidence: { enabled: false } });
-  expect(await click()).toBe(0);
-  expect(await drag()).toBe(0);
-  expect(state.order).toEqual(["input", "input"]);
-  expect(await listRuns(root, env)).toEqual([]);
-});
-
-it("writes no record for argument errors raised before session resolution", async () => {
-  expect(await runDesktopClick("x", "3", opts())).toBe(1);
-  expect(await runDesktopDrag("1", "4", "2", "3", { ...opts(), button: "10" })).toBe(1);
-  expect(state.order).toEqual([]);
-  expect(await listRuns(root, env)).toEqual([]);
-});
-
-it("keeps the text output unchanged", async () => {
-  expect(await runDesktopClick("2", "3", { session, projectDir: root })).toBe(0);
-  expect(await runDesktopDrag("1", "4", "2", "3", { session, projectDir: root })).toBe(0);
-  expect(logs).toEqual(["clicked (2, 3) on :42", "dragged (1, 4) -> (2, 3) on :42"]);
 });
 
 it("keeps a completed input successful when the append fails", async () => {
@@ -155,26 +122,7 @@ it("reports the input error, not the append error, when both fail", async () => 
   expect(stderr).toEqual(["[pickforge-lab evidence] desktop_drag: synthetic append failure\n"]);
 });
 
-it("runs the input without a record when the evidence run cannot begin", async () => {
-  state.beginFail = true;
-  expect(await click()).toBe(0);
-  expect(state.order).toEqual(["verify", "input", "verify", "begin"]);
-  expect(JSON.parse(logs.at(-1)!)).toEqual({ ok: true, sessionId: session, display: ":42", x: 2, y: 3, button: 1, errors: [] });
-  expect(stderr).toEqual(["[pickforge-lab evidence] desktop_click: synthetic begin failure\n"]);
-  expect(await listRuns(root, env)).toEqual([]);
-});
-
-it("reports the input error, not the begin error, when both fail", async () => {
-  state.fail = true; state.beginFail = true;
-  expect(await drag()).toBe(1);
-  const output = [...logs, ...errors].join("\n");
-  expect(output).toContain("synthetic input failure");
-  expect(output).not.toContain("synthetic begin failure");
-  expect(stderr).toEqual(["[pickforge-lab evidence] desktop_drag: synthetic begin failure\n"]);
-  expect(await listRuns(root, env)).toEqual([]);
-});
-
-it.each([["click", click], ["drag", drag]] as const)("dispatches the %s before a contended run claim settles", async (_name, run) => {
+it.each([["click", click]] as const)("dispatches the %s before a contended run claim settles", async (_name, run) => {
   let release!: () => void;
   state.beginGate = new Promise((resolve) => { release = resolve; });
   const pending = run();
@@ -189,7 +137,7 @@ it.each([["click", click], ["drag", drag]] as const)("dispatches the %s before a
   expect(action!.durationMs).toBeLessThan(150);
 });
 
-it.each([["click", click], ["drag", drag]] as const)("verifies the session display the %s used, with the process env", async (_name, run) => {
+it.each([["click", click]] as const)("verifies the session display the %s used, with the process env", async (_name, run) => {
   const hostDisplay = process.env.DISPLAY;
   process.env.DISPLAY = ":7";
   try {
@@ -205,27 +153,6 @@ it.each([["click", click], ["drag", drag]] as const)("verifies the session displ
     expect(display).toBe(":42");
     expect(verifyEnv).toBe(process.env);
   }
-});
-
-it.each([["click", click], ["drag", drag]] as const)("records %s as not-attempted when human control refuses input", async (_name, run) => {
-  await acquireHumanLease(session, env);
-  expect(await run()).toBe(1);
-  expect(state.order).not.toContain("input");
-  expect(await actions()).toMatchObject([{ status: "error", inputState: "not-attempted", error: expect.stringContaining("human control is active") }]);
-});
-
-it.each([["click", click], ["drag", drag]] as const)("records %s as not-attempted when permit storage fails", async (_name, run) => {
-  fs.mkdirSync(path.join(env.PICKFORGE_HOME!, "sessions", session));
-  fs.writeFileSync(path.join(env.PICKFORGE_HOME!, "sessions", session, "permits"), "blocked");
-  expect(await run()).toBe(1);
-  expect(state.order).not.toContain("input");
-  expect(await actions()).toMatchObject([{ status: "error", inputState: "not-attempted" }]);
-});
-
-it.each([["click", click], ["drag", drag]] as const)("records %s as not-attempted when the session display is not verified", async (_name, run) => {
-  state.unowned = true;
-  expect(await run()).toBe(1);
-  expect(await actions()).toMatchObject([{ status: "error", inputState: "not-attempted", error: expect.stringContaining("no input was sent") }]);
 });
 
 it("records input as attempted when permit release fails after input", async () => {

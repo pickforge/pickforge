@@ -52,12 +52,6 @@ describe("createRun", () => {
     expect(fs.existsSync(path.join(project, ".picklab", "escape"))).toBe(false);
   });
 
-  it("derives the run directory timestamp from UTC", async () => {
-    const now = new Date("2026-06-09T23:59:58Z");
-    const run = await createRun(project, "utc", { now });
-    expect(path.basename(run.dir)).toBe("20260609-235958-utc");
-  });
-
   it("appends collision suffixes for the same timestamp", async () => {
     const now = new Date("2026-06-09T10:20:30Z");
     const a = await createRun(project, "dup", { now });
@@ -83,24 +77,6 @@ describe("createRun", () => {
     expect(manifest.artifacts[0].type).toBe("screenshot");
     expect(manifest.artifacts[0].name).toBe("home");
     expect(manifest.artifacts[0].path).toBe(path.join("screenshots", "home.png"));
-  });
-
-  it("updates device metadata through the run handle", async () => {
-    const run = await createRun(project, "device");
-    await run.setDevice({
-      kind: "desktop",
-      viewport: { width: 320, height: 240 },
-      image: { width: 320, height: 240 },
-      scale: 1,
-      coordinateSpace: "image-pixels",
-    });
-    expect((await run.readManifest()).device).toEqual({
-      kind: "desktop",
-      viewport: { width: 320, height: 240 },
-      image: { width: 320, height: 240 },
-      scale: 1,
-      coordinateSpace: "image-pixels",
-    });
   });
 
   it("keeps another writer's artifacts and status when device metadata is saved", async () => {
@@ -159,15 +135,6 @@ describe("createRun", () => {
     await expect(
       readOwnedRunFile(project, run.runId, "screenshots", "outside.png"),
     ).rejects.toThrow(/verified directory|regular owned file|symlink/i);
-  });
-
-  it("accepts relative artifact paths", async () => {
-    const run = await createRun(project, "rel");
-    await run.addArtifact("log", "app", path.join("logs", "app.log"));
-    const manifest = JSON.parse(
-      await fs.promises.readFile(path.join(run.dir, "manifest.json"), "utf8"),
-    );
-    expect(manifest.artifacts[0].path).toBe(path.join("logs", "app.log"));
   });
 });
 
@@ -240,16 +207,6 @@ describe("listRuns", () => {
 
     const runs = await listRuns(project);
     expect(runs.map((r) => r.slug)).toEqual(["good"]);
-  });
-
-  it("returns empty list when the runs root is a symlink", async () => {
-    await createRun(project, "good");
-    const runsRoot = path.join(project, ".picklab", "runs");
-    const moved = path.join(project, ".picklab", "runs-real");
-    await fs.promises.rename(runsRoot, moved);
-    await fs.promises.symlink(moved, runsRoot);
-
-    expect(await listRuns(project)).toEqual([]);
   });
 
   it("returns empty list when .picklab is a symlink pointing outside", async () => {

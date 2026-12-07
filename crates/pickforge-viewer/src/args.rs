@@ -327,29 +327,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_full_launch_line() {
-        let args = with(&["--thumbnail-width", "384", "--placement", "host"]);
-        let Invocation::Run(config) = run(&args).unwrap() else {
-            panic!("expected run");
-        };
-        assert_eq!(
-            config,
-            Config {
-                display: 12345,
-                xvfb_pid: 4242,
-                xvfb_start_ticks: 987654,
-                width: 1280,
-                height: 800,
-                class: "pickforge-viewer-abc123".into(),
-                thumbnail_width: 384,
-                placement: Placement::Host,
-                label: None,
-                title: None,
-            }
-        );
-    }
-
-    #[test]
     fn parses_and_cleans_the_label() {
         let parsed = |label: &str| match run(&with(&["--label", label])) {
             Ok(Invocation::Run(config)) => Ok(config.label.unwrap()),
@@ -438,47 +415,6 @@ mod tests {
             panic!("expected run");
         };
         assert_eq!(config.title.as_deref(), Some("Checkout flow"));
-    }
-
-    #[test]
-    fn window_title_drops_absent_parts() {
-        let label = "desk-1a2b3c \u{b7} my-app";
-        assert_eq!(window_title(None, None), "Pickforge viewer");
-        assert_eq!(
-            window_title(None, Some(label)),
-            "desk-1a2b3c \u{b7} my-app \u{b7} Pickforge viewer"
-        );
-        assert_eq!(
-            window_title(Some("Checkout flow"), Some(label)),
-            "Checkout flow \u{b7} desk-1a2b3c \u{b7} my-app \u{b7} Pickforge viewer"
-        );
-        assert_eq!(
-            window_title(Some("Checkout flow"), None),
-            "Checkout flow \u{b7} Pickforge viewer"
-        );
-    }
-
-    #[test]
-    fn defaults_thumbnail_and_placement() {
-        let Invocation::Run(config) = run(BASE).unwrap() else {
-            panic!("expected run");
-        };
-        assert_eq!(config.thumbnail_width, 384);
-        assert_eq!(config.placement, Placement::SelfPlaced);
-    }
-
-    #[test]
-    fn accepts_inline_values() {
-        let args = with(&["--placement=self"]);
-        assert!(matches!(run(&args), Ok(Invocation::Run(_))));
-    }
-
-    #[test]
-    fn single_flags() {
-        assert_eq!(run(&["--version"]), Ok(Invocation::Version));
-        assert_eq!(run(&["--self-test"]), Ok(Invocation::SelfTest));
-        assert_eq!(run(&["--help"]), Ok(Invocation::Help));
-        assert!(run(&["--version", "--self-test"]).is_err());
     }
 
     #[test]

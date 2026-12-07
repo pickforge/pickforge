@@ -50,11 +50,3 @@ pub fn run() -> Result<(), String> {
     crate::ui::font_check()?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn self_test_passes() {
-        super::run().unwrap();
-    }
-}

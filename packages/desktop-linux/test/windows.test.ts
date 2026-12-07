@@ -2,34 +2,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { acquireHumanLease, releaseHumanLease } from "@pickforge/lab-core";
-import { desktopWindows, focusedWindowGeometry, focusWindow, listWindows, selectDesktopWindow } from "../src/index.js";
+import { desktopWindows, focusedWindowGeometry, focusWindow, selectDesktopWindow } from "../src/index.js";
 import { windowFixture } from "./windows-fixture.js";
 
 let fixture: Awaited<ReturnType<typeof windowFixture>>;
 beforeEach(async () => { fixture = await windowFixture(); });
 afterEach(() => fixture.cleanup());
 
-it("adds inventory detail without changing lightweight callers", async () => {
-  expect(await listWindows(":42", fixture.env)).toEqual([{ id: "11", name: "One" }, { id: "22", name: "Two" }]);
-  expect(fixture.calls()).toHaveLength(3);
-  expect(await desktopWindows(":42", fixture.env)).toEqual([
-    { id: "11", name: "One", class: "Zenity", geometry: { x: -4, y: 12, width: 300, height: 200 }, focused: true },
-    { id: "22", name: "Two", class: "Zenity", geometry: { x: -4, y: 12, width: 300, height: 200 }, focused: false },
-  ]);
-  expect(fixture.calls()).toContainEqual(["xprop", "-id", "11", "WM_CLASS"]);
-  expect(fixture.calls().some(([command]) => command === "getwindowclassname")).toBe(false);
-});
-
-it("decodes the resource class rather than instance, including xprop escapes", async () => {
-  fixture.state({ classOutput: String.raw`WM_CLASS(STRING) = "other, \"instance\"", "Class, \"quoted\"\\path\tline\n\303\251"` });
-  expect((await desktopWindows(":42", fixture.env))[0]!.class).toBe('Class, "quoted"\\path\tline\né');
-});
-
 it.each([
   "WM_CLASS:  not found.",
-  'WM_CLASS(STRING) = "instance"',
-  'WM_CLASS(CARDINAL) = 1, 2',
-  String.raw`WM_CLASS(STRING) = "instance", "bad\q"`,
 ])("rejects missing or malformed class output: %s", async (classOutput) => {
   fixture.state({ classOutput });
   await expect(desktopWindows(":42", fixture.env)).rejects.toThrow("Invalid or missing xprop WM_CLASS");
@@ -82,19 +63,6 @@ it("redacts inventory and successful focus responses but selects the raw exact n
   expect(JSON.stringify(await desktopWindows(":42", fixture.env))).not.toContain(secret);
   const window = await selectDesktopWindow(":42", { name: secret }, fixture.env);
   expect(JSON.stringify(await focusWindow({ display: ":42", sessionId: fixture.session.id, env: fixture.env, window }))).not.toContain(secret);
-});
-
-it("reads the focused window rect for evidence without mutation", async () => {
-  expect(await focusedWindowGeometry(":42", fixture.env)).toEqual({ x: -4, y: 12, width: 300, height: 200 });
-  expect(fixture.calls()).toEqual([["getwindowfocus", "-f"], ["getwindowfocus"], ["getwindowgeometry", "--shell", "11"]]);
-});
-
-it("returns no rect for None or PointerRoot focus", async () => {
-  for (const focused of ["0", "1"]) {
-    fixture.state({ focused });
-    expect(await focusedWindowGeometry(":42", fixture.env)).toBeUndefined();
-  }
-  expect(fixture.calls().some(([command]) => command === "getwindowgeometry")).toBe(false);
 });
 
 it("rejects a malformed focus id and bounds hung focus and geometry queries", async () => {

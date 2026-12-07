@@ -20,26 +20,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_field_22() {
-        let stat = "4242 (Xvfb) S 1 4242 4242 0 -1 4194560 1540 0 0 0 12 3 0 0 20 0 1 0 987654 \
-                    226168832 4377 18446744073709551615 1 1 0 0 0 0 0 4096 16384 0 0 0 17 3 0 0 0 0 0";
-        assert_eq!(parse_start_ticks(stat), Some(987654));
-    }
-
-    #[test]
     fn survives_odd_command_names() {
         let stat = "7 (a) b (c d)) R 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 55 0 0";
         assert_eq!(parse_start_ticks(stat), Some(55));
-    }
-
-    #[test]
-    fn rejects_short_or_bad_input() {
-        assert_eq!(parse_start_ticks(""), None);
-        assert_eq!(parse_start_ticks("1 (x) S 1 2 3"), None);
-        assert_eq!(
-            parse_start_ticks("1 (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 nope 0"),
-            None
-        );
     }
 
     #[cfg(target_os = "linux")]

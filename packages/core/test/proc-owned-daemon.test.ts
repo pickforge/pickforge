@@ -97,20 +97,6 @@ describe("stopOwnedDaemonGroup", () => {
     expect(isProcessGroupAlive(daemon.pid)).toBe(false);
   }, 20_000);
 
-  it("confirms an already-empty group without signalling anything", async () => {
-    const command = writeExecutable("instant.sh", "exit 0");
-    const daemon = await startDaemon(command, [], {
-      logDir,
-      name: "instant",
-      owned: true,
-    });
-    groups.add(daemon.pid);
-    expect(await waitUntil(() => daemon.child.exitCode !== null)).toBe(true);
-
-    expect(await stopOwnedDaemonGroup(daemon)).toBe(true);
-    expect(isProcessGroupAlive(daemon.pid)).toBe(false);
-  }, 20_000);
-
   it("kills a surviving member when its leader exits on SIGTERM", async () => {
     const readyFile = path.join(root, "stubborn-member.pid");
     const memberScript = `

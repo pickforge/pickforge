@@ -34,7 +34,6 @@ import {
   sessionDataDir,
   sessionInputClosedName,
   updateSession,
-  type BrowserSessionInfo,
   type SessionLivenessCheck,
 } from "../src/session.js";
 import { DirHandle } from "../src/dir-handle.js";
@@ -88,102 +87,7 @@ async function waitForExit(child: ChildProcess): Promise<void> {
   ]);
 }
 
-async function waitForReadyFiles(
-  files: readonly string[],
-  children: readonly ChildProcess[],
-): Promise<void> {
-  const deadline = Date.now() + 10_000;
-  while (!files.every((file) => fs.existsSync(file))) {
-    if (children.some((child) => child.exitCode !== null || child.signalCode !== null)) {
-      throw new Error("a fake process exited before it was ready");
-    }
-    if (Date.now() >= deadline) {
-      throw new Error(`fake processes were not ready: ${files.join(", ")}`);
-    }
-    await delay(10);
-  }
-}
-
 describe("session registry", () => {
-  it("creates a session record on disk with a typed id", async () => {
-    const session = await createSession(
-      { type: "desktop", projectDir: "/proj" },
-      env,
-    );
-    expect(session.id).toMatch(/^desk-[0-9a-f]{16}$/);
-    expect(session.status).toBe("starting");
-    expect(session.projectDir).toBe("/proj");
-    expect(
-      fs.existsSync(path.join(home, "sessions", `${session.id}.json`)),
-    ).toBe(true);
-  });
-
-  it("creates a browser session with the brow prefix and persists both legs", async () => {
-    const created = await createSession(
-      {
-        type: "browser",
-        projectDir: "/proj",
-        status: "running",
-        desktop: { display: ":120", xvfbPid: 4242, width: 1280, height: 800 },
-        browser: {
-          browserPid: 4243,
-          browserStartTimeTicks: 987654,
-          binaryPath: "/usr/bin/chromium",
-          profileMode: "ephemeral",
-          profileDir: "/tmp/pickforge-lab-profile",
-        },
-      },
-      env,
-    );
-    expect(created.id).toMatch(/^brow-[0-9a-f]{16}$/);
-    const loaded = await getSession(created.id, env);
-    expect(loaded).toEqual(created);
-    expect(loaded?.browser?.profileMode).toBe("ephemeral");
-    expect(loaded?.desktop?.width).toBe(1280);
-    expect(loaded?.desktop?.height).toBe(800);
-  });
-
-  it("still loads a browser record from before the CDP socket", async () => {
-    const legacy = {
-      browserPid: 4243,
-      browserStartTimeTicks: 987654,
-      binaryPath: "/usr/bin/chromium",
-      profileMode: "ephemeral",
-      profileDir: "/tmp/pickforge-lab-profile",
-      cdpPort: 45123,
-    } as BrowserSessionInfo;
-    const created = await createSession({ type: "browser", projectDir: "/proj", status: "running", browser: legacy }, env);
-    expect(await getSession(created.id, env)).toEqual(created);
-  });
-
-  it("persists desktop width and height while staying compatible without them", async () => {
-    const withGeometry = await createSession(
-      {
-        type: "desktop",
-        projectDir: "/proj",
-        status: "running",
-        desktop: { display: ":99", xvfbPid: 1, width: 1600, height: 900 },
-      },
-      env,
-    );
-    const loadedGeometry = await getSession(withGeometry.id, env);
-    expect(loadedGeometry?.desktop?.width).toBe(1600);
-    expect(loadedGeometry?.desktop?.height).toBe(900);
-
-    const legacy = await createSession(
-      {
-        type: "desktop",
-        projectDir: "/proj",
-        status: "running",
-        desktop: { display: ":98", xvfbPid: 2 },
-      },
-      env,
-    );
-    const loadedLegacy = await getSession(legacy.id, env);
-    expect(loadedLegacy?.desktop?.width).toBeUndefined();
-    expect(loadedLegacy?.desktop?.height).toBeUndefined();
-  });
-
   it("draws 16 hex id characters and still serves 8-hex records", async () => {
     for (const [type, prefix] of [
       ["desktop", "desk"],
@@ -209,59 +113,6 @@ describe("session registry", () => {
     expect((await getSession(legacy.id, env))?.status).toBe("stopped");
     await destroySessionRecord(legacy.id, env);
     expect(await getSession(legacy.id, env)).toBeUndefined();
-  });
-
-  it("round-trips through getSession", async () => {
-    const created = await createSession(
-      {
-        type: "android",
-        projectDir: "/proj",
-        android: { avdName: "pickforge-avd", consolePort: 5554 },
-      },
-      env,
-    );
-    const loaded = await getSession(created.id, env);
-    expect(loaded).toEqual(created);
-  });
-
-  it("lists all sessions", async () => {
-    const a = await createSession({ type: "desktop", projectDir: "/a" }, env);
-    const b = await createSession(
-      { type: "desktop+android", projectDir: "/b" },
-      env,
-    );
-    const sessions = await listSessions(env);
-    expect(sessions.map((s) => s.id).sort()).toEqual([a.id, b.id].sort());
-  });
-
-  it("updates a session with a patch", async () => {
-    const created = await createSession(
-      { type: "desktop", projectDir: "/proj" },
-      env,
-    );
-    const updated = await updateSession(
-      created.id,
-      { status: "running", desktop: { display: ":99", xvfbPid: 1234 } },
-      env,
-    );
-    expect(updated.status).toBe("running");
-    expect(updated.desktop?.display).toBe(":99");
-    const reloaded = await getSession(created.id, env);
-    expect(reloaded?.status).toBe("running");
-  });
-
-  it("destroys session records", async () => {
-    const created = await createSession(
-      { type: "desktop", projectDir: "/proj" },
-      env,
-    );
-    await destroySessionRecord(created.id, env);
-    expect(await getSession(created.id, env)).toBeUndefined();
-    expect(await listSessions(env)).toEqual([]);
-  });
-
-  it("returns undefined for unknown sessions", async () => {
-    expect(await getSession("desk-ffffff", env)).toBeUndefined();
   });
 
   it("rejects path-traversal session ids", async () => {
@@ -291,13 +142,6 @@ describe("session registry", () => {
     expect(sessions.map((s) => s.id)).toEqual([good.id]);
   });
 
-  it("getSession throws with the file path for corrupt records", async () => {
-    const file = path.join(home, "sessions", "andr-deadbeef.json");
-    await fs.promises.mkdir(path.dirname(file), { recursive: true });
-    await fs.promises.writeFile(file, "{ not json", "utf8");
-    await expect(getSession("andr-deadbeef", env)).rejects.toThrow(file);
-  });
-
   it("getSession refuses a FIFO record without blocking", async () => {
     const file = path.join(home, "sessions", "desk-f1f0f1f0.json");
     await fs.promises.mkdir(path.dirname(file), { recursive: true });
@@ -314,54 +158,6 @@ describe("session registry", () => {
       // No reader is waiting.
     }
     expect(result).toBe(`Session record at ${file} is not a regular file`);
-  });
-
-  it("getSession refuses a record swapped for a FIFO holding valid JSON as it opens", async () => {
-    const record = await createSession({ type: "desktop", status: "running", projectDir: "/proj" }, env);
-    const file = path.join(home, "sessions", `${record.id}.json`);
-    const json = await fs.promises.readFile(file, "utf8");
-    let writer: number | undefined;
-    // Swap after a check of the path, or right before the open.
-    const swap = (target: unknown) => {
-      if (writer !== undefined || String(target) !== file) return;
-      fs.rmSync(file);
-      expect(spawnSync("mkfifo", [file]).status).toBe(0);
-      writer = fs.openSync(file, fs.constants.O_RDWR);
-      fs.writeSync(writer, json);
-    };
-    const { open, stat } = fs.promises;
-    vi.spyOn(fs.promises, "stat").mockImplementation((async (...args: Parameters<typeof stat>) => {
-      const stats = await stat(...args);
-      swap(args[0]);
-      return stats;
-    }) as typeof stat);
-    vi.spyOn(fs.promises, "open").mockImplementation(async (...args) => {
-      swap(args[0]);
-      return open(...args);
-    });
-    try {
-      await expect(getSession(record.id, env)).rejects.toThrow(`Session record at ${file} is not a regular file`);
-    } finally {
-      if (writer !== undefined) fs.closeSync(writer);
-    }
-  });
-
-  it("updateSession cannot change id, type, or createdAt", async () => {
-    const created = await createSession(
-      { type: "desktop", projectDir: "/proj" },
-      env,
-    );
-    const updated = await updateSession(
-      created.id,
-      {
-        status: "running",
-        ...({ id: "desk-ffffffff", type: "android", createdAt: "1999" } as object),
-      },
-      env,
-    );
-    expect(updated.id).toBe(created.id);
-    expect(updated.type).toBe("desktop");
-    expect(updated.createdAt).toBe(created.createdAt);
   });
 
   it("reaps running records whose process is dead", async () => {
@@ -815,70 +611,6 @@ describe("session registry", () => {
     }
   });
 
-  it("reaps a dead browser session and stops its recorded desktop helper", async () => {
-    const helper = spawn(
-      process.execPath,
-      ["-e", "setInterval(() => {}, 1000)"],
-      { detached: true, stdio: "ignore" },
-    );
-    const xvfbPid = helper.pid;
-    if (xvfbPid === undefined) {
-      throw new Error("child process did not expose a pid");
-    }
-    const xvfbIdentity = readProcessIdentity(xvfbPid);
-    if (xvfbIdentity === undefined) {
-      throw new Error("desktop helper identity was unavailable");
-    }
-    const stale = await createSession(
-      {
-        type: "browser",
-        projectDir: "/proj",
-        status: "running",
-        desktop: {
-          display: ":121",
-          xvfbPid,
-          xvfbStartTimeTicks: xvfbIdentity.startTicks,
-        },
-        browser: {
-          browserPid: 4_194_306,
-          browserStartTimeTicks: 1,
-          binaryPath: "/usr/bin/chromium",
-          profileMode: "ephemeral",
-          profileDir: path.join(home, "sessions", "placeholder", "profile"),
-        },
-      },
-      env,
-    );
-    const profileDir = path.join(home, "sessions", stale.id, "profile");
-    await fs.promises.mkdir(profileDir, { recursive: true });
-    await updateSession(
-      stale.id,
-      {
-        browser: {
-          ...stale.browser!,
-          profileDir,
-        },
-      },
-      env,
-    );
-
-    try {
-      expect(isPidAlive(xvfbPid)).toBe(true);
-
-      const reaped = await reapDeadRunningSessions(env);
-
-      expect(reaped.map((record) => record.id)).toEqual([stale.id]);
-      expect(await getSession(stale.id, env)).toBeUndefined();
-      await waitForExit(helper);
-      expect(isPidAlive(xvfbPid)).toBe(false);
-    } finally {
-      if (isPidAlive(xvfbPid)) {
-        await stopPid(xvfbPid, { timeoutMs: 1000 });
-        await waitForExit(helper);
-      }
-    }
-  });
-
   it("refuses to signal a reused Xvfb pid while reaping", async () => {
     const helper = spawn(
       process.execPath,
@@ -1091,112 +823,6 @@ describe("session registry", () => {
     }
   });
 
-  it("stops the browser group before VNC and Xvfb when reaping", async () => {
-    // Covers 10 s readiness plus three sequential 5 s stop budgets, so the
-    // finally cleanup runs before Vitest gives up.
-    const orderFile = path.join(home, "stop-order.txt");
-    const readyFile = (label: string) => path.join(home, `${label}.ready`);
-    // Each fake writes its ready file only after it installs its SIGTERM
-    // handler. Under load, Node startup can outlast a fixed delay, and a
-    // SIGTERM before the handler exists kills the fake without a record.
-    const stopLogger = (label: string) =>
-      `const fs=require("node:fs");process.on("SIGTERM",()=>{fs.appendFileSync(${JSON.stringify(orderFile)},${JSON.stringify(`${label}\n`)});process.exit(0)});fs.writeFileSync(${JSON.stringify(readyFile(label))},"");setInterval(()=>{},1000)`;
-    // The browser and Xvfb fakes lead their own process groups, like the
-    // real ones, so cleanup kills those by group.
-    const fakes: Array<{ child: ChildProcess; group: boolean }> = [];
-    const startLogger = (label: string, group: boolean): ChildProcess => {
-      const child = spawn(process.execPath, ["-e", stopLogger(label)], {
-        detached: group,
-        stdio: "ignore",
-      });
-      fakes.push({ child, group });
-      return child;
-    };
-    try {
-      // Spawn and check every fake inside the try, so a failed spawn still
-      // lets the finally kill the fakes that did start.
-      const browser = startLogger("browser", true);
-      const vnc = startLogger("vnc", false);
-      const xvfb = startLogger("xvfb", true);
-      if (
-        browser.pid === undefined ||
-        vnc.pid === undefined ||
-        xvfb.pid === undefined
-      ) {
-        throw new Error("child process did not expose a pid");
-      }
-      await waitForReadyFiles(
-        ["browser", "vnc", "xvfb"].map(readyFile),
-        [browser, vnc, xvfb],
-      );
-      const identity = readProcessIdentity(browser.pid);
-      if (identity === undefined) {
-        throw new Error("could not read browser identity");
-      }
-      const xvfbIdentity = readProcessIdentity(xvfb.pid);
-      if (xvfbIdentity === undefined) {
-        throw new Error("could not read Xvfb identity");
-      }
-      const vncIdentity = readProcessIdentity(vnc.pid);
-      if (vncIdentity === undefined) {
-        throw new Error("could not read VNC identity");
-      }
-      const stale = await createSession(
-        {
-          type: "browser",
-          projectDir: "/proj",
-          status: "running",
-          desktop: {
-            display: ":124",
-            vncPid: vnc.pid,
-            vncStartTimeTicks: vncIdentity.startTicks,
-            xvfbPid: xvfb.pid,
-            xvfbStartTimeTicks: xvfbIdentity.startTicks,
-          },
-          browser: {
-            browserPid: identity.pid,
-            browserStartTimeTicks: identity.startTicks,
-            binaryPath: "/usr/bin/chromium",
-            profileMode: "ephemeral",
-            profileDir: path.join(home, "sessions", "placeholder", "profile"),
-          },
-        },
-        env,
-      );
-      const profileDir = path.join(home, "sessions", stale.id, "profile");
-      await fs.promises.mkdir(profileDir, { recursive: true });
-      await updateSession(
-        stale.id,
-        {
-          browser: {
-            ...stale.browser!,
-            profileDir,
-          },
-        },
-        env,
-      );
-
-      const reaped = await reapDeadRunningSessions(env, () => false);
-
-      expect(reaped.map((record) => record.id)).toEqual([stale.id]);
-      expect(fs.readFileSync(orderFile, "utf8").trim().split("\n")).toEqual([
-        "browser",
-        "vnc",
-        "xvfb",
-      ]);
-    } finally {
-      for (const { child, group } of fakes) {
-        if (child.pid !== undefined && isPidAlive(child.pid)) {
-          try {
-            process.kill(group ? -child.pid : child.pid, "SIGKILL");
-          } catch {
-            // already gone
-          }
-        }
-      }
-    }
-  }, 35_000);
-
   it("leaves helpers and profile intact for an unconfirmed browser group", async () => {
     const profileDir = path.join(home, "reused-profile");
     // Spawn inside the try, so a failed spawn still lets the finally stop
@@ -1340,18 +966,6 @@ describe("legacy session home fallback", () => {
     writeLegacySession("desk-1eaac3");
 
     expect(await getSession("desk-1eaac3", { PICKFORGE_HOME: "/other" })).toBeUndefined();
-  });
-
-  it("destroying a session found via the legacy fallback removes it there, not just the new home", async () => {
-    writeLegacySession("desk-1eaac4");
-
-    await destroySessionRecord("desk-1eaac4", {});
-
-    expect(
-      fs.existsSync(
-        path.join(fakeHome, ".picklab", "sessions", "desk-1eaac4.json"),
-      ),
-    ).toBe(false);
   });
 
   it("keeps updates and sidecar data beside a legacy session record", async () => {

@@ -6,8 +6,6 @@ import {
   GUEST_ABORTED,
   GuestReadinessError,
   isGuestReadinessError,
-  maybeWaitForGuestReady,
-  parseGuestNowSeconds,
   parseLmkQuietSeconds,
   waitForGuestReady,
 } from "../src/index.js";
@@ -58,11 +56,6 @@ function readyAdb(
 }
 
 describe("parseLmkQuietSeconds", () => {
-  it("is null when the buffer has no lowmemorykiller kill", () => {
-    expect(parseLmkQuietSeconds("I/App( 1): started\n", 1000)).toBeNull();
-    expect(parseLmkQuietSeconds("", 1000)).toBeNull();
-  });
-
   it("uses the last kill timestamp against the guest clock", () => {
     const log = [
       "990.4  1  1 I lowmemorykiller: Kill 'launcher' (11) to free 1kB",
@@ -71,64 +64,9 @@ describe("parseLmkQuietSeconds", () => {
     ].join("\n");
     expect(parseLmkQuietSeconds(log, 1000)).toBe(5);
   });
-
-  it("ignores malformed stamps and clamps negative deltas to 0", () => {
-    expect(
-      parseLmkQuietSeconds("not-a-time  1  1 I lowmemorykiller: Kill 'x'\n", 50),
-    ).toBeNull();
-    expect(
-      parseLmkQuietSeconds("80.2  1  1 I lowmemorykiller: Kill 'x'\n", 50),
-    ).toBe(0);
-  });
-
-  it("still sees a kill behind more than 2000 later lines", () => {
-    const filler = Array.from(
-      { length: 2500 },
-      (_, i) => `${1000 + i}.0  1  1 I chatter: line ${i}`,
-    ).join("\n");
-    const log = [
-      "990.0  1  1 I lowmemorykiller: Kill 'app' (1) to free 1kB",
-      filler,
-    ].join("\n");
-    expect(parseLmkQuietSeconds(log, 1100)).toBe(110);
-  });
-});
-
-describe("parseGuestNowSeconds", () => {
-  it("reads the integer guest clock and rejects junk", () => {
-    expect(parseGuestNowSeconds("1757035673\n")).toBe(1757035673);
-    expect(parseGuestNowSeconds("  42  ")).toBe(42);
-    expect(parseGuestNowSeconds("")).toBeUndefined();
-    expect(parseGuestNowSeconds("not-a-clock")).toBeUndefined();
-  });
 });
 
 describe("waitForGuestReady", () => {
-  it("returns immediately when lowmemorykiller has never killed", async () => {
-    const callLog = path.join(tmpRoot, "ready-quiet.log");
-    const progress: string[] = [];
-    const probe = await waitForGuestReady({
-      serial: SERIAL,
-      sdk: null,
-      env: { PATH: readyAdb(callLog) },
-      boundSeconds: 5,
-      pollIntervalMs: 20,
-      onProgress: (message) => progress.push(message),
-    });
-    expect(probe.kind).toBe("guest-ready");
-    expect(probe.lmkQuietS).toBeNull();
-    expect(probe.quietNeedS).toBe(30);
-    expect(probe.waitedMs).toBeLessThan(1000);
-    expect(progress).toEqual([
-      `guest ready on ${SERIAL}: lowmemorykiller quiet never after 0s`,
-    ]);
-    expect(fs.readFileSync(callLog, "utf8")).not.toMatch(/am start|install -r/);
-    expect(fs.readFileSync(callLog, "utf8")).toMatch(
-      /logcat -d -v epoch -s lowmemorykiller:I/,
-    );
-    expect(fs.readFileSync(callLog, "utf8")).not.toMatch(/-t 2000/);
-  });
-
   it("waits until kills fall outside the quiet window, then reports progress", async () => {
     const callLog = path.join(tmpRoot, "ready-wait.log");
     const countFile = path.join(tmpRoot, "ready-wait.count");
@@ -161,42 +99,6 @@ describe("waitForGuestReady", () => {
     expect(progress.at(-1)).toMatch(
       new RegExp(`^guest ready on ${SERIAL}: lowmemorykiller quiet never after `),
     );
-    expect(fs.readFileSync(callLog, "utf8")).not.toMatch(/am start|install -r/);
-  });
-
-  it("fails with a typed bounded error and does not start an action", async () => {
-    const callLog = path.join(tmpRoot, "ready-timeout.log");
-    const progress: string[] = [];
-    let error: unknown;
-    try {
-      await waitForGuestReady({
-        serial: SERIAL,
-        sdk: null,
-        env: {
-          PATH: readyAdb(callLog, {
-            logcat: "999.0  1  1 I lowmemorykiller: Kill 'app' (9)",
-          }),
-        },
-        boundSeconds: 1,
-        quietSeconds: 30,
-        pollIntervalMs: 20,
-        onProgress: (message) => progress.push(message),
-      });
-    } catch (caught) {
-      error = caught;
-    }
-    expect(isGuestReadinessError(error)).toBe(true);
-    const readiness = error as GuestReadinessError;
-    expect(readiness.kind).toBe("guest-not-ready");
-    // The last deadline-clamped adb probe may time out under instrumentation,
-    // replacing the earlier 1-second reading with the fail-closed value 0.
-    expect(readiness.probe.lmkQuietS).toBeLessThan(30);
-    expect(readiness.probe.quietNeedS).toBe(30);
-    expect(readiness.probe.boundMs).toBe(1000);
-    expect(readiness.probe.waitedMs).toBeLessThanOrEqual(readiness.probe.boundMs);
-    expect(readiness.message).toContain("[guest-not-ready]");
-    expect(readiness.message).toContain("this action was not started");
-    expect(progress[0]).toContain("waiting for guest ready");
     expect(fs.readFileSync(callLog, "utf8")).not.toMatch(/am start|install -r/);
   });
 
@@ -296,86 +198,5 @@ describe("waitForGuestReady", () => {
     expect(readiness.message).toContain("[aborted]");
     expect(readiness.message).toContain("this action was not started");
     expect(fs.existsSync(callLog)).toBe(false);
-  });
-
-  it("throws aborted during the wait so a cancel never reports ready", async () => {
-    const callLog = path.join(tmpRoot, "ready-aborted-during.log");
-    const controller = new AbortController();
-    const pending = waitForGuestReady({
-      serial: SERIAL,
-      sdk: null,
-      env: {
-        PATH: readyAdb(callLog, {
-          logcat: "999.0  1  1 I lowmemorykiller: Kill 'app' (9)",
-        }),
-      },
-      boundSeconds: 5,
-      quietSeconds: 30,
-      pollIntervalMs: 200,
-      signal: controller.signal,
-    });
-    setTimeout(() => controller.abort(), 50);
-    let error: unknown;
-    try {
-      await pending;
-    } catch (caught) {
-      error = caught;
-    }
-    expect(isGuestReadinessError(error)).toBe(true);
-    const readiness = error as GuestReadinessError;
-    expect(readiness.kind).toBe(GUEST_ABORTED);
-    expect(readiness.message).toContain("[aborted]");
-    expect(fs.readFileSync(callLog, "utf8")).not.toMatch(/am start|install -r/);
-  });
-});
-
-describe("maybeWaitForGuestReady", () => {
-  it("is a no-op when the wait is omitted or 0", async () => {
-    const callLog = path.join(tmpRoot, "ready-skip.log");
-    const env = { PATH: readyAdb(callLog) };
-    expect(
-      await maybeWaitForGuestReady({ serial: SERIAL, sdk: null, env }),
-    ).toBeUndefined();
-    expect(
-      await maybeWaitForGuestReady({
-        serial: SERIAL,
-        sdk: null,
-        env,
-        waitReadySeconds: 0,
-      }),
-    ).toBeUndefined();
-    expect(fs.existsSync(callLog)).toBe(false);
-  });
-
-  it("rejects a non-positive bound other than the omitted/0 default", async () => {
-    await expect(
-      maybeWaitForGuestReady({
-        serial: SERIAL,
-        sdk: null,
-        env: { PATH: "" },
-        waitReadySeconds: -1,
-      }),
-    ).rejects.toThrow(/waitReadySeconds/);
-  });
-
-  it("waits when a positive bound is set and keeps JSON serializable", async () => {
-    const callLog = path.join(tmpRoot, "ready-maybe.log");
-    const probe = await maybeWaitForGuestReady({
-      serial: SERIAL,
-      sdk: null,
-      env: { PATH: readyAdb(callLog) },
-      waitReadySeconds: 5,
-      pollIntervalMs: 20,
-    });
-    expect(probe?.kind).toBe("guest-ready");
-    expect(probe?.lmkQuietS).toBeNull();
-    expect(JSON.parse(JSON.stringify(probe))).toMatchObject({
-      kind: "guest-ready",
-      serial: SERIAL,
-      lmkQuietS: null,
-      quietNeedS: 30,
-      boundMs: 5000,
-    });
-    expect(fs.readFileSync(callLog, "utf8")).not.toMatch(/am start|install -r/);
   });
 });

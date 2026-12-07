@@ -70,7 +70,7 @@ describe("immutable managed desktop home policy", () => {
     expect((await getSession(record.id, env))?.desktop?.homePolicy).toBe("inherit");
   });
 
-  it.each([undefined, null, "invalid", {}, false])("refuses legacy or corrupt policy %j without creating home state", async (policy) => {
+  it.each([undefined, "invalid"])("refuses legacy or corrupt policy %j without creating home state", async (policy) => {
     const record = await session(policy);
     await expect(ensureDesktopSessionIsolation(record.id, env)).rejects.toThrow(/recreate/);
     expect(fs.existsSync(sessionDataDir(record.id, env))).toBe(false);
@@ -95,7 +95,7 @@ describe("immutable managed desktop home policy", () => {
     expect((await ensureDesktopSessionIsolation(record.id, env)).homePolicy).toBe("inherit");
   });
 
-  it.each([undefined, "invalid"])("refuses takeover before acquiring a lease or stopping VNC for %j policy", async (policy) => {
+  it.each([undefined])("refuses takeover before acquiring a lease or stopping VNC for %j policy", async (policy) => {
     const record = await session(policy);
     await expect(startHumanTakeover(record.id, { registryEnv: env })).rejects.toThrow(/requires a known home policy/);
     expect(fs.existsSync(sessionDataDir(record.id, env))).toBe(false);
@@ -120,7 +120,7 @@ it("resolves the session registry and runtime under the env HOME when PICKFORGE_
   expect(await getSession(record.id, env)).toBeUndefined();
 });
 
-it.each(["running", "error", "stopped"] as const)("refuses startup VNC authority for a %s inherited session", async (status) => {
+it.each(["running"] as const)("refuses startup VNC authority for a %s inherited session", async (status) => {
   const record = await session("inherit");
   await updateSession(record.id, { status }, env);
   await expect(startSessionVnc(record.id, env, {

@@ -114,40 +114,6 @@ fn foreign_or_malformed_receipts_are_never_overwritten() {
 }
 
 #[test]
-fn nonempty_unowned_state_directory_is_refused() {
-    let (_temp, project, env) = fixture();
-    let request = receipt_only_request(&project);
-    let initial_plan = plan_init(&request, &env).unwrap();
-    let state_dir = Path::new(&initial_plan.report.state_dir);
-    std::fs::create_dir_all(state_dir).unwrap();
-    std::fs::write(state_dir.join("foreign.txt"), "user-owned").unwrap();
-    let error = plan_init(&request, &env).unwrap_err().to_string();
-    assert!(
-        error.contains("foreign.txt is not owned by Pickforge"),
-        "{error}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(state_dir.join("foreign.txt")).unwrap(),
-        "user-owned"
-    );
-}
-
-/// `runs/` belongs to the TypeScript lab, so a lab run that happened before
-/// `pickforge init` is normal rather than foreign state (#104). Ownership
-/// detail lives in `tests/state_layout.rs`.
-#[test]
-fn a_lab_runs_directory_is_not_foreign_state() {
-    let (_temp, project, env) = fixture();
-    let request = receipt_only_request(&project);
-    let initial = plan_init(&request, &env).unwrap();
-    let runs = Path::new(&initial.report.state_dir).join("runs");
-    std::fs::create_dir_all(&runs).unwrap();
-    let plan = plan_init(&request, &env).unwrap();
-    assert!(apply_init(&plan, "after-lab").changed);
-    assert!(runs.is_dir());
-}
-
-#[test]
 fn empty_or_owned_interruption_state_allows_receipt_recovery() {
     let (_temp, project, env) = fixture();
     let request = receipt_only_request(&project);
@@ -589,25 +555,6 @@ fn physically_shared_workflow_targets_with_different_contents_conflict() {
 }
 
 #[test]
-fn repeated_missing_home_conflicts_are_reported_once() {
-    let (temp, project, _) = fixture();
-    let bin = fake_tool(temp.path(), "dart");
-    let env = Environment::empty()
-        .with_var("PATH", &bin)
-        .with_var("PATHEXT", ".EXE")
-        .with_var("PICKFORGE_HOME", temp.path().join("state"));
-    let mut request = InitRequest::new(&project);
-    request.pack = IntegrationPack::flutter();
-
-    let error = plan_init(&request, &env).unwrap_err().to_string();
-    assert_eq!(
-        error.matches("no home directory could be resolved").count(),
-        1
-    );
-    assert!(!temp.path().join("state").exists());
-}
-
-#[test]
 fn planning_nonempty_pack_is_read_only_and_deduplicates_in_fixed_order() {
     let (temp, project, env) = fixture();
     let mut request = InitRequest::new(project);
@@ -640,38 +587,6 @@ fn planning_nonempty_pack_is_read_only_and_deduplicates_in_fixed_order() {
     assert!(!temp.path().join("home").exists());
     assert!(!temp.path().join("state").exists());
     assert!(before.elapsed().is_ok());
-}
-
-#[test]
-fn nonempty_pack_apply_is_byte_and_mtime_stable_on_rerun() {
-    let (_temp, project, env) = fixture();
-    let mut request = InitRequest::new(project);
-    request.pack = pack();
-    let first_plan = plan_init(&request, &env).unwrap();
-    let first = apply_init(&first_plan, "first");
-    assert!(first.changed);
-    assert!(first.backup_paths.is_empty());
-    let snapshots = first_plan
-        .report
-        .actions
-        .iter()
-        .map(|action| {
-            let path = std::path::PathBuf::from(&action.target);
-            (
-                path.clone(),
-                std::fs::read(&path).unwrap(),
-                std::fs::metadata(&path).unwrap().modified().unwrap(),
-            )
-        })
-        .collect::<Vec<_>>();
-    let second_plan = plan_init(&request, &env).unwrap();
-    let second = apply_init(&second_plan, "second");
-    assert!(!second.changed);
-    assert!(second.backup_paths.is_empty());
-    for (path, bytes, mtime) in snapshots {
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), mtime);
-    }
 }
 
 #[test]

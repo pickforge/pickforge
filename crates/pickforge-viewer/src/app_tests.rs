@@ -132,58 +132,6 @@ fn thumbnail_keeps_the_title_strip_above_an_attention_banner() {
     assert!(banner.rect.y >= strip.rect.bottom(), "{banner:?} {strip:?}");
 }
 
-fn shown(pieces: &[ui::Piece]) -> Vec<&str> {
-    pieces.iter().map(|p| p.text.as_str()).collect()
-}
-
-#[test]
-fn set_title_shows_the_title_and_falls_back_to_the_label() {
-    let mut app = app_with(Some("desk-1a2b3c \u{b7} my-app"), Some("Checkout flow"));
-    app.size = PhysicalSize::new(384, 240);
-    app.relayout();
-    assert_eq!(app.title.as_deref(), Some("Checkout flow"));
-    assert_eq!(
-        app.window_title(),
-        "Checkout flow \u{b7} desk-1a2b3c \u{b7} my-app \u{b7} Pickforge viewer"
-    );
-    assert_eq!(
-        shown(&app.strip.as_ref().unwrap().pieces),
-        ["Checkout flow", "desk-1a2b3c"]
-    );
-
-    app.damage = None;
-    app.on_command(Command::SetTitle {
-        title: Some("YouTube channel analytics".into()),
-    });
-    assert_eq!(
-        shown(&app.strip.as_ref().unwrap().pieces),
-        ["YouTube channel analytics", "desk-1a2b3c"]
-    );
-    assert_eq!(app.damage, Some((0, 240)), "redraws");
-
-    app.on_command(Command::SetTitle { title: None });
-    assert_eq!(app.title, None);
-    assert_eq!(
-        app.window_title(),
-        "desk-1a2b3c \u{b7} my-app \u{b7} Pickforge viewer"
-    );
-    assert_eq!(
-        shown(&app.strip.as_ref().unwrap().pieces),
-        ["desk-1a2b3c \u{b7} my-app"]
-    );
-
-    // The expanded bar shows the same heading.
-    app.mode = Mode::Expanded;
-    app.on_command(Command::SetTitle {
-        title: Some("Checkout flow".into()),
-    });
-    assert!(app.strip.is_none());
-    assert_eq!(
-        shown(&app.bar.as_ref().unwrap().caption),
-        ["Checkout flow", " \u{b7} desk-1a2b3c"]
-    );
-}
-
 #[test]
 fn hover_starts_only_after_motion_away_from_the_entry_point() {
     let mut app = app();

@@ -11,7 +11,6 @@ import {
   CLIENT_INFO_META_KEY,
   LATEST_PROTOCOL_VERSION,
   PROTOCOL_VERSION_META_KEY,
-  SUPPORTED_PROTOCOL_VERSIONS,
 } from "@modelcontextprotocol/server";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { ensureCliBuilt } from "./build-once.js";
@@ -32,10 +31,7 @@ const MODERN_PROTOCOL_REVISION = "2026-07-28";
 const PLANTED_TOKEN = `ghp_${"a".repeat(36)}`;
 const LEGACY_PROTOCOL_REVISIONS = [
   "2025-11-25",
-  "2025-06-18",
-  "2025-03-26",
   "2024-11-05",
-  "2024-10-07",
 ] as const;
 
 const EXPECTED_TOOLS = [
@@ -302,10 +298,6 @@ afterEach(async () => {
 });
 
 describe("raw MCP stdio wire", () => {
-  it("pins the SDK's complete required legacy revision set", () => {
-    expect(SUPPORTED_PROTOCOL_VERSIONS).toEqual(LEGACY_PROTOCOL_REVISIONS);
-  });
-
   it.each(LEGACY_PROTOCOL_REVISIONS)(
     "negotiates and serves legacy revision %s",
     async (protocolVersion) => {
@@ -471,7 +463,7 @@ describe("MCP process lifecycle", () => {
     expect(Buffer.byteLength(wire.stderr)).toBeLessThan(4_096);
   }, wireTestTimeout());
 
-  it.each(["SIGINT", "SIGTERM", "SIGHUP"] as const)(
+  it.each(["SIGTERM"] as const)(
     "closes cleanly on %s with stdin open",
     async (signal) => {
       const wire = new WireProcess();

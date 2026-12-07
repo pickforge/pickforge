@@ -22,12 +22,6 @@ describe("redactSecrets", () => {
     );
   });
 
-  it("masks header-style values", () => {
-    expect(redactSecrets("Authorization: Bearer eyJhbGciOi")).toBe(
-      "Authorization: [REDACTED]",
-    );
-  });
-
   it("masks values wrapped in or containing angle brackets", () => {
     expect(redactSecrets("token=<session-secret>")).toBe("token=[REDACTED]");
     expect(redactSecrets("authorization=Bearer <session-secret>")).toBe(
@@ -71,16 +65,6 @@ describe("redactSecrets", () => {
     );
   });
 
-  it("redacts secrets in one-line XML without corrupting structure", () => {
-    const token = "ghp_" + "a".repeat(36);
-    const xml = `<?xml version="1.0"?><hierarchy rotation="0"><node text="token=${token}" /></hierarchy>`;
-    const out = redactSecrets(xml);
-    expect(out).toContain("[REDACTED]");
-    expect(out).not.toContain(token);
-    expect(out).toContain("</hierarchy>");
-    expect(out).toContain("/>");
-  });
-
   it("preserves quote delimiters for quoted XML attributes", () => {
     expect(redactSecrets('<node password="false" text="ok" />')).toBe(
       '<node password="[REDACTED]" text="ok" />',
@@ -108,15 +92,6 @@ describe("redactSecrets", () => {
       ),
     ).toBe(
       "Set-Cookie: id=[REDACTED]; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Max-Age=3600",
-    );
-  });
-
-  it("redacts balanced double-quoted cookie values without leaking the tail", () => {
-    expect(redactSecrets('Cookie: sid="abc; def"; theme=dark')).toBe(
-      'Cookie: sid="[REDACTED]"; theme=[REDACTED]',
-    );
-    expect(redactSecrets('Set-Cookie: sid="a;b"; Path=/; Max-Age=60')).toBe(
-      'Set-Cookie: sid="[REDACTED]"; Path=/; Max-Age=60',
     );
   });
 

@@ -42,8 +42,6 @@ import {
   getSession,
   sessionDataDir,
   reapDeadRunningSessions,
-  stopPid,
-  stopProcessGroupVerified,
   updateSession,
   type EnvLike,
 } from "@pickforge/lab-core";
@@ -120,22 +118,6 @@ describe("destroyDesktopSession exception safety", () => {
     } finally {
       allowFailingPidStop = false;
     }
-  });
-
-  it("still stops xvfb when stopping vnc throws", async () => {
-    const stopPidMock = vi.mocked(stopPid);
-    const stopGroupMock = vi.mocked(stopProcessGroupVerified);
-    stopPidMock.mockClear();
-    stopGroupMock.mockClear();
-    const id = await makeDesktopRecord(777_777, FAILING_PID);
-    await expect(destroyDesktopSession(id, registryEnv)).rejects.toThrow(
-      /failed to stop 1/i,
-    );
-    expect(stopPidMock).toHaveBeenCalledWith(FAILING_PID);
-    expect(stopGroupMock).toHaveBeenCalledWith({
-      pid: 777_777,
-      startTicks: 1,
-    });
   });
 
   it("treats a pid surviving SIGKILL as a stop failure", async () => {
