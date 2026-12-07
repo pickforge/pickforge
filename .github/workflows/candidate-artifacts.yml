@@ -84,7 +84,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Pinned: a binary built on a newer Ubuntu needs a newer glibc and
+          # does not start on this one. `ubuntu-latest` moves without notice.
+          - os: ubuntu-24.04
             rust-target: x86_64-unknown-linux-gnu
             asset-target: linux-x86_64
           - os: macos-15
@@ -138,6 +140,10 @@ jobs:
           strip "release-assets/$asset"
           (cd release-assets && sha256sum "$asset" > "$asset.sha256")
 
+      - name: Check the glibc floor of the Linux assets
+        if: runner.os == 'Linux'
+        run: scripts/check-glibc-floor.sh 2.39 release-assets/pickforge-linux-x86_64 release-assets/pickforge-viewer-linux-x86_64
+
       - uses: actions/upload-artifact@v4
         with:
           name: pickforge-${{ matrix.asset-target }}
@@ -148,7 +154,7 @@ jobs:
   linux-smoke:
     name: Clean Flutter container smoke
     needs: [npm-tarball, rust-binaries]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 

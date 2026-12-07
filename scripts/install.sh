@@ -215,7 +215,14 @@ install_rust_binary() {
   download_file "${release_base_url}/${asset}.sha256" "${temp_dir}/${asset}.sha256"
   verify_checksum "${temp_dir}/${asset}" "${temp_dir}/${asset}.sha256"
   chmod 0755 "${temp_dir}/${asset}"
-  rust_version="$("${temp_dir}/${asset}" --version 2>/dev/null || true)"
+  probe_status=0
+  rust_version="$("${temp_dir}/${asset}" --version 2>"${temp_dir}/version.err")" || probe_status=$?
+  if [ "${probe_status}" -ne 0 ]; then
+    # A binary that cannot start, such as one built for a newer glibc, says why on stderr.
+    echo "error: downloaded Rust binary did not run: --version exited with status ${probe_status}" >&2
+    head -n 5 "${temp_dir}/version.err" >&2
+    return 1
+  fi
   if [ "${rust_version}" != "pickforge ${version}" ]; then
     echo "error: downloaded Rust binary reported \"${rust_version}\"; expected \"pickforge ${version}\"" >&2
     return 1
@@ -236,7 +243,14 @@ install_viewer_binary() {
   download_file "${release_base_url}/${asset}.sha256" "${temp_dir}/${asset}.sha256"
   verify_checksum "${temp_dir}/${asset}" "${temp_dir}/${asset}.sha256"
   chmod 0755 "${temp_dir}/${asset}"
-  viewer_version="$("${temp_dir}/${asset}" --version 2>/dev/null || true)"
+  probe_status=0
+  viewer_version="$("${temp_dir}/${asset}" --version 2>"${temp_dir}/version.err")" || probe_status=$?
+  if [ "${probe_status}" -ne 0 ]; then
+    # A binary that cannot start, such as one built for a newer glibc, says why on stderr.
+    echo "error: downloaded viewer did not run: --version exited with status ${probe_status}" >&2
+    head -n 5 "${temp_dir}/version.err" >&2
+    return 1
+  fi
   if [ "${viewer_version}" != "pickforge-viewer ${version}" ]; then
     echo "error: downloaded viewer reported \"${viewer_version}\"; expected \"pickforge-viewer ${version}\"" >&2
     return 1
