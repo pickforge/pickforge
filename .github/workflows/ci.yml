@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+# A new push to a pull request supersedes its older run. Every other run gets
+# its own group, so no run on main is cancelled.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   dependency-audit:
     runs-on: ubuntu-latest
@@ -134,16 +140,8 @@ jobs:
       # PICKFORGE_REQUIRE_BROWSER makes the browser integration test fail rather
       # than skip if prerequisites are missing. PICKFORGE_CHROME_NO_SANDBOX keeps
       # headed Chrome reliable on the runner without changing the product
-      # default (Chrome's sandbox stays on outside CI).
-      - run: bun run test
-        env:
-          PICKFORGE_REQUIRE_DESKTOP_CAPTURES: "1"
-          PICKFORGE_REQUIRE_DESKTOP_WINDOWS: "1"
-          PICKFORGE_REQUIRE_DESKTOP_WAIT: "1"
-          PICKFORGE_REQUIRE_BROWSER: "1"
-          PICKFORGE_REQUIRE_VIEWER: "1"
-          PICKFORGE_CHROME_NO_SANDBOX: "1"
-
+      # default (Chrome's sandbox stays on outside CI). The suite runs once: the
+      # coverage run fails on a failing test as well as on a threshold.
       - run: bun run test:coverage
         env:
           PICKFORGE_REQUIRE_DESKTOP_CAPTURES: "1"
