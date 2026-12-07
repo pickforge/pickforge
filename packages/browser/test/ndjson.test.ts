@@ -47,6 +47,16 @@ describe("JsonRpcNdjsonBuffer", () => {
     expect(records[1]?.raw.equals(Buffer.from(second))).toBe(true);
     expect(() => decoder.end()).not.toThrow();
   });
+
+  it("rejects a fragmented record before pending memory exceeds its cap", () => {
+    const decoder = new JsonRpcNdjsonBuffer(12);
+    decoder.push("abcd");
+    decoder.push("efgh");
+    decoder.push("ijkl");
+    expect(() => decoder.push("m")).toThrow(
+      "JSON-RPC record exceeds 12 byte limit",
+    );
+  });
 });
 
 describe("pumpJsonRpcNdjson", () => {

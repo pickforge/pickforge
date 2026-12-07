@@ -192,7 +192,7 @@ it.each(["after"])("refuses %s captures on a known capped run before input, whil
   expect((await evidence()).actions.filter((action) => action.tool === "desktop_type").map((action) => action.status)).toEqual(["error", "ok"]);
 });
 
-it.each(["after"])("reports completed input and retained paths when %s captures cross the real cap and attachment is dropped", async (capture) => {
+it.each(["after", "both"])("reports completed input and retained paths when %s captures cross the real cap and attachment is dropped", async (capture) => {
   state.captureBytes = EVIDENCE_MAX_BYTES;
   const result = await call("desktop_type", { ...cases[4]![1], capture });
   expect(result.ok).toBe(false);

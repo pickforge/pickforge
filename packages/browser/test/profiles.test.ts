@@ -99,7 +99,7 @@ describe("persistent browser profiles", () => {
     expect(fs.readdirSync(outside)).toEqual([]);
   });
 
-  it.each([0o750])( "refuses group or other permission bits (%s)", async (mode) => {
+  it.each([0o750, 0o704])( "refuses group or other permission bits (%s)", async (mode) => {
     const dir = await seedProfile();
     fs.chmodSync(dir, mode);
     await expect(claimBrowserProfile("ops", sessionId, env)).rejects.toThrow("mode 0700");

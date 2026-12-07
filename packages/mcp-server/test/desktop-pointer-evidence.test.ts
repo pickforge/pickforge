@@ -148,6 +148,8 @@ it.each([
 it.each<[string, Identity[]]>([
   ["undefined before", [undefined]],
   ["a different pid after", [IDENTITY, { ...IDENTITY, pid: 4243 }]],
+  ["different start ticks after", [IDENTITY, { ...IDENTITY, startTicks: 778 }]],
+  ["a different display after", [IDENTITY, { ...IDENTITY, display: ":98" }]],
   ["a rejection before", ["reject"]],
 ])("drops the coordinate space on %s without blocking input", async (_name, verify) => {
   state.verify = verify;

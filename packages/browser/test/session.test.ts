@@ -676,6 +676,30 @@ describe.skipIf(!hasXvfb)("partial-failure cleanup (fake binaries)", () => {
     expect(await getSession(id, registryEnv)).toBeUndefined();
   }, TEST_TIMEOUT_MS);
 
+  it("rejects Chrome that exits right after answering its pipe", async () => {
+    const env = spawnEnvFor("crash-after-ready");
+    const failure = await rejectionMessage(
+      createBrowserSession({ projectDir, registryEnv, env, cdpTimeoutMs: 3000 }),
+    );
+    expect(failure).toMatch(/^Chrome exited during startup\.\ncdp-endpoint /);
+    expect(failure).toContain("fake Chrome crashed after answering its pipe");
+    expect(failure).not.toContain("did not answer");
+    expect(failure).not.toContain("/devtools/browser/");
+
+    const recordFile = fs
+      .readdirSync(path.join(home, "sessions"))
+      .find((name) => name.endsWith(".json"));
+    if (recordFile === undefined) {
+      throw new Error("Failed create did not preserve its error record");
+    }
+    const id = recordFile.slice(0, -".json".length);
+    const sessionDir = browserSessionLogDir(id, registryEnv);
+    expect(fs.readFileSync(path.join(sessionDir, "cdp-commands.jsonl"), "utf8")).toContain("Browser.getVersion");
+    expect(fs.existsSync(path.join(sessionDir, "cdp-endpoint"))).toBe(false);
+    expect(fs.existsSync(path.join(sessionDir, "profile"))).toBe(false);
+    expect((await getSession(id, registryEnv))?.status).toBe("error");
+  }, TEST_TIMEOUT_MS);
+
   it("cancels startup and cleans up the browser group", async () => {
     const controller = new AbortController();
     setTimeout(() => controller.abort(), 100);
