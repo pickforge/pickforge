@@ -128,6 +128,19 @@ describe("removeChromeTmpAlias", () => {
     }
   });
 
+  it("refuses to remove a real directory at the alias path", async () => {
+    const layout = layoutFor("brow-00000005");
+    fs.mkdirSync(layout.chromeTmpDir, { recursive: true, mode: 0o700 });
+    const canary = path.join(layout.chromeTmpDir, "canary");
+    fs.writeFileSync(canary, "keep");
+    try {
+      await expect(removeChromeTmpAlias(layout)).rejects.toThrow(/unowned/);
+      expect(fs.readFileSync(canary, "utf8")).toBe("keep");
+    } finally {
+      fs.rmSync(layout.chromeTmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("removes an owned alias and leaves the session temp dir contents alone", async () => {
     const layout = layoutFor("brow-00000006");
     await ensureChromeTmpAlias(layout);

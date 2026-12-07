@@ -397,6 +397,50 @@ describe("runDevtoolsMcpRelay", () => {
     });
   });
 
+  it("force-kills a stubborn child after error while aborting held stdin", async () => {
+    const dir = temporaryDirectory();
+    const readyPath = path.join(dir, "child-error-ready");
+    const script = path.join(dir, "child-error-upstream.mjs");
+    fs.writeFileSync(
+      script,
+      [
+        'import fs from "node:fs";',
+        'import net from "node:net";',
+        'process.on("SIGTERM", () => {});',
+        'net.createServer().listen(0, "127.0.0.1");',
+        'fs.writeFileSync(process.env.READY_PATH, "ready");',
+        "process.stdin.resume();",
+      ].join("\n"),
+    );
+    const input = new PassThrough();
+    let childPid: number | undefined;
+    await expect(
+      runDevtoolsMcpRelay({
+        session: fakeSession(),
+        executable: fakeExecutable(script),
+        input,
+        output: collect([]),
+        diagnostics: collect([]),
+        env: { PATH: process.env.PATH, READY_PATH: readyPath },
+        signalSource: new Signals(),
+        shutdownTimeoutMs: 20,
+        spawnProcess: (command, args, options) => {
+          const child = spawn(command, args, options);
+          childPid = child.pid;
+          void waitForFile(readyPath).then(() => {
+            child.emit("error", new Error("synthetic child failure"));
+          });
+          return child;
+        },
+      }),
+    ).rejects.toThrow("child process error: synthetic child failure");
+    if (childPid === undefined) {
+      throw new Error("child pid was not observed");
+    }
+    const observedChildPid = childPid;
+    expect(() => process.kill(observedChildPid, 0)).toThrow();
+  });
+
   it("drains a pending response write and ignores stdin abort after clean exit", async () => {
     const dir = temporaryDirectory();
     const script = path.join(dir, "pending-write-upstream.mjs");
@@ -435,6 +479,36 @@ describe("runDevtoolsMcpRelay", () => {
     expect(settled).toBe(false);
     releaseWrite.resolve();
     await expect(run).resolves.toEqual({ code: 0, signal: null });
+  });
+
+  it("drops a fragmented over-limit diagnostic line without leaking it", async () => {
+    const dir = temporaryDirectory();
+    const script = path.join(dir, "long-diagnostic-upstream.mjs");
+    fs.writeFileSync(
+      script,
+      [
+        'process.stderr.write("secret-");',
+        'process.stderr.write("fragment-");',
+        'process.stderr.write("overflow\\n");',
+      ].join("\n"),
+    );
+    const diagnostics: Buffer[] = [];
+    await expect(
+      runDevtoolsMcpRelay({
+        session: fakeSession(),
+        executable: fakeExecutable(script),
+        input: new PassThrough(),
+        output: collect([]),
+        diagnostics: collect(diagnostics),
+        signalSource: new Signals(),
+        shutdownTimeoutMs: 20,
+        maxDiagnosticLineBytes: 12,
+      }),
+    ).resolves.toEqual({ code: 0, signal: null });
+    const text = Buffer.concat(diagnostics).toString();
+    expect(text).toContain("exceeded 12 bytes and was dropped");
+    expect(text).not.toContain("secret");
+    expect(text).not.toContain("overflow");
   });
 
   it("fails closed and force-kills a hung upstream after malformed child output", async () => {

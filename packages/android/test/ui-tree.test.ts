@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { redactSecrets } from "@pickforge/lab-core";
 import {
   compactUiTree,
+  limitRawUiTree,
   parseWmDensity,
 } from "../src/index.js";
 
@@ -182,6 +183,16 @@ describe("compactUiTree rules", () => {
 });
 
 describe("raw limit, parser and density", () => {
+  it("limits raw XML and reports the full length", () => {
+    const xml = "y".repeat(1_500);
+    expect(limitRawUiTree(xml, 1_000)).toEqual({
+      xml: "y".repeat(1_000),
+      truncated: true,
+      totalChars: 1_500,
+    });
+    expect(limitRawUiTree(xml)).toMatchObject({ truncated: false, totalChars: 1_500 });
+  });
+
   it("prefers the override density", () => {
     expect(parseWmDensity("Physical density: 440\n")).toBe(440);
     expect(parseWmDensity("Physical density: 440\nOverride density: 320\n")).toBe(320);

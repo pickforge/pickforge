@@ -274,6 +274,7 @@ describe("traversal protection", () => {
 describe("symlink protection", () => {
   it.each([
     ["actions", "actions.jsonl"],
+    ["report", "report.html"],
   ])("rejects a symlinked %s evidence file", async (resource, fileName) => {
     const outside = path.join(dirs.root, `outside-${fileName}`);
     fs.writeFileSync(outside, `token=${PLANTED_TOKEN}\n`);
@@ -301,6 +302,7 @@ describe("symlink protection", () => {
 
   it.each([
     ["actions", "actions.jsonl"],
+    ["report", "report.html"],
   ])(
     "rejects a parent-directory swap before opening %s",
     async (resource, fileName) => {

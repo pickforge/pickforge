@@ -121,6 +121,23 @@ describe("linkClaudeCode without the claude binary", () => {
     expect(removed.warning).toContain("close Claude Code");
     expect(await claudeCodeIsRegistered(configPath)).toBe(false);
   });
+
+  it("adds the browser relay only when opted in and unlinks both", async () => {
+    const configPath = path.join(home, ".claude.json");
+    fs.writeFileSync(configPath, JSON.stringify({ mcpServers: {} }));
+    const result = await linkClaudeCode(configPath, cleanEnv, { browser: true });
+    expect(result.changed).toBe(true);
+    const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    expect(config.mcpServers["pickforge-lab-browser"]).toEqual({
+      command: "pickforge-lab",
+      args: ["browser", "devtools-mcp"],
+    });
+    const removed = await unlinkClaudeCode(configPath, cleanEnv);
+    expect(removed.changed).toBe(true);
+    expect(
+      JSON.parse(fs.readFileSync(configPath, "utf8")).mcpServers,
+    ).toBeUndefined();
+  });
 });
 
 describe("linkClaudeCode with the claude binary on PATH", () => {

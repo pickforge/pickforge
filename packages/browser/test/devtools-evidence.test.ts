@@ -333,6 +333,29 @@ describe("DevTools evidence recorder", () => {
     expect(failures).toHaveLength(1);
   });
 
+  it("removes inline screenshots rejected by the evidence cap", async () => {
+    const evidence = await createDevtoolsEvidenceRecorder({
+      projectDir,
+      sessionId: "browser-capped",
+      maxBytes: 1,
+    });
+    expect(evidence).toBeDefined();
+    await evidence!.beforeForward(call(1, "take_screenshot", {}));
+    await evidence!.afterResponse(
+      response(1, {
+        content: [
+          { type: "image", mimeType: "image/png", data: PNG.toString("base64") },
+        ],
+      }),
+    );
+
+    const [manifest] = await listRuns(projectDir);
+    const screenshots = await fs.promises.readdir(
+      path.join(projectDir, ".picklab", "runs", manifest!.runId, "screenshots"),
+    );
+    expect(screenshots).toEqual([]);
+  });
+
   it("keeps inline screenshots whose action crosses the evidence cap", async () => {
     const evidence = await createDevtoolsEvidenceRecorder({
       projectDir,

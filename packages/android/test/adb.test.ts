@@ -274,6 +274,25 @@ describe("waitForBoot polling", () => {
     ).rejects.toThrow(/exited before finishing boot.*\/tmp\/emulator\.log/);
   });
 
+  it("fails when the emulator dies between a positive getprop and success", async () => {
+    const bin = fakeAdbDir("echo 1");
+    let aliveChecks = 0;
+    await expect(
+      waitForBoot({
+        serial: SERIAL,
+        adbPath: path.join(bin, "adb"),
+        timeoutMs: 5_000,
+        pollIntervalMs: 20,
+        isEmulatorAlive: () => {
+          aliveChecks += 1;
+          return aliveChecks < 2;
+        },
+        logPath: "/tmp/emulator.log",
+      }),
+    ).rejects.toThrow(/exited before finishing boot/);
+    expect(aliveChecks).toBe(2);
+  });
+
   it("clamps the per-poll getprop timeout to the remaining boot budget", async () => {
     const bin = fakeAdbDir("sleep 30");
     const start = Date.now();
