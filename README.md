@@ -40,10 +40,24 @@ Linux-only; the Rust CLI also ships for Apple silicon macOS.
 
 The Chrome DevTools relay requires Node.js `^20.19.0`, `^22.12.0`, or `>=23.0.0`.
 
+### Update
+
+```sh
+pickforge-lab update
+```
+
+This installs the latest published release: the npm package with the package
+manager that owns the install (npm or bun), and the Rust binaries that are next
+to `pickforge-lab`. It works only on a global install. The old binaries stay as
+`pickforge.prev` and `pickforge-viewer.prev`. `pickforge-lab update --check`
+reports the latest release and changes nothing. Pickforge never updates on its
+own; see [Update check](#update-check).
+
 ### Prereleases
 
 To opt into the prerelease channel for the TypeScript commands, use
 `npm install -g pickforge@next`. `@next` is not the stable default.
+`pickforge-lab update` never installs a prerelease.
 
 ### PickLab is now Pickforge
 
@@ -800,6 +814,29 @@ Fatal-error telemetry in the `pickforge-lab` CLI and `pickforge-mcp` server is d
 
 In 0.7.1, `PICKLAB_TELEMETRY` is still accepted only when `PICKFORGE_TELEMETRY` is unset, with the same values and one deprecation warning per process. The current name takes precedence, including when empty.
 
+## Update check
+
+A global install of `pickforge-lab` asks GitHub for the latest release at most
+once in 24 hours. It asks after a command that passed and printed text, and it
+waits at most 3 seconds. When a newer release exists, it writes one `note:` line
+to stderr, at most once in 24 hours. Stdout and the exit code do not change.
+With telemetry off, this is the only request that Pickforge's own code sends to
+the internet without being asked. It sends no data except the request itself,
+with a `pickforge/<version>` user agent.
+
+There is no request and no notice in CI, when `PICKFORGE_NO_UPDATE_CHECK` has
+any value, with `--json`, from `pickforge-mcp`, `mcp serve`, `browser
+devtools-mcp`, `doctor` and `update`, from a source checkout, or when the state
+home does not exist. `pickforge-lab doctor` shows what the last lookup found.
+The state is `update-check.json` in the state home (`~/.pickforge/lab`).
+
+`pickforge-lab update` installs a release only when its `update.json` has a
+minisign signature from the key built into the package. It refuses an equal,
+older, or prerelease version. It checks the size and SHA-256 of each Rust binary
+against the signed manifest and runs each new binary once before it changes the
+install. The npm package itself comes from the npm registry at the version that
+the signed manifest names.
+
 ## Support matrix
 
 These boundaries come from the published 0.4.0-beta.1 and 0.4.0-alpha.2
@@ -895,6 +932,7 @@ pickforge-lab agents add --name my-agent --mcp-command "pickforge-lab mcp serve"
 | Agents | `agents list`, `agents install <agent> [--browser]`, `agents link <agent> [--browser]`, `agents unlink <agent>`, `agents doctor`, `agents add` |
 | Browser | `browser devtools-mcp`, `profile list`, `profile delete <name> [--yes]` |
 | MCP | `mcp serve` |
+| Update | `update [--check]` |
 
 Session types: `desktop` (Xvfb, optional VNC), `android` (emulator on the dedicated AVD), `desktop+android`, and `browser` (isolated headed Chrome with CDP on a private Unix socket). Most commands accept `--json` for machine-readable output and `--project-dir` to target another project.
 

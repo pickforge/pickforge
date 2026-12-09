@@ -1,3 +1,4 @@
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { nativeViewerLauncher } from "./viewer/native.js";
 import { createRequire } from "node:module";
@@ -61,12 +62,19 @@ import {
 import { runSetupAndroid } from "./commands/setup-android.js";
 import { runSetupLabUser } from "./commands/setup-lab-user.js";
 import { runTakeoverStatus, runTakeoverWatchdog } from "./commands/takeover.js";
+import { runUpdate } from "./commands/update.js";
 import { runViewerHost } from "./commands/viewer-host.js";
 import { runViewerBridge } from "./commands/viewer-bridge.js";
 import { runWatch } from "./commands/watch.js";
+import { findInstall, runPackageManager } from "./update/install.js";
+import { afterCommand, updateStatus } from "./update/notice.js";
+import { httpsFetch, UPDATE_PUBLIC_KEY } from "./update/release.js";
 
 const require = createRequire(import.meta.url);
 const { version } = require("../package.json") as { version: string };
+/** The folder of `package.json`: one level above this file or its bundle. */
+const packageRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const fetchRelease = httpsFetch(`pickforge/${version}`);
 
 const PROFILES: PickforgeProfile[] = [
   "flutter-desktop",
@@ -127,6 +135,10 @@ function registerProvisioningCommands(program: Command): void {
     .option("--project-dir <dir>", "project directory for config resolution")
     .action(async (opts) => {
       process.exitCode = await runDoctor(opts);
+      if (opts.json !== true) {
+        // The stored answer of the last lookup; doctor makes no request.
+        console.log(`Update: ${updateStatus(process.env, version)}`);
+      }
     });
 
   program
@@ -895,6 +907,68 @@ function registerMcpCommands(program: Command): void {
     });
 }
 
+function registerUpdateCommand(program: Command): void {
+  program
+    .command("update")
+    .description(
+      "Install the latest published release when its manifest has a valid " +
+        "signature: the npm package and the Rust binaries next to pickforge-lab. " +
+        "Pickforge never updates on its own.",
+    )
+    .option("--check", "report the latest release and change nothing")
+    .option("--json", "machine-readable output")
+    .action(async (opts) => {
+      process.exitCode = await runUpdate(opts, {
+        fetch: fetchRelease,
+        publicKey: UPDATE_PUBLIC_KEY,
+        current: version,
+        packageRoot,
+        platform: process.platform,
+        arch: process.arch,
+        run: runPackageManager,
+        env: process.env,
+      });
+    });
+}
+
+/**
+ * Commands that never look for a release and never print the notice: the
+ * servers, the internal commands, and the two that report on updates.
+ */
+const NO_UPDATE_NOTICE = new Set([
+  "internal",
+  "mcp",
+  "update",
+  "doctor",
+  "browser devtools-mcp",
+]);
+
+/** Whether a command, or the group it is in, is in `NO_UPDATE_NOTICE`. */
+function withoutNotice(action: Command): boolean {
+  const names: string[] = [];
+  for (let command = action; command.parent !== null; command = command.parent) {
+    names.unshift(command.name());
+  }
+  return NO_UPDATE_NOTICE.has(names[0] ?? "") || NO_UPDATE_NOTICE.has(names.join(" "));
+}
+
+/** After a text command that passed, tells the user about a newer release. */
+async function updateNotice(action: Command): Promise<void> {
+  const failed = process.exitCode !== undefined && process.exitCode !== 0;
+  if (failed || action.opts().json === true || withoutNotice(action)) {
+    return;
+  }
+  await afterCommand({
+    fetch: fetchRelease,
+    publicKey: UPDATE_PUBLIC_KEY,
+    current: version,
+    env: process.env,
+    now: Date.now(),
+    installed: findInstall(packageRoot) !== undefined,
+    note: (line) => console.error(`note: ${line}`),
+  });
+}
+
 export function buildProgram(): Command {
   const program = new Command()
     .name("pickforge-lab")
@@ -920,6 +994,10 @@ stack traces (which may include command output), plus OS, Node.js, and app
 versions to Sentry. No product analytics, breadcrumbs, or performance tracing.
 In 0.7.1, PICKLAB_TELEMETRY is still a fallback only when PICKFORGE_TELEMETRY is unset,
 with the same values and one deprecation warning per process.
+Update check: a global install asks GitHub for the latest release at most once
+in 24 hours, after a text command, and prints one note when a newer one exists.
+CI or any value of PICKFORGE_NO_UPDATE_CHECK turns it off. Nothing updates on
+its own: pickforge-lab update installs the release.
 `);
 
   registerProvisioningCommands(program);
@@ -931,5 +1009,7 @@ with the same values and one deprecation warning per process.
   registerArtifactCommands(program);
   registerAgentCommands(program);
   registerMcpCommands(program);
+  registerUpdateCommand(program);
+  program.hook("postAction", async (_program, action) => updateNotice(action));
   return program;
 }

@@ -360,6 +360,28 @@ What it does not do, and you must account for:
 
 Planned hardening tracked separately: per-session uid isolation.
 
+## Updates
+
+Pickforge never updates on its own. `pickforge-lab update` trusts one thing: the
+minisign key built into the package. It reads `update.json` from the latest
+published GitHub release and stops unless the signature matches. The manifest
+names the version, and the size and SHA-256 of each Rust binary. A binary that
+does not match is refused before the install changes.
+
+The limits:
+
+- The npm package is not covered by that signature. The update installs
+  `pickforge@<version>` from the npm registry, where the release publishes it
+  with provenance. The signed manifest only fixes the version.
+- The manifest has no expiry date. Someone who can answer for GitHub can serve
+  an older signed manifest and so hide a newer release. They cannot make a
+  client install an older or a changed release.
+- The update lock is a file with a process id, not an operating system lock.
+  Two updates that both replace the lock of a dead process at the same moment
+  can run together.
+- The daily lookup tells GitHub the address of the machine and the installed
+  version. `PICKFORGE_NO_UPDATE_CHECK` turns it off.
+
 ## Reporting a vulnerability
 
 Please report privately. Do not open a public issue for security bugs.

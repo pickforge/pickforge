@@ -204,6 +204,37 @@ jobs:
           sha256sum -c "pickforge-${RELEASE_VERSION}.tgz.sha256"
           echo "TARBALL=$PWD/pickforge-${RELEASE_VERSION}.tgz" >> "$GITHUB_ENV"
 
+      # `pickforge-lab update` trusts only this file and its signature. Both
+      # are made before anything is published, so a missing or wrong key stops
+      # the release while nothing is public.
+      - name: Write the update manifest
+        run: |
+          set -eu
+          node scripts/update-manifest.mjs release-assets "$RELEASE_VERSION"
+          cat release-assets/update.json
+
+      # Only this step gets the key. minisign 0.11 or newer reads a key
+      # without a password and signs prehashed; ubuntu-24.04 has 0.11.
+      - name: Sign the update manifest
+        env:
+          PICKFORGE_UPDATE_KEY: ${{ secrets.PICKFORGE_UPDATE_KEY }}
+        run: |
+          set -eu
+          [ -n "$PICKFORGE_UPDATE_KEY" ] || { echo "::error::PICKFORGE_UPDATE_KEY is not set"; exit 1; }
+          public="$(sed -n 's/^export const UPDATE_PUBLIC_KEY = "\(.*\)";$/\1/p' packages/cli/src/update/release.ts)"
+          [ -n "$public" ] || { echo "::error::cannot read the public key from release.ts"; exit 1; }
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends minisign >/dev/null
+          key="$RUNNER_TEMP/update.key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$PICKFORGE_UPDATE_KEY" > "$key")
+          minisign -S -s "$key" -m release-assets/update.json -t "pickforge $RELEASE_VERSION"
+          # The package of this commit must accept the signature.
+          minisign -V -P "$public" -m release-assets/update.json
+          # pickforge-lab refuses the legacy format, which is not prehashed.
+          [ "$(sed -n 2p release-assets/update.json.minisig | base64 -d | head -c 2)" = ED ] \
+            || { echo "::error::the signature is not prehashed"; exit 1; }
+
       - name: Install npm with trusted publishing support
         run: npm install --global npm@11.5.1
 
@@ -278,6 +309,6 @@ jobs:
             echo "## Published $RELEASE_TAG"
             echo
             echo "- npm: the packed candidate tarball, published with provenance"
-            echo "- GitHub: draft release with the smoked Rust assets and checksums"
+            echo "- GitHub: draft release with the smoked Rust assets, checksums, and the signed update.json"
             echo "- A human still has to review and publish the draft."
           } >> "$GITHUB_STEP_SUMMARY"

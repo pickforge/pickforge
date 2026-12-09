@@ -1,0 +1,50 @@
+import { update, type UpdateDeps } from "../update/install.js";
+import { remember } from "../update/notice.js";
+import { runReported, type CommandResult } from "./shared.js";
+
+export interface UpdateCliOptions {
+  check?: boolean;
+  json?: boolean;
+}
+
+export async function runUpdate(
+  opts: UpdateCliOptions,
+  deps: UpdateDeps,
+): Promise<number> {
+  return runReported(opts, async (): Promise<CommandResult> => {
+    const result = await update(deps, opts.check === true);
+    remember(
+      deps.env,
+      Date.now(),
+      result.status === "available" ? result.latest : undefined,
+    );
+    switch (result.status) {
+      case "current":
+        return {
+          data: { ...result },
+          lines: [`pickforge ${result.version} is the latest release`],
+        };
+      case "available":
+        return {
+          data: { ...result },
+          lines: [
+            `pickforge ${result.latest} is available (this is ${result.current}); ` +
+              "run 'pickforge-lab update'",
+          ],
+        };
+      case "updated":
+        return {
+          data: { ...result },
+          lines: [
+            `updated pickforge ${result.from} to ${result.to}`,
+            ...result.kept.map((file) => `the previous binary is ${file}`),
+            ...(result.skipped.length === 0
+              ? []
+              : [
+                  `not installed next to pickforge-lab, so not updated: ${result.skipped.join(", ")}`,
+                ]),
+          ],
+        };
+    }
+  });
+}
