@@ -187,9 +187,6 @@ async function binariesBehind(
     if (stat === undefined) {
       behind.skipped.push(binary.name);
     } else if ((await versionOf(target)) !== `${binary.name} ${version}`) {
-      if (!stat.isFile()) {
-        throw new Error(`${target} is not a regular file, so it cannot be replaced`);
-      }
       behind.stale.push({ ...binary, target });
     }
   }
@@ -211,6 +208,9 @@ async function stage(
   binary: Binary & { target: string },
   staging: string,
 ): Promise<Staged> {
+  if (!fs.lstatSync(binary.target).isFile()) {
+    throw new Error(`${binary.target} is not a regular file, so it cannot be replaced`);
+  }
   const entry = release.assets[binary.asset];
   if (entry === undefined) {
     throw new Error(`update.json of ${release.version} has no ${binary.asset}`);

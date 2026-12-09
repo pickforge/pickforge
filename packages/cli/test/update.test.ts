@@ -1,6 +1,9 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runUpdate } from "../src/commands/update.js";
@@ -130,17 +133,23 @@ describe("isNewer", () => {
 });
 
 describe("pickforge-lab update", () => {
-  it("does not follow a redirect to a URL that is not HTTPS", async () => {
-    const request = vi
-      .spyOn(globalThis, "fetch")
-      .mockResolvedValue(
-        new Response(null, { status: 302, headers: { location: "http://localhost/update.json" } }),
-      );
+  it("does not follow a redirect to a URL that is not HTTPS, and stops at the size limit", async () => {
+    const answer = (status: number, headers: Record<string, string>, body = "") =>
+      vi.spyOn(https, "get").mockImplementation(((
+        _url: unknown,
+        _options: unknown,
+        callback: (response: unknown) => void,
+      ) => {
+        const response = Object.assign(Readable.from([Buffer.from(body)]), { statusCode: status, headers });
+        queueMicrotask(() => callback(response));
+        return new EventEmitter();
+      }) as never);
 
+    const request = answer(302, { location: "http://localhost/update.json" });
     await expect(httpsFetch("test")(MANIFEST_URL, 10, 1000)).rejects.toThrow("not HTTPS");
     expect(request).toHaveBeenCalledTimes(1);
 
-    request.mockResolvedValue(new Response("x".repeat(11)));
+    answer(200, {}, "x".repeat(11));
     await expect(httpsFetch("test")(MANIFEST_URL, 10, 1000)).rejects.toThrow("larger than 10 bytes");
   });
 
@@ -339,7 +348,7 @@ describe("pickforge-lab update", () => {
     expect(await runUpdate({}, { ...deps, env })).toBe(0);
     expect(log.mock.calls.map(([line]) => line)).toContain("updated pickforge 0.7.1 to 9.9.9");
     expect(await runUpdate({}, { ...deps, env, current: "9.9.9" })).toBe(0);
-    expect(log).toHaveBeenLastCalledWith("pickforge 9.9.9 is the latest release");
+    expect(log).toHaveBeenLastCalledWith("pickforge 9.9.9 is up to date");
     expect(updateStatus(env, "9.9.9", true)).toBe("up to date at the last check");
     expect(updateStatus(env, "9.9.9", false)).toBe("checks are off (this is not a global install)");
   });

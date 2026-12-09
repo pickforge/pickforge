@@ -22,13 +22,13 @@ export async function runUpdate(
       case "current":
         return {
           data: { ...result },
-          lines: [`pickforge ${result.version} is the latest release`],
+          lines: [`pickforge ${result.version} is up to date`],
         };
       case "mixed":
         return {
           data: { ...result },
           lines: [
-            `pickforge ${result.version} is the latest release, but this install has ` +
+            `the npm package is at the latest release, ${result.version}, but this install has ` +
               `${result.behind.join(" and ")} at another version; run 'pickforge-lab update'`,
           ],
         };

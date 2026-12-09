@@ -68,13 +68,15 @@ import { runViewerBridge } from "./commands/viewer-bridge.js";
 import { runWatch } from "./commands/watch.js";
 import { findInstall, runPackageManager } from "./update/install.js";
 import { afterCommand, updateStatus } from "./update/notice.js";
-import { dnsFirst, httpsFetch, UPDATE_PUBLIC_KEY } from "./update/release.js";
+import { httpsFetch, UPDATE_PUBLIC_KEY } from "./update/release.js";
 
 const require = createRequire(import.meta.url);
 const { version } = require("../package.json") as { version: string };
 /** The folder of `package.json`: one level above this file or its bundle. */
 const packageRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const fetchRelease = httpsFetch(`pickforge/${version}`);
+/** For the notice: its DNS queries stop with the time limit. */
+const fetchForNotice = httpsFetch(`pickforge/${version}`, { stoppableDns: true });
 
 const PROFILES: PickforgeProfile[] = [
   "flutter-desktop",
@@ -960,7 +962,7 @@ async function updateNotice(action: Command): Promise<void> {
     return;
   }
   await afterCommand({
-    fetch: dnsFirst(fetchRelease),
+    fetch: fetchForNotice,
     publicKey: UPDATE_PUBLIC_KEY,
     current: version,
     env: process.env,

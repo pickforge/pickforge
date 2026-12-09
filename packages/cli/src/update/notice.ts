@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pickforgeHome, type EnvLike } from "@pickforge/lab-core";
 import { z } from "zod";
-import { lock } from "./lock.js";
+import { leftBehind, lock } from "./lock.js";
 import { isNewer, latestRelease, type Fetch } from "./release.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -83,6 +83,24 @@ function change<T>(env: EnvLike, edit: (state: State) => T | undefined): T | und
   }
 }
 
+/**
+ * `change` for a write that must not get lost. Another command holds the lock
+ * for a moment only, so this tries a few times.
+ */
+function record(env: EnvLike, edit: (state: State) => void): void {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const done = change(env, (state) => {
+      edit(state);
+      return true;
+    });
+    if (done === true) {
+      return;
+    }
+    Atomics.wait(pause, 0, 0, 5);
+  }
+}
+
 /** A day passed since `then`, or the clock moved back. */
 function dayPassed(now: number, then: number): boolean {
   return now - then >= DAY_MS || now < then;
@@ -148,12 +166,11 @@ async function look(deps: NoticeDeps): Promise<void> {
   } catch {
     failed = true;
   }
-  change(deps.env, (state) => {
+  record(deps.env, (state) => {
     state.failed = failed;
     if (!failed) {
       state.latest = latest;
     }
-    return true;
   });
 }
 
@@ -189,9 +206,8 @@ function tell(deps: NoticeDeps): void {
  */
 export function remember(env: EnvLike, now: number, latest: string | undefined): void {
   try {
-    change(env, (state) => {
+    record(env, (state) => {
       Object.assign(state, { checkedAt: now, latest, noticedAt: latest === undefined ? 0 : now, failed: false });
-      return true;
     });
   } catch {
     // The update itself is done; its record is not worth an error.
@@ -205,6 +221,10 @@ export function updateStatus(env: EnvLike, current: string, installed: boolean):
   }
   if (!checksEnabled(env)) {
     return `checks are off (CI or ${NO_CHECK_VAR} is set)`;
+  }
+  const stuck = leftBehind(`${statePath(env)}.lock`);
+  if (stuck !== undefined) {
+    return `checks are stopped: a command that ended left ${stuck}; remove that file`;
   }
   const state = read(env);
   if (state.latest !== undefined && isNewer(state.latest, current)) {

@@ -1,4 +1,7 @@
 import dns from "node:dns";
+import type { IncomingMessage } from "node:http";
+import https from "node:https";
+import type { LookupFunction } from "node:net";
 import { z } from "zod";
 import { verifyMinisign } from "./minisign.js";
 
@@ -28,72 +31,122 @@ export type Fetch = (
   timeoutMs: number,
 ) => Promise<Buffer>;
 
+export interface FetchOptions {
+  /**
+   * Ask DNS with queries that can be stopped, not with the resolver of the
+   * system. That one cannot be stopped, and it keeps the process alive until
+   * it gives up, long after the time limit. The notice sets this, so a
+   * resolver that does not answer does not hold a command.
+   */
+  stoppableDns?: boolean;
+}
+
+/** Whether no DNS query got an answer: each one ran out of time or was stopped. */
+function unanswered(error: unknown): boolean {
+  const errors = error instanceof AggregateError ? (error.errors as NodeJS.ErrnoException[]) : [];
+  return errors.every(({ code }) => code === "ETIMEOUT" || code === "ECANCELLED");
+}
+
+/** A `lookup` for the requests of one `Fetch` call. `signal` stops its queries. */
+function stoppableLookup(signal: AbortSignal): { lookup: LookupFunction; stop: () => void } {
+  // One second for each try, so a second name server gets its turn in time.
+  const resolver = new dns.promises.Resolver({ timeout: 1000, tries: 2 });
+  const stop = (): void => resolver.cancel();
+  signal.addEventListener("abort", stop, { once: true });
+  const lookup: LookupFunction = (hostname, options, callback) => {
+    Promise.any([
+      resolver.resolve4(hostname).then((list) => list.map((address) => ({ address, family: 4 }))),
+      resolver.resolve6(hostname).then((list) => list.map((address) => ({ address, family: 6 }))),
+    ]).then(
+      (found) => {
+        const first = found[0] ?? { address: "", family: 4 };
+        return options.all === true ? callback(null, found) : callback(null, first.address, first.family);
+      },
+      (error: unknown) => {
+        if (signal.aborted || unanswered(error)) {
+          callback(new Error(`DNS did not answer for ${hostname}`), "");
+        } else {
+          // DNS answered that it does not know the name. The resolver of the
+          // system then answers fast too, and it also reads the hosts file.
+          dns.lookup(hostname, options, callback);
+        }
+      },
+    );
+  };
+  return { lookup, stop };
+}
+
+function get(
+  url: string,
+  userAgent: string,
+  signal: AbortSignal,
+  lookup: LookupFunction | undefined,
+): Promise<IncomingMessage> {
+  return new Promise((resolve, reject) => {
+    https
+      .get(url, { agent: false, headers: { "user-agent": userAgent }, lookup, signal }, resolve)
+      .on("error", reject);
+  });
+}
+
+/** Reads `url` and follows its redirects. Every hop must be HTTPS. */
+async function follow(
+  url: string,
+  limit: number,
+  request: (next: string) => Promise<IncomingMessage>,
+): Promise<Buffer> {
+  let next = url;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    if (!next.startsWith("https://")) {
+      throw new Error(`${url} redirects to a URL that is not HTTPS`);
+    }
+    const response = await request(next);
+    const status = response.statusCode ?? 0;
+    const location = response.headers.location;
+    if (status >= 300 && status < 400 && location !== undefined) {
+      response.destroy();
+      next = new URL(location, next).toString();
+      continue;
+    }
+    if (status < 200 || status >= 300) {
+      response.destroy();
+      throw new Error(`${url} answered with status ${status}`);
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of response as AsyncIterable<Buffer>) {
+      size += chunk.length;
+      if (size > limit) {
+        response.destroy();
+        throw new Error(`${url} is larger than ${limit} bytes`);
+      }
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+  }
+  throw new Error(`${url} redirects more than ${MAX_REDIRECTS} times`);
+}
+
 /** The network `Fetch`. Every hop of a redirect must be HTTPS. */
-export function httpsFetch(userAgent: string): Fetch {
+export function httpsFetch(userAgent: string, options: FetchOptions = {}): Fetch {
   return async (url, limit, timeoutMs) => {
     const signal = AbortSignal.timeout(timeoutMs);
-    let next = url;
-    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-      if (!next.startsWith("https://")) {
-        throw new Error(`${url} redirects to a URL that is not HTTPS`);
+    const dnsQueries = options.stoppableDns === true ? stoppableLookup(signal) : undefined;
+    try {
+      return await follow(url, limit, (next) => get(next, userAgent, signal, dnsQueries?.lookup));
+    } catch (error) {
+      if (signal.aborted) {
+        throw new Error(`${url} did not answer within ${timeoutMs} ms`);
       }
-      const response = await fetch(next, {
-        redirect: "manual",
-        signal,
-        headers: { "user-agent": userAgent },
-      });
-      const location = response.headers.get("location");
-      if (response.status >= 300 && response.status < 400 && location !== null) {
-        await response.body?.cancel();
-        next = new URL(location, next).toString();
-        continue;
-      }
-      if (!response.ok || response.body === null) {
-        await response.body?.cancel();
-        throw new Error(`${url} answered with status ${response.status}`);
-      }
-      const chunks: Uint8Array[] = [];
-      let size = 0;
-      for await (const chunk of response.body as AsyncIterable<Uint8Array>) {
-        size += chunk.length;
-        if (size > limit) {
-          throw new Error(`${url} is larger than ${limit} bytes`);
-        }
-        chunks.push(chunk);
-      }
-      return Buffer.concat(chunks);
+      throw error;
+    } finally {
+      dnsQueries?.stop();
     }
-    throw new Error(`${url} redirects more than ${MAX_REDIRECTS} times`);
   };
 }
 
 const RELEASE_VERSION = /^(\d+)\.(\d+)\.(\d+)$/;
 const INSTALLED_VERSION = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
-
-/**
- * A `Fetch` that asks DNS for the host first, with a query that it can stop.
- * `fetch` uses the resolver of the system. That one cannot be stopped, and it
- * keeps the process alive until it gives up, long after the time limit. The
- * notice uses this, so a resolver that does not answer does not hold a
- * command.
- */
-export function dnsFirst(fetch: Fetch): Fetch {
-  return async (url, limit, timeoutMs) => {
-    const started = Date.now();
-    const host = new URL(url).hostname;
-    const resolver = new dns.promises.Resolver({ timeout: timeoutMs, tries: 1 });
-    const timer = setTimeout(() => resolver.cancel(), timeoutMs);
-    try {
-      await Promise.any([resolver.resolve4(host), resolver.resolve6(host)]);
-    } catch {
-      throw new Error(`DNS did not answer for ${host}`);
-    } finally {
-      clearTimeout(timer);
-      resolver.cancel();
-    }
-    return fetch(url, limit, Math.max(1, timeoutMs - (Date.now() - started)));
-  };
-}
 
 const manifestSchema = z.object({
   // The version becomes a part of the signature URL, so it must be `x.y.z`.

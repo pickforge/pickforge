@@ -54,6 +54,16 @@ function free(file: string): void {
 }
 
 /**
+ * The breaker of `file` when a process that is gone left it. No process
+ * removes it, so the lock stays shut until a person does.
+ */
+export function leftBehind(file: string): string | undefined {
+  const breaker = `${file}.break`;
+  const pid = holder(breaker);
+  return pid !== undefined && !alive(pid) ? breaker : undefined;
+}
+
+/**
  * Takes the lock `file` and returns the function that frees it. It does not
  * wait: it throws `LockBusy` when another process holds the lock. A lock
  * whose process is gone is replaced. A process takes or replaces the lock
