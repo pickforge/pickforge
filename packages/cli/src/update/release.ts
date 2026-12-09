@@ -65,8 +65,12 @@ export function httpsFetch(userAgent: string): Fetch {
   };
 }
 
+const RELEASE_VERSION = /^(\d+)\.(\d+)\.(\d+)$/;
+const INSTALLED_VERSION = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
+
 const manifestSchema = z.object({
-  version: z.string(),
+  // The version becomes a part of the signature URL, so it must be `x.y.z`.
+  version: z.string().regex(RELEASE_VERSION),
   assets: z.record(
     z.string(),
     z.object({
@@ -78,9 +82,6 @@ const manifestSchema = z.object({
 
 /** A signed release: its version, and the size and SHA-256 of each file. */
 export type Release = z.infer<typeof manifestSchema>;
-
-const RELEASE_VERSION = /^(\d+)\.(\d+)\.(\d+)$/;
-const INSTALLED_VERSION = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
 
 /**
  * Whether `candidate` is a release that is newer than `current`. A candidate
@@ -103,17 +104,16 @@ export function isNewer(candidate: string, current: string): boolean {
 }
 
 /**
- * The latest published release when it is newer than `current` and its
- * manifest has a signature from `publicKey`. `undefined` when this install is
- * current. The signature is read only for a newer version, from the tag that
- * the manifest names. Both requests together get `timeoutMs`.
+ * The latest published release. Its manifest passed the signature check
+ * against `publicKey`, and nothing else of the manifest is used before that
+ * check. The signature comes from the tag that the manifest names. Both
+ * requests together get `timeoutMs`.
  */
-export async function newerRelease(
+export async function latestRelease(
   fetch: Fetch,
   publicKey: string,
-  current: string,
   timeoutMs: number,
-): Promise<Release | undefined> {
+): Promise<Release> {
   const deadline = Date.now() + timeoutMs;
   const body = await fetch(MANIFEST_URL, MANIFEST_LIMIT, timeoutMs);
   let manifest: Release;
@@ -121,9 +121,6 @@ export async function newerRelease(
     manifest = manifestSchema.parse(JSON.parse(body.toString("utf8")));
   } catch {
     throw new Error("update.json is not a release manifest");
-  }
-  if (!isNewer(manifest.version, current)) {
-    return undefined;
   }
   const signature = await fetch(
     downloadUrl(manifest.version, "update.json.minisig"),

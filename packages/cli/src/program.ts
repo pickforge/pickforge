@@ -137,7 +137,8 @@ function registerProvisioningCommands(program: Command): void {
       process.exitCode = await runDoctor(opts);
       if (opts.json !== true) {
         // The stored answer of the last lookup; doctor makes no request.
-        console.log(`Update: ${updateStatus(process.env, version)}`);
+        const installed = findInstall(packageRoot) !== undefined;
+        console.log(`Update: ${updateStatus(process.env, version, installed)}`);
       }
     });
 

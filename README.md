@@ -50,8 +50,10 @@ This installs the latest published release: the npm package with the package
 manager that owns the install (npm or bun), and the Rust binaries that are next
 to `pickforge-lab`. It works only on a global install. The old binaries stay as
 `pickforge.prev` and `pickforge-viewer.prev`. `pickforge-lab update --check`
-reports the latest release and changes nothing. Pickforge never updates on its
-own; see [Update check](#update-check).
+reports the latest release and changes nothing. When an update stops halfway, or
+the npm package was updated by hand, run it again: it replaces the Rust binaries
+that report another version. Pickforge never updates on its own; see
+[Update check](#update-check).
 
 ### Prereleases
 
@@ -826,13 +828,13 @@ with a `pickforge/<version>` user agent.
 
 There is no request and no notice in CI, when `PICKFORGE_NO_UPDATE_CHECK` has
 any value, with `--json`, from `pickforge-mcp`, `mcp serve`, `browser
-devtools-mcp`, `doctor` and `update`, from a source checkout, or when the state
-home does not exist. `pickforge-lab doctor` shows what the last lookup found.
+devtools-mcp`, `doctor`, `update` and the hidden `internal` commands, from a
+source checkout, or when the state home does not exist. `pickforge-lab doctor` shows what the last lookup found.
 The state is `update-check.json` in the state home (`~/.pickforge/lab`).
 
-`pickforge-lab update` installs a release only when its `update.json` has a
-minisign signature from the key built into the package. It refuses an equal,
-older, or prerelease version. It checks the size and SHA-256 of each Rust binary
+`pickforge-lab update` and the daily lookup use `update.json` only after its
+minisign signature matches the key built into the package. The update installs
+no older and no prerelease version. It checks the size and SHA-256 of each Rust binary
 against the signed manifest and runs each new binary once before it changes the
 install. The npm package itself comes from the npm registry at the version that
 the signed manifest names.

@@ -258,7 +258,7 @@ chmod +x "$ASSET_DIR/pickforge-viewer-linux-x86_64"
 test "$($ASSET_DIR/pickforge-viewer-linux-x86_64 --version)" = "pickforge-viewer $VERSION"
 # `pickforge-lab update` installs this release only with this signature.
 UPDATE_KEY="$(sed -n 's/^export const UPDATE_PUBLIC_KEY = "\(.*\)";$/\1/p' packages/cli/src/update/release.ts)"
-minisign -V -P "$UPDATE_KEY" -m "$ASSET_DIR/update.json"
+minisign -V -H -P "$UPDATE_KEY" -m "$ASSET_DIR/update.json"
 test "$(jq -r .version "$ASSET_DIR/update.json")" = "$VERSION"
 for name in pickforge-linux-x86_64 pickforge-viewer-linux-x86_64 pickforge-macos-arm64; do
   test "$(jq -r --arg name "$name" '.assets[$name].sha256' "$ASSET_DIR/update.json")" \

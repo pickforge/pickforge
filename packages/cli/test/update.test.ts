@@ -101,10 +101,17 @@ function install(manager: "npm" | "bun", binaries = ["pickforge", "pickforge-vie
     },
     env: {},
   };
-  return { root, binDir, deps, runs };
+  return { root, binDir, deps, runs, write };
 }
 
 const read = (file: string): string => fs.readFileSync(file, "utf8");
+
+const SIGNATURE_URL = downloadUrl("9.9.9", "update.json.minisig");
+/** The signature of the fixture, with its four lines changed. */
+function signature(change: (lines: string[]) => Array<string | undefined>): Buffer {
+  const lines = fixture("update.json.minisig").toString("utf8").split("\n");
+  return Buffer.from(change(lines).join("\n"));
+}
 
 describe("isNewer", () => {
   it.each([
@@ -121,20 +128,24 @@ describe("isNewer", () => {
 });
 
 describe("pickforge-lab update", () => {
-  it("refuses a URL that is not HTTPS before it sends a request", async () => {
-    const request = vi.spyOn(globalThis, "fetch");
+  it("does not follow a redirect to a URL that is not HTTPS", async () => {
+    const request = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(
+        new Response(null, { status: 302, headers: { location: "http://localhost/update.json" } }),
+      );
 
-    await expect(httpsFetch("test")("http://localhost/update.json", 10, 1000)).rejects.toThrow(
-      "not HTTPS",
-    );
+    await expect(httpsFetch("test")(MANIFEST_URL, 10, 1000)).rejects.toThrow("not HTTPS");
+    expect(request).toHaveBeenCalledTimes(1);
 
-    expect(request).not.toHaveBeenCalled();
+    request.mockResolvedValue(new Response("x".repeat(11)));
+    await expect(httpsFetch("test")(MANIFEST_URL, 10, 1000)).rejects.toThrow("larger than 10 bytes");
   });
 
   it("moves the npm package and the Rust binaries to the signed release", async () => {
     const { root, binDir, deps, runs } = install("npm");
     // A lock that a dead process left does not block the update.
-    fs.writeFileSync(path.join(binDir, ".pickforge-update.lock"), "999999999");
+    fs.symlinkSync("999999999", path.join(binDir, ".pickforge-update.lock"));
 
     const result = await update(deps, false);
 
@@ -148,7 +159,7 @@ describe("pickforge-lab update", () => {
     expect(runs).toEqual([
       {
         command: "npm",
-        args: ["install", "--global", "--prefix", root, "pickforge@9.9.9"],
+        args: ["install", "--global", "--engine-strict", "--prefix", root, "pickforge@9.9.9"],
         bunInstall: undefined,
       },
     ]);
@@ -185,6 +196,24 @@ describe("pickforge-lab update", () => {
     ],
     ["a signature from another key", {}, UPDATE_PUBLIC_KEY, "from another key"],
     [
+      "a changed trusted comment",
+      { [SIGNATURE_URL]: signature((lines) => [lines[0], lines[1], `${lines[2]}!`, lines[3]]) },
+      TEST_KEY,
+      "does not match update.json",
+    ],
+    [
+      "a signature that is not prehashed",
+      {
+        [SIGNATURE_URL]: signature((lines) => {
+          const legacy = Buffer.from(lines[1] ?? "", "base64");
+          legacy.write("Ed", "latin1");
+          return [lines[0], legacy.toString("base64"), lines[2], lines[3]];
+        }),
+      },
+      TEST_KEY,
+      "not a prehashed signature",
+    ],
+    [
       "a changed binary",
       { [downloadUrl("9.9.9", "pickforge-linux-x86_64")]: Buffer.from("#!/bin/sh\necho hacked 9.9.9\n") },
       TEST_KEY,
@@ -214,18 +243,46 @@ describe("pickforge-lab update", () => {
     expect(fs.existsSync(path.join(binDir, "pickforge.prev"))).toBe(false);
   });
 
-  it("reads no signature and changes nothing for a version that is not newer", async () => {
+  it("changes nothing for a release that is not newer, and still checks its signature", async () => {
     const { deps, runs } = install("npm");
-    const { fetch, requests } = server();
+    const edited = { [MANIFEST_URL]: Buffer.concat([fixture("update.json"), Buffer.from(" ")]) };
 
-    const result = await update({ ...deps, fetch, current: "99.0.0" }, false);
+    const result = await update({ ...deps, current: "99.0.0" }, false);
 
     expect(result).toEqual({ status: "current", version: "99.0.0" });
-    expect(requests).toEqual([MANIFEST_URL]);
+    await expect(
+      update({ ...deps, fetch: server(edited).fetch, current: "99.0.0" }, false),
+    ).rejects.toThrow("does not match update.json");
     expect(runs).toEqual([]);
   });
 
-  it("only reports with --check, and waits for a running update", async () => {
+  it("replaces only the binaries when the package is at the release already", async () => {
+    const { binDir, deps, runs, write } = install("npm");
+    // An update that stopped after the package manager, or a plain `npm install`.
+    write("9.9.9");
+
+    const result = await update({ ...deps, current: "9.9.9" }, false);
+
+    expect(result).toMatchObject({ status: "updated", from: "9.9.9", to: "9.9.9" });
+    expect(runs).toEqual([]);
+    expect(read(path.join(binDir, "pickforge-viewer"))).toContain("pickforge-viewer 9.9.9");
+    expect(await update({ ...deps, current: "9.9.9" }, false)).toEqual({
+      status: "current",
+      version: "9.9.9",
+    });
+  });
+
+  it("stops before the package changes when it cannot keep an old binary", async () => {
+    const { binDir, deps, runs } = install("npm");
+    fs.mkdirSync(path.join(binDir, "pickforge-viewer.prev"));
+
+    await expect(update(deps, false)).rejects.toThrow("pickforge-viewer.prev is not a regular file");
+
+    expect(runs).toEqual([]);
+    expect(read(path.join(binDir, "pickforge"))).toContain("pickforge 0.7.1");
+  });
+
+  it("only reports with --check, and stops for a running update", async () => {
     const { binDir, deps, runs } = install("npm");
 
     expect(await update(deps, true)).toEqual({
@@ -233,8 +290,11 @@ describe("pickforge-lab update", () => {
       current: "0.7.1",
       latest: "9.9.9",
     });
-    fs.writeFileSync(path.join(binDir, ".pickforge-update.lock"), String(process.pid));
+    const lock = path.join(binDir, ".pickforge-update.lock");
+    fs.symlinkSync(String(process.pid), lock);
     await expect(update(deps, false)).rejects.toThrow("another pickforge update is running");
+    // A lock of a live process stays.
+    expect(fs.readlinkSync(lock)).toBe(String(process.pid));
 
     expect(runs).toEqual([]);
   });
@@ -260,13 +320,14 @@ describe("pickforge-lab update", () => {
     expect(log).toHaveBeenLastCalledWith(
       "pickforge 9.9.9 is available (this is 0.7.1); run 'pickforge-lab update'",
     );
-    expect(updateStatus(env, "0.7.1")).toContain("pickforge 9.9.9 is available");
+    expect(updateStatus(env, "0.7.1", true)).toContain("pickforge 9.9.9 is available");
 
     expect(await runUpdate({}, { ...deps, env })).toBe(0);
     expect(log.mock.calls.map(([line]) => line)).toContain("updated pickforge 0.7.1 to 9.9.9");
     expect(await runUpdate({}, { ...deps, env, current: "9.9.9" })).toBe(0);
     expect(log).toHaveBeenLastCalledWith("pickforge 9.9.9 is the latest release");
-    expect(updateStatus(env, "9.9.9")).toBe("up to date at the last check");
+    expect(updateStatus(env, "9.9.9", true)).toBe("up to date at the last check");
+    expect(updateStatus(env, "9.9.9", false)).toBe("checks are off (this is not a global install)");
   });
 });
 
@@ -334,6 +395,40 @@ describe("update notice", () => {
 
     expect(calls).toBe(1);
     expect(notes).toEqual([]);
-    expect(updateStatus(deps.env, "0.7.1")).toBe("the last check got no answer");
+    expect(updateStatus(deps.env, "0.7.1", true)).toBe("the last check failed");
+  });
+
+  it("tells once when two commands run at the same moment", async () => {
+    const { deps, notes, home } = notice();
+    const old = deps.now - 2 * DAY_MS;
+    fs.writeFileSync(
+      path.join(home, "update-check.json"),
+      JSON.stringify({ checkedAt: old, latest: "9.9.9", noticedAt: old, failed: false }),
+    );
+    let answer = (): void => {};
+    const waiting = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    const slow: Fetch = async (url, limit, timeoutMs) => {
+      await waiting;
+      return deps.fetch(url, limit, timeoutMs);
+    };
+
+    const first = afterCommand({ ...deps, fetch: slow });
+    await afterCommand(deps);
+    answer();
+    await first;
+
+    expect(notes).toHaveLength(1);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("does not fail when it cannot write the state", async () => {
+    const { deps, notes, home } = notice();
+    fs.chmodSync(home, 0o000);
+
+    await expect(afterCommand(deps)).resolves.toBeUndefined();
+
+    fs.chmodSync(home, 0o700);
+    expect(notes).toEqual([]);
   });
 });

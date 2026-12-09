@@ -5,7 +5,7 @@ import path from "node:path";
 import {
   downloadUrl,
   isNewer,
-  newerRelease,
+  latestRelease,
   type Fetch,
   type Release,
 } from "./release.js";
@@ -97,6 +97,7 @@ export type UpdateResult =
   | { status: "available"; current: string; latest: string }
   | {
       status: "updated";
+      /** The version of the npm package before. It equals `to` when only binaries were behind. */
       from: string;
       to: string;
       /** The old binaries, kept next to the new ones. */
@@ -146,7 +147,10 @@ function versionOf(file: string, args: string[] = []): Promise<string> {
   });
 }
 
-function alive(pid: number): boolean {
+function alive(pid: number | undefined): boolean {
+  if (pid === undefined) {
+    return false;
+  }
   try {
     process.kill(pid, 0);
     return true;
@@ -155,48 +159,125 @@ function alive(pid: number): boolean {
   }
 }
 
+/** The process that holds a lock, or `undefined` when no lock is there. */
+function holder(file: string): number | undefined {
+  try {
+    const pid = Number(fs.readlinkSync(file));
+    return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Makes `file` a symbolic link to the id of this process. That is one call,
+ * so a lock never exists without its holder. `false` when `file` exists.
+ */
+function claim(file: string): boolean {
+  try {
+    fs.symlinkSync(String(process.pid), file);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST") {
+      return false;
+    }
+    throw new Error(
+      `cannot write to ${path.dirname(file)} (${code ?? message(error)}); ` +
+        "this install belongs to another user or is read-only",
+    );
+  }
+}
+
+/** Removes a lock that this process holds. */
+function free(file: string): void {
+  if (holder(file) === process.pid) {
+    fs.rmSync(file, { force: true });
+  }
+}
+
 /**
  * Takes the update lock of an install and returns the function that frees it.
- * The lock is a file with the process id. A lock whose process is gone is
- * replaced. Two updates that replace the same dead lock at the same moment
- * can both get it; Node has no advisory file lock to close that gap.
+ * A lock whose process is gone is replaced. Only the process that holds the
+ * second lock, the breaker, removes a lock, and it looks at the lock again
+ * first. So two updates cannot remove the lock of each other.
  */
 function lock(binDir: string): () => void {
   const file = path.join(binDir, LOCK_FILE);
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const breaker = `${file}.break`;
+  if (claim(file)) {
+    return () => free(file);
+  }
+  if (!alive(holder(file)) && claim(breaker)) {
     try {
-      fs.writeFileSync(file, String(process.pid), { flag: "wx" });
-      return () => fs.rmSync(file, { force: true });
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST") {
-        throw new Error(
-          `cannot write to ${binDir} (${code ?? message(error)}); ` +
-            "this install belongs to another user or is read-only",
-        );
+      if (!alive(holder(file))) {
+        fs.rmSync(file, { force: true });
       }
-      let owner = Number.NaN;
-      try {
-        owner = Number(fs.readFileSync(file, "utf8"));
-      } catch {
-        // The owner removed it between the two calls; try again.
+      if (claim(file)) {
+        return () => free(file);
       }
-      if (Number.isInteger(owner) && owner > 0 && alive(owner)) {
-        break;
-      }
-      fs.rmSync(file, { force: true });
+    } finally {
+      free(breaker);
     }
   }
-  throw new Error("another pickforge update is running");
+  const pid = holder(file);
+  throw new Error(
+    alive(pid)
+      ? `another pickforge update is running (process ${pid} holds ${file}; ` +
+          "remove that file when the process is not an update)"
+      : `another pickforge update is running, or one stopped and left ${breaker}; ` +
+          "remove that file when no update runs",
+  );
+}
+
+/** Whether the install has nothing to take from a release of `version`. */
+function ahead(installed: string, version: string): boolean {
+  return installed !== version && !isNewer(version, installed);
+}
+
+interface Behind {
+  /** The installed binaries that do not report the version of the release. */
+  stale: Array<Binary & { target: string }>;
+  /** The binaries of this platform that are not installed. */
+  skipped: string[];
+}
+
+/** Runs each installed Rust binary and compares what it reports with `version`. */
+async function binariesBehind(
+  deps: UpdateDeps,
+  install: Install,
+  version: string,
+): Promise<Behind> {
+  const behind: Behind = { stale: [], skipped: [] };
+  for (const binary of platformBinaries(deps.platform, deps.arch)) {
+    const target = path.join(install.binDir, binary.name);
+    const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (stat === undefined) {
+      behind.skipped.push(binary.name);
+    } else if (!stat.isFile()) {
+      throw new Error(`${target} is not a regular file, so it cannot be replaced`);
+    } else if ((await versionOf(target)) !== `${binary.name} ${version}`) {
+      behind.stale.push({ ...binary, target });
+    }
+  }
+  return behind;
+}
+
+interface Staged {
+  target: string;
+  /** The new binary, in the staging folder. */
+  file: string;
+  /** A copy of the old binary, in the staging folder. */
+  previous: string;
 }
 
 /** Downloads one binary into `staging`, checks it against the manifest, and runs it. */
 async function stage(
   deps: UpdateDeps,
   release: Release,
-  binary: Binary,
+  binary: Binary & { target: string },
   staging: string,
-): Promise<string> {
+): Promise<Staged> {
   const entry = release.assets[binary.asset];
   if (entry === undefined) {
     throw new Error(`update.json of ${release.version} has no ${binary.asset}`);
@@ -218,7 +299,36 @@ async function stage(
   if (reported !== expected) {
     throw new Error(`the new ${binary.name} reported "${reported}"; expected "${expected}"`);
   }
-  return file;
+  return { target: binary.target, file, previous: keep(binary.target, staging) };
+}
+
+/**
+ * Copies the old binary into `staging`. The copy is made before the install
+ * changes, so only renames inside one folder are left for after that.
+ */
+function keep(target: string, staging: string): string {
+  const kept = fs.lstatSync(`${target}.prev`, { throwIfNoEntry: false });
+  if (kept !== undefined && !kept.isFile()) {
+    throw new Error(`${target}.prev is not a regular file, so the old binary cannot go there`);
+  }
+  const previous = path.join(staging, `${path.basename(target)}.prev`);
+  try {
+    fs.linkSync(target, previous);
+  } catch {
+    fs.copyFileSync(target, previous);
+  }
+  return previous;
+}
+
+function packageCommand(install: Install, version: string): { args: string[]; text: string } {
+  const spec = `pickforge@${version}`;
+  if (install.manager === "bun") {
+    const args = ["add", "--global", spec];
+    return { args, text: `BUN_INSTALL=${install.root} bun ${args.join(" ")}` };
+  }
+  // npm only warns about a Node.js that the package does not support.
+  const args = ["install", "--global", "--engine-strict", "--prefix", install.root, spec];
+  return { args, text: `npm ${args.join(" ")}` };
 }
 
 /** Installs `pickforge@<version>` into the install with its package manager. */
@@ -226,13 +336,10 @@ async function installPackage(
   deps: UpdateDeps,
   install: Install,
   version: string,
+  from: string,
 ): Promise<void> {
-  const spec = `pickforge@${version}`;
   const command = install.manager;
-  const args =
-    command === "bun"
-      ? ["add", "--global", spec]
-      : ["install", "--global", "--prefix", install.root, spec];
+  const { args, text } = packageCommand(install, version);
   const env = command === "bun" ? { ...deps.env, BUN_INSTALL: install.root } : deps.env;
   let code: number;
   try {
@@ -241,72 +348,79 @@ async function installPackage(
     throw new Error(`${command} did not start: ${message(error)}`);
   }
   if (code !== 0) {
-    throw new Error(`${command} ${args.join(" ")} failed with exit code ${code}`);
+    throw new Error(`${text} failed with exit code ${code}`);
   }
   const reported = await versionOf(process.execPath, [
     path.join(install.binDir, "pickforge-lab"),
   ]);
   if (reported !== version) {
     throw new Error(
-      `after ${command} finished, pickforge-lab reported "${reported}"; expected "${version}"`,
+      `after ${command} finished, pickforge-lab reported "${reported}"; expected ` +
+        `"${version}". Go back to ${from} with: ${packageCommand(install, from).text}`,
     );
   }
 }
 
-/** Renames `file` over `target` and keeps the old target as `<target>.prev`. */
-function swap(target: string, file: string, version: string): string {
-  const previous = `${target}.prev`;
+/** Moves the new binary to `target` and the old one to `<target>.prev`. */
+function replace(staged: Staged, version: string): string {
+  const previous = `${staged.target}.prev`;
   try {
-    fs.rmSync(previous, { force: true });
-    try {
-      fs.linkSync(target, previous);
-    } catch {
-      fs.copyFileSync(target, previous);
-    }
-    fs.renameSync(file, target);
+    fs.renameSync(staged.previous, previous);
+    fs.renameSync(staged.file, staged.target);
   } catch (error) {
     throw new Error(
-      `the npm package is now ${version}, but ${target} was not replaced: ` +
-        `${message(error)}. Repair the install with: ${INSTALLER}`,
+      `the npm package is ${version}, but ${staged.target} was not replaced: ` +
+        `${message(error)}. Run 'pickforge-lab update' again to replace it`,
     );
   }
   return previous;
 }
 
+/** Brings the npm package and the installed binaries to `release`. */
 async function installRelease(
   deps: UpdateDeps,
   install: Install,
   release: Release,
   from: string,
 ): Promise<UpdateResult> {
+  const { stale, skipped } = await binariesBehind(deps, install, release.version);
+  const packageBehind = isNewer(release.version, from);
+  if (!packageBehind && stale.length === 0) {
+    return { status: "current", version: from };
+  }
   const staging = fs.mkdtempSync(path.join(install.binDir, ".pickforge-update-"));
   try {
-    const staged: Array<{ target: string; file: string }> = [];
-    const skipped: string[] = [];
-    for (const binary of platformBinaries(deps.platform, deps.arch)) {
-      const target = path.join(install.binDir, binary.name);
-      const stat = fs.lstatSync(target, { throwIfNoEntry: false });
-      if (stat === undefined) {
-        skipped.push(binary.name);
-      } else if (!stat.isFile()) {
-        throw new Error(`${target} is not a regular file, so it cannot be replaced`);
-      } else {
-        staged.push({ target, file: await stage(deps, release, binary, staging) });
-      }
+    const staged: Staged[] = [];
+    for (const binary of stale) {
+      staged.push(await stage(deps, release, binary, staging));
     }
     // The binaries are ready. Only now does anything of the install change.
-    await installPackage(deps, install, release.version);
-    const kept = staged.map(({ target, file }) => swap(target, file, release.version));
+    if (packageBehind) {
+      await installPackage(deps, install, release.version, from);
+    }
+    const kept = staged.map((entry) => replace(entry, release.version));
     return { status: "updated", from, to: release.version, kept, skipped };
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
   }
 }
 
+/** Whether the package or an installed binary is behind `release`. */
+async function behind(
+  deps: UpdateDeps,
+  install: Install,
+  release: Release,
+  newer: boolean,
+): Promise<boolean> {
+  return newer || (await binariesBehind(deps, install, release.version)).stale.length > 0;
+}
+
 /**
- * Installs the latest published release when it is newer and signed. With
- * `checkOnly`, it reports and changes nothing. The npm package and the Rust
- * binaries that are installed next to `pickforge-lab` move to one version.
+ * Installs the latest published release when its manifest is signed and a
+ * part of this install is behind it. With `checkOnly`, it reports and changes
+ * nothing. The npm package and the Rust binaries that are installed next to
+ * `pickforge-lab` move to one version, so a second run repairs an update that
+ * stopped between the package and the binaries.
  */
 export async function update(
   deps: UpdateDeps,
@@ -319,17 +433,16 @@ export async function update(
         `update itself. Install the latest release with: ${INSTALLER}`,
     );
   }
-  const release = await newerRelease(
-    deps.fetch,
-    deps.publicKey,
-    deps.current,
-    LOOKUP_TIMEOUT_MS,
-  );
-  if (release === undefined) {
-    return { status: "current", version: deps.current };
-  }
+  const release = await latestRelease(deps.fetch, deps.publicKey, LOOKUP_TIMEOUT_MS);
+  const newer = isNewer(release.version, deps.current);
+  const current: UpdateResult = { status: "current", version: deps.current };
   if (checkOnly) {
-    return { status: "available", current: deps.current, latest: release.version };
+    return newer ? { status: "available", current: deps.current, latest: release.version } : current;
+  }
+  // With nothing to do, the install is not written to, so this answer also
+  // comes on an install that this user cannot change.
+  if (ahead(deps.current, release.version) || !(await behind(deps, install, release, newer))) {
+    return current;
   }
   const unlock = lock(install.binDir);
   try {
@@ -339,7 +452,7 @@ export async function update(
         fs.readFileSync(path.join(install.packageRoot, "package.json"), "utf8"),
       ) as { version: string }
     ).version;
-    if (!isNewer(release.version, onDisk)) {
+    if (ahead(onDisk, release.version)) {
       return { status: "current", version: onDisk };
     }
     return await installRelease(deps, install, release, onDisk);

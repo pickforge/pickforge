@@ -213,8 +213,16 @@ jobs:
           node scripts/update-manifest.mjs release-assets "$RELEASE_VERSION"
           cat release-assets/update.json
 
-      # Only this step gets the key. minisign 0.11 or newer reads a key
-      # without a password and signs prehashed; ubuntu-24.04 has 0.11.
+      # minisign 0.11 or newer reads a key without a password and signs
+      # prehashed. The install is its own step, so it runs without the key.
+      - name: Install minisign
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends minisign >/dev/null
+          minisign -v
+
+      # Only this step gets the key.
       - name: Sign the update manifest
         env:
           PICKFORGE_UPDATE_KEY: ${{ secrets.PICKFORGE_UPDATE_KEY }}
@@ -223,8 +231,6 @@ jobs:
           [ -n "$PICKFORGE_UPDATE_KEY" ] || { echo "::error::PICKFORGE_UPDATE_KEY is not set"; exit 1; }
           public="$(sed -n 's/^export const UPDATE_PUBLIC_KEY = "\(.*\)";$/\1/p' packages/cli/src/update/release.ts)"
           [ -n "$public" ] || { echo "::error::cannot read the public key from release.ts"; exit 1; }
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends minisign >/dev/null
           key="$RUNNER_TEMP/update.key"
           trap 'rm -f "$key"' EXIT
           (umask 077; printf '%s\n' "$PICKFORGE_UPDATE_KEY" > "$key")

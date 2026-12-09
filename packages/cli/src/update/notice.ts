@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pickforgeHome, type EnvLike } from "@pickforge/lab-core";
 import { z } from "zod";
-import { isNewer, newerRelease, type Fetch } from "./release.js";
+import { isNewer, latestRelease, type Fetch } from "./release.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const NOTICE_TIMEOUT_MS = 3_000;
@@ -17,7 +17,7 @@ const stateSchema = z.object({
   latest: z.string().optional(),
   /** When the last notice was written. */
   noticedAt: z.number(),
-  /** Whether the last lookup got no answer. */
+  /** Whether the last lookup got no answer, or one that it could not trust. */
   failed: z.boolean(),
 });
 type State = z.infer<typeof stateSchema>;
@@ -52,7 +52,11 @@ function write(env: EnvLike, state: State): boolean {
     fs.renameSync(staging, file);
     return true;
   } catch {
-    fs.rmSync(staging, { force: true });
+    try {
+      fs.rmSync(staging, { force: true });
+    } catch {
+      // A state home that cannot be read has no staging file to remove.
+    }
     return false;
   }
 }
@@ -84,6 +88,14 @@ export interface NoticeDeps {
  * creates the state home: without a writable state file it does nothing.
  */
 export async function afterCommand(deps: NoticeDeps): Promise<void> {
+  try {
+    await lookAndTell(deps);
+  } catch {
+    // A notice never fails the command that it follows.
+  }
+}
+
+async function lookAndTell(deps: NoticeDeps): Promise<void> {
   if (!deps.installed || !checksEnabled(deps.env)) {
     return;
   }
@@ -96,17 +108,14 @@ export async function afterCommand(deps: NoticeDeps): Promise<void> {
       return;
     }
     try {
-      const release = await newerRelease(
-        deps.fetch,
-        deps.publicKey,
-        deps.current,
-        NOTICE_TIMEOUT_MS,
-      );
-      state.latest = release?.version;
+      const release = await latestRelease(deps.fetch, deps.publicKey, NOTICE_TIMEOUT_MS);
+      state.latest = isNewer(release.version, deps.current) ? release.version : undefined;
       state.failed = false;
     } catch {
       state.failed = true;
     }
+    // Another command can have told the user while this one waited.
+    state.noticedAt = read(deps.env).noticedAt;
     write(deps.env, state);
   }
   if (
@@ -130,7 +139,10 @@ export function remember(env: EnvLike, now: number, latest: string | undefined):
 }
 
 /** What the last lookup found, for `doctor`. It makes no request. */
-export function updateStatus(env: EnvLike, current: string): string {
+export function updateStatus(env: EnvLike, current: string, installed: boolean): string {
+  if (!installed) {
+    return "checks are off (this is not a global install)";
+  }
   if (!checksEnabled(env)) {
     return `checks are off (CI or ${NO_CHECK_VAR} is set)`;
   }
@@ -141,5 +153,5 @@ export function updateStatus(env: EnvLike, current: string): string {
   if (state.checkedAt === 0) {
     return "not checked yet";
   }
-  return state.failed ? "the last check got no answer" : "up to date at the last check";
+  return state.failed ? "the last check failed" : "up to date at the last check";
 }
