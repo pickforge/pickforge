@@ -68,7 +68,7 @@ import { runViewerBridge } from "./commands/viewer-bridge.js";
 import { runWatch } from "./commands/watch.js";
 import { findInstall, runPackageManager } from "./update/install.js";
 import { afterCommand, updateStatus } from "./update/notice.js";
-import { httpsFetch, UPDATE_PUBLIC_KEY } from "./update/release.js";
+import { dnsFirst, httpsFetch, UPDATE_PUBLIC_KEY } from "./update/release.js";
 
 const require = createRequire(import.meta.url);
 const { version } = require("../package.json") as { version: string };
@@ -945,7 +945,7 @@ const NO_UPDATE_NOTICE = new Set([
 ]);
 
 /** Whether a command, or the group it is in, is in `NO_UPDATE_NOTICE`. */
-function withoutNotice(action: Command): boolean {
+export function withoutNotice(action: Command): boolean {
   const names: string[] = [];
   for (let command = action; command.parent !== null; command = command.parent) {
     names.unshift(command.name());
@@ -960,11 +960,11 @@ async function updateNotice(action: Command): Promise<void> {
     return;
   }
   await afterCommand({
-    fetch: fetchRelease,
+    fetch: dnsFirst(fetchRelease),
     publicKey: UPDATE_PUBLIC_KEY,
     current: version,
     env: process.env,
-    now: Date.now(),
+    now: Date.now,
     installed: findInstall(packageRoot) !== undefined,
     note: (line) => console.error(`note: ${line}`),
   });

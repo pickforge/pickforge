@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runUpdate } from "../src/commands/update.js";
+import { buildProgram, withoutNotice } from "../src/program.js";
 import { update, type UpdateDeps } from "../src/update/install.js";
 import { afterCommand, updateStatus, type NoticeDeps } from "../src/update/notice.js";
 import {
@@ -22,6 +23,7 @@ const fixture = (name: string): Buffer => fs.readFileSync(path.join(FIXTURES, na
 // update.pub is a minisign public file: a comment line, then the key.
 const TEST_KEY = fixture("update.pub").toString("utf8").trim().split("\n")[1] ?? "";
 const DAY_MS = 24 * 60 * 60 * 1000;
+const START = 1_800_000_000_000;
 
 let dir: string;
 beforeEach(() => {
@@ -272,6 +274,18 @@ describe("pickforge-lab update", () => {
     });
   });
 
+  it("reports with --check the binaries that are behind, and changes nothing", async () => {
+    const { binDir, deps, write } = install("npm");
+    write("9.9.9");
+
+    expect(await update({ ...deps, current: "9.9.9" }, true)).toEqual({
+      status: "mixed",
+      version: "9.9.9",
+      behind: ["pickforge", "pickforge-viewer"],
+    });
+    expect(read(path.join(binDir, "pickforge"))).toContain("pickforge 0.7.1");
+  });
+
   it("stops before the package changes when it cannot keep an old binary", async () => {
     const { binDir, deps, runs } = install("npm");
     fs.mkdirSync(path.join(binDir, "pickforge-viewer.prev"));
@@ -342,7 +356,7 @@ describe("update notice", () => {
       publicKey: TEST_KEY,
       current: "0.7.1",
       env: { PICKFORGE_HOME: home },
-      now: 1_800_000_000_000,
+      now: () => START,
       installed: true,
       note: (line) => notes.push(line),
       ...overrides,
@@ -354,16 +368,34 @@ describe("update notice", () => {
     const { deps, requests, notes } = notice();
 
     await afterCommand(deps);
-    await afterCommand({ ...deps, now: deps.now + DAY_MS - 1 });
+    await afterCommand({ ...deps, now: () => START + DAY_MS - 1 });
 
     expect(notes).toEqual([
       "pickforge 9.9.9 is available (this is 0.7.1); run 'pickforge-lab update'",
     ]);
     expect(requests).toHaveLength(2);
 
-    await afterCommand({ ...deps, now: deps.now + DAY_MS });
+    await afterCommand({ ...deps, now: () => START + DAY_MS });
     expect(notes).toHaveLength(2);
     expect(requests).toHaveLength(4);
+  });
+
+  it("knows the commands that get no notice in the real command tree", () => {
+    const program = buildProgram();
+    const command = (line: string) =>
+      line.split(" ").reduce((group, name) => {
+        const found = group.commands.find((entry) => entry.name() === name);
+        if (found === undefined) {
+          throw new Error(`pickforge-lab has no command ${line}`);
+        }
+        return found;
+      }, program);
+    const internal = command("internal").commands[0]?.name() ?? "";
+
+    for (const line of ["mcp serve", "browser devtools-mcp", "doctor", "update", `internal ${internal}`]) {
+      expect(withoutNotice(command(line)), line).toBe(true);
+    }
+    expect(withoutNotice(command("init"))).toBe(false);
   });
 
   const silent: Array<[string, Partial<NoticeDeps>]> = [
@@ -391,7 +423,7 @@ describe("update notice", () => {
     };
 
     await afterCommand({ ...deps, fetch });
-    await afterCommand({ ...deps, fetch, now: deps.now + 1000 });
+    await afterCommand({ ...deps, fetch, now: () => START + 1000 });
 
     expect(calls).toBe(1);
     expect(notes).toEqual([]);
@@ -400,7 +432,7 @@ describe("update notice", () => {
 
   it("tells once when two commands run at the same moment", async () => {
     const { deps, notes, home } = notice();
-    const old = deps.now - 2 * DAY_MS;
+    const old = START - 2 * DAY_MS;
     fs.writeFileSync(
       path.join(home, "update-check.json"),
       JSON.stringify({ checkedAt: old, latest: "9.9.9", noticedAt: old, failed: false }),
@@ -414,8 +446,13 @@ describe("update notice", () => {
       return deps.fetch(url, limit, timeoutMs);
     };
 
-    const first = afterCommand({ ...deps, fetch: slow });
-    await afterCommand(deps);
+    // One clock for both commands. The second one starts a moment later.
+    let clock = START;
+    const now = (): number => clock;
+
+    const first = afterCommand({ ...deps, now, fetch: slow });
+    clock += 1;
+    await afterCommand({ ...deps, now });
     answer();
     await first;
 

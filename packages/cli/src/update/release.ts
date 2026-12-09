@@ -1,3 +1,4 @@
+import dns from "node:dns";
 import { z } from "zod";
 import { verifyMinisign } from "./minisign.js";
 
@@ -48,6 +49,7 @@ export function httpsFetch(userAgent: string): Fetch {
         continue;
       }
       if (!response.ok || response.body === null) {
+        await response.body?.cancel();
         throw new Error(`${url} answered with status ${response.status}`);
       }
       const chunks: Uint8Array[] = [];
@@ -67,6 +69,31 @@ export function httpsFetch(userAgent: string): Fetch {
 
 const RELEASE_VERSION = /^(\d+)\.(\d+)\.(\d+)$/;
 const INSTALLED_VERSION = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
+
+/**
+ * A `Fetch` that asks DNS for the host first, with a query that it can stop.
+ * `fetch` uses the resolver of the system. That one cannot be stopped, and it
+ * keeps the process alive until it gives up, long after the time limit. The
+ * notice uses this, so a resolver that does not answer does not hold a
+ * command.
+ */
+export function dnsFirst(fetch: Fetch): Fetch {
+  return async (url, limit, timeoutMs) => {
+    const started = Date.now();
+    const host = new URL(url).hostname;
+    const resolver = new dns.promises.Resolver({ timeout: timeoutMs, tries: 1 });
+    const timer = setTimeout(() => resolver.cancel(), timeoutMs);
+    try {
+      await Promise.any([resolver.resolve4(host), resolver.resolve6(host)]);
+    } catch {
+      throw new Error(`DNS did not answer for ${host}`);
+    } finally {
+      clearTimeout(timer);
+      resolver.cancel();
+    }
+    return fetch(url, limit, Math.max(1, timeoutMs - (Date.now() - started)));
+  };
+}
 
 const manifestSchema = z.object({
   // The version becomes a part of the signature URL, so it must be `x.y.z`.

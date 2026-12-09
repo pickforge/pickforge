@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { lock, LockBusy } from "./lock.js";
 import {
   downloadUrl,
   isNewer,
@@ -94,6 +95,8 @@ export interface UpdateDeps {
 
 export type UpdateResult =
   | { status: "current"; version: string }
+  /** The package is at the latest release, but these installed binaries report another version. */
+  | { status: "mixed"; version: string; behind: string[] }
   | { status: "available"; current: string; latest: string }
   | {
       status: "updated";
@@ -147,87 +150,16 @@ function versionOf(file: string, args: string[] = []): Promise<string> {
   });
 }
 
-function alive(pid: number | undefined): boolean {
-  if (pid === undefined) {
-    return false;
-  }
+/** Takes the update lock of an install and returns the function that frees it. */
+function lockInstall(binDir: string): () => void {
   try {
-    process.kill(pid, 0);
-    return true;
+    return lock(path.join(binDir, LOCK_FILE));
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-/** The process that holds a lock, or `undefined` when no lock is there. */
-function holder(file: string): number | undefined {
-  try {
-    const pid = Number(fs.readlinkSync(file));
-    return Number.isInteger(pid) && pid > 0 ? pid : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Makes `file` a symbolic link to the id of this process. That is one call,
- * so a lock never exists without its holder. `false` when `file` exists.
- */
-function claim(file: string): boolean {
-  try {
-    fs.symlinkSync(String(process.pid), file);
-    return true;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "EEXIST") {
-      return false;
+    if (error instanceof LockBusy) {
+      throw new Error(`another pickforge update is running (${error.message})`);
     }
-    throw new Error(
-      `cannot write to ${path.dirname(file)} (${code ?? message(error)}); ` +
-        "this install belongs to another user or is read-only",
-    );
+    throw error;
   }
-}
-
-/** Removes a lock that this process holds. */
-function free(file: string): void {
-  if (holder(file) === process.pid) {
-    fs.rmSync(file, { force: true });
-  }
-}
-
-/**
- * Takes the update lock of an install and returns the function that frees it.
- * A lock whose process is gone is replaced. Only the process that holds the
- * second lock, the breaker, removes a lock, and it looks at the lock again
- * first. So two updates cannot remove the lock of each other.
- */
-function lock(binDir: string): () => void {
-  const file = path.join(binDir, LOCK_FILE);
-  const breaker = `${file}.break`;
-  if (claim(file)) {
-    return () => free(file);
-  }
-  if (!alive(holder(file)) && claim(breaker)) {
-    try {
-      if (!alive(holder(file))) {
-        fs.rmSync(file, { force: true });
-      }
-      if (claim(file)) {
-        return () => free(file);
-      }
-    } finally {
-      free(breaker);
-    }
-  }
-  const pid = holder(file);
-  throw new Error(
-    alive(pid)
-      ? `another pickforge update is running (process ${pid} holds ${file}; ` +
-          "remove that file when the process is not an update)"
-      : `another pickforge update is running, or one stopped and left ${breaker}; ` +
-          "remove that file when no update runs",
-  );
 }
 
 /** Whether the install has nothing to take from a release of `version`. */
@@ -254,9 +186,10 @@ async function binariesBehind(
     const stat = fs.lstatSync(target, { throwIfNoEntry: false });
     if (stat === undefined) {
       behind.skipped.push(binary.name);
-    } else if (!stat.isFile()) {
-      throw new Error(`${target} is not a regular file, so it cannot be replaced`);
     } else if ((await versionOf(target)) !== `${binary.name} ${version}`) {
+      if (!stat.isFile()) {
+        throw new Error(`${target} is not a regular file, so it cannot be replaced`);
+      }
       behind.stale.push({ ...binary, target });
     }
   }
@@ -405,16 +338,6 @@ async function installRelease(
   }
 }
 
-/** Whether the package or an installed binary is behind `release`. */
-async function behind(
-  deps: UpdateDeps,
-  install: Install,
-  release: Release,
-  newer: boolean,
-): Promise<boolean> {
-  return newer || (await binariesBehind(deps, install, release.version)).stale.length > 0;
-}
-
 /**
  * Installs the latest published release when its manifest is signed and a
  * part of this install is behind it. With `checkOnly`, it reports and changes
@@ -435,16 +358,22 @@ export async function update(
   }
   const release = await latestRelease(deps.fetch, deps.publicKey, LOOKUP_TIMEOUT_MS);
   const newer = isNewer(release.version, deps.current);
-  const current: UpdateResult = { status: "current", version: deps.current };
-  if (checkOnly) {
-    return newer ? { status: "available", current: deps.current, latest: release.version } : current;
+  if (checkOnly && newer) {
+    return { status: "available", current: deps.current, latest: release.version };
   }
   // With nothing to do, the install is not written to, so this answer also
   // comes on an install that this user cannot change.
-  if (ahead(deps.current, release.version) || !(await behind(deps, install, release, newer))) {
-    return current;
+  const behind =
+    newer || ahead(deps.current, release.version)
+      ? []
+      : (await binariesBehind(deps, install, release.version)).stale.map(({ name }) => name);
+  if (!newer && behind.length === 0) {
+    return { status: "current", version: deps.current };
   }
-  const unlock = lock(install.binDir);
+  if (checkOnly) {
+    return { status: "mixed", version: deps.current, behind };
+  }
+  const unlock = lockInstall(install.binDir);
   try {
     // Another update can have finished since this process started.
     const onDisk = (

@@ -51,8 +51,8 @@ manager that owns the install (npm or bun), and the Rust binaries that are next
 to `pickforge-lab`. It works only on a global install. The old binaries stay as
 `pickforge.prev` and `pickforge-viewer.prev`. `pickforge-lab update --check`
 reports the latest release and changes nothing. When an update stops halfway, or
-the npm package was updated by hand, run it again: it replaces the Rust binaries
-that report another version. Pickforge never updates on its own; see
+the npm package was updated by hand, `--check` names the Rust binaries that are
+at another version, and a second `pickforge-lab update` replaces them. Pickforge never updates on its own; see
 [Update check](#update-check).
 
 ### Prereleases

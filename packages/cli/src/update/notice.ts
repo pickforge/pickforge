@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pickforgeHome, type EnvLike } from "@pickforge/lab-core";
 import { z } from "zod";
+import { lock } from "./lock.js";
 import { isNewer, latestRelease, type Fetch } from "./release.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -61,6 +62,27 @@ function write(env: EnvLike, state: State): boolean {
   }
 }
 
+/**
+ * Reads the state, lets `edit` change it, and writes it. A lock makes that one
+ * step for all processes. `undefined` when `edit` returns it, when another
+ * process has the lock, and when the state home is missing or read-only.
+ */
+function change<T>(env: EnvLike, edit: (state: State) => T | undefined): T | undefined {
+  let unlock: () => void;
+  try {
+    unlock = lock(`${statePath(env)}.lock`);
+  } catch {
+    return undefined;
+  }
+  try {
+    const state = read(env);
+    const result = edit(state);
+    return result !== undefined && write(env, state) ? result : undefined;
+  } finally {
+    unlock();
+  }
+}
+
 /** A day passed since `then`, or the clock moved back. */
 function dayPassed(now: number, then: number): boolean {
   return now - then >= DAY_MS || now < then;
@@ -75,7 +97,8 @@ export interface NoticeDeps {
   publicKey: string;
   current: string;
   env: EnvLike;
-  now: number;
+  /** The time in Unix milliseconds. It is read again after the lookup. */
+  now: () => number;
   /** Whether this is a global install that `pickforge-lab update` can update. */
   installed: boolean;
   /** Writes one notice line. */
@@ -84,49 +107,79 @@ export interface NoticeDeps {
 
 /**
  * Runs after a command. At most once in 24 hours it looks for a newer release,
- * and at most once in 24 hours it writes one notice. It never throws and never
- * creates the state home: without a writable state file it does nothing.
+ * and at most once in 24 hours it writes one notice. Of commands that run at
+ * the same moment, one does each. It never throws and never creates the state
+ * home: without a writable state file it does nothing.
  */
 export async function afterCommand(deps: NoticeDeps): Promise<void> {
   try {
-    await lookAndTell(deps);
+    if (deps.installed && checksEnabled(deps.env)) {
+      await look(deps);
+      tell(deps);
+    }
   } catch {
     // A notice never fails the command that it follows.
   }
 }
 
-async function lookAndTell(deps: NoticeDeps): Promise<void> {
-  if (!deps.installed || !checksEnabled(deps.env)) {
+/** Asks for the latest release when no command did in the last 24 hours. */
+async function look(deps: NoticeDeps): Promise<void> {
+  // Most commands stop at this read, without the lock.
+  if (!dayPassed(deps.now(), read(deps.env).checkedAt)) {
     return;
   }
-  const state = read(deps.env);
-  if (dayPassed(deps.now, state.checkedAt)) {
-    // The time is written before the request, so commands that run at the
-    // same moment see it and do not ask again.
-    state.checkedAt = deps.now;
-    if (!write(deps.env, state)) {
-      return;
+  // The command that writes the time is the one that asks.
+  const mine = change(deps.env, (state) => {
+    const now = deps.now();
+    if (!dayPassed(now, state.checkedAt)) {
+      return undefined;
     }
-    try {
-      const release = await latestRelease(deps.fetch, deps.publicKey, NOTICE_TIMEOUT_MS);
-      state.latest = isNewer(release.version, deps.current) ? release.version : undefined;
-      state.failed = false;
-    } catch {
-      state.failed = true;
-    }
-    // Another command can have told the user while this one waited.
-    state.noticedAt = read(deps.env).noticedAt;
-    write(deps.env, state);
+    state.checkedAt = now;
+    return true;
+  });
+  if (mine !== true) {
+    return;
   }
-  if (
+  let latest: string | undefined;
+  let failed = false;
+  try {
+    const release = await latestRelease(deps.fetch, deps.publicKey, NOTICE_TIMEOUT_MS);
+    latest = isNewer(release.version, deps.current) ? release.version : undefined;
+  } catch {
+    failed = true;
+  }
+  change(deps.env, (state) => {
+    state.failed = failed;
+    if (!failed) {
+      state.latest = latest;
+    }
+    return true;
+  });
+}
+
+/** Writes the notice when a newer release is known and no command told in the last 24 hours. */
+function tell(deps: NoticeDeps): void {
+  // The time is read with the state, so a notice of a command that ran a
+  // moment ago does not look like a clock that moved back.
+  const owed = (state: State, now: number): string | undefined =>
     state.latest !== undefined &&
     isNewer(state.latest, deps.current) &&
-    dayPassed(deps.now, state.noticedAt)
-  ) {
-    state.noticedAt = deps.now;
-    if (write(deps.env, state)) {
-      deps.note(available(state.latest, deps.current));
+    dayPassed(now, state.noticedAt)
+      ? state.latest
+      : undefined;
+  if (owed(read(deps.env), deps.now()) === undefined) {
+    return;
+  }
+  const latest = change(deps.env, (state) => {
+    const now = deps.now();
+    const version = owed(state, now);
+    if (version !== undefined) {
+      state.noticedAt = now;
     }
+    return version;
+  });
+  if (latest !== undefined) {
+    deps.note(available(latest, deps.current));
   }
 }
 
@@ -135,7 +188,14 @@ async function lookAndTell(deps: NoticeDeps): Promise<void> {
  * ask again nor repeat on that day what the user just read.
  */
 export function remember(env: EnvLike, now: number, latest: string | undefined): void {
-  write(env, { checkedAt: now, latest, noticedAt: latest === undefined ? 0 : now, failed: false });
+  try {
+    change(env, (state) => {
+      Object.assign(state, { checkedAt: now, latest, noticedAt: latest === undefined ? 0 : now, failed: false });
+      return true;
+    });
+  } catch {
+    // The update itself is done; its record is not worth an error.
+  }
 }
 
 /** What the last lookup found, for `doctor`. It makes no request. */

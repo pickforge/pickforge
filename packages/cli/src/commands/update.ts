@@ -24,6 +24,14 @@ export async function runUpdate(
           data: { ...result },
           lines: [`pickforge ${result.version} is the latest release`],
         };
+      case "mixed":
+        return {
+          data: { ...result },
+          lines: [
+            `pickforge ${result.version} is the latest release, but this install has ` +
+              `${result.behind.join(" and ")} at another version; run 'pickforge-lab update'`,
+          ],
+        };
       case "available":
         return {
           data: { ...result },
