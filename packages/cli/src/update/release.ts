@@ -1,7 +1,6 @@
-import dns from "node:dns";
+import dns, { type LookupAddress } from "node:dns";
 import type { IncomingMessage } from "node:http";
 import https from "node:https";
-import type { LookupAddress } from "node:dns";
 import type { LookupFunction } from "node:net";
 import { z } from "zod";
 import { verifyMinisign } from "./minisign.js";
@@ -38,8 +37,9 @@ export interface FetchOptions {
    * system. That one cannot be stopped, and it keeps the process alive until
    * it gives up, long after the time limit. The notice sets this, so a
    * resolver that does not answer does not hold a command. These queries do
-   * not read the hosts file. With a proxy from the environment, Node.js
-   * resolves the proxy host with the resolver of the system.
+   * not read the hosts file. Such a request also goes around a proxy from
+   * the environment, because Node.js resolves a proxy host with the resolver
+   * of the system.
    */
   stoppableDns?: boolean;
 }
@@ -63,11 +63,12 @@ function stoppableLookup(signal: AbortSignal): { lookup: LookupFunction; stop: (
         found[1] = list.map((address) => ({ address, family: 6 }));
       }),
     ];
-    const pause = new Promise<void>((resolve) => {
-      setTimeout(resolve, OTHER_FAMILY_MS).unref();
-    });
+    const pause = (): Promise<void> =>
+      new Promise((resolve) => {
+        setTimeout(resolve, OTHER_FAMILY_MS).unref();
+      });
     Promise.any(queries)
-      .then(() => Promise.race([Promise.allSettled(queries), pause]))
+      .then(() => Promise.race([Promise.allSettled(queries), pause()]))
       .then(
         () => {
           // IPv4 first. Node.js tries the next address when one does not connect.
@@ -94,8 +95,11 @@ function get(
   lookup: LookupFunction | undefined,
 ): Promise<IncomingMessage> {
   return new Promise((resolve, reject) => {
+    // An agent of its own has no proxy. The default agent has the proxy of
+    // the environment, and its proxy host cannot get the stoppable lookup.
+    const agent = lookup === undefined ? undefined : false;
     https
-      .get(url, { headers: { "user-agent": userAgent }, lookup, signal }, resolve)
+      .get(url, { agent, headers: { "user-agent": userAgent }, lookup, signal }, resolve)
       .on("error", reject);
   });
 }

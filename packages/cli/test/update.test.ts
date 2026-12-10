@@ -410,6 +410,10 @@ describe("update notice", () => {
   const silent: Array<[string, Partial<NoticeDeps>]> = [
     ["CI has a value", { env: { CI: "false" } }],
     ["the opt-out has a value", { env: { PICKFORGE_NO_UPDATE_CHECK: "0" } }],
+    [
+      "Node.js uses a proxy from the environment",
+      { env: { NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: "http://proxy.example:3128" } },
+    ],
     ["the install is not a global install", { installed: false }],
     ["the state home does not exist", { env: { PICKFORGE_HOME: "/nonexistent/pickforge-home" } }],
   ];

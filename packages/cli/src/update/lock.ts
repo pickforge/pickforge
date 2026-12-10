@@ -63,12 +63,13 @@ const BREAKER_AGE_MS = 10_000;
  */
 export function leftBehind(file: string): string | undefined {
   const breaker = `${file}.break`;
-  const stat = fs.lstatSync(breaker, { throwIfNoEntry: false });
-  if (stat === undefined) {
+  try {
+    const old = Date.now() - fs.lstatSync(breaker).mtimeMs >= BREAKER_AGE_MS;
+    return old || !alive(holder(breaker)) ? breaker : undefined;
+  } catch {
+    // No breaker, or a folder that this user cannot read.
     return undefined;
   }
-  const old = Date.now() - stat.mtimeMs >= BREAKER_AGE_MS;
-  return old || !alive(holder(breaker)) ? breaker : undefined;
 }
 
 /**

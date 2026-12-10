@@ -237,10 +237,6 @@ async function stage(
  * changes, so only renames inside one folder are left for after that.
  */
 function keep(target: string, staging: string): string {
-  const kept = fs.lstatSync(`${target}.prev`, { throwIfNoEntry: false });
-  if (kept !== undefined && !kept.isFile()) {
-    throw new Error(`${target}.prev is not a regular file, so the old binary cannot go there`);
-  }
   const previous = path.join(staging, `${path.basename(target)}.prev`);
   try {
     fs.linkSync(target, previous);
@@ -318,9 +314,14 @@ async function installRelease(
   if (!packageBehind && stale.length === 0) {
     return { status: "current", version: from };
   }
+  // Before the first download: what cannot be replaced or kept stops the update.
   for (const { target } of stale) {
     if (!fs.lstatSync(target).isFile()) {
       throw new Error(`${target} is not a regular file, so it cannot be replaced`);
+    }
+    const kept = fs.lstatSync(`${target}.prev`, { throwIfNoEntry: false });
+    if (kept !== undefined && !kept.isFile()) {
+      throw new Error(`${target}.prev is not a regular file, so the old binary cannot go there`);
     }
   }
   const staging = fs.mkdtempSync(path.join(install.binDir, ".pickforge-update-"));

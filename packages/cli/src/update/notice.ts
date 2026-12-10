@@ -31,9 +31,23 @@ function isSet(value: string | undefined): boolean {
   return value !== undefined && value !== "";
 }
 
-/** No lookup and no notice in CI, or when the user turned them off. */
+/**
+ * Why there is no lookup and no notice: in CI, when the user turned them off,
+ * and when Node.js uses a proxy from the environment. The lookup cannot use
+ * that proxy and keep its time limit; `pickforge-lab update` does use it.
+ */
+function offReason(env: EnvLike): string | undefined {
+  if (isSet(env.CI) || isSet(env[NO_CHECK_VAR])) {
+    return `CI or ${NO_CHECK_VAR} is set`;
+  }
+  if (env.NODE_USE_ENV_PROXY === "1" && (isSet(env.HTTPS_PROXY) || isSet(env.https_proxy))) {
+    return "Node.js uses a proxy from the environment";
+  }
+  return undefined;
+}
+
 export function checksEnabled(env: EnvLike): boolean {
-  return !isSet(env.CI) && !isSet(env[NO_CHECK_VAR]);
+  return offReason(env) === undefined;
 }
 
 function statePath(env: EnvLike): string {
@@ -225,8 +239,9 @@ export function updateStatus(env: EnvLike, current: string, installed: boolean):
   if (!installed) {
     return "checks are off (this is not a global install)";
   }
-  if (!checksEnabled(env)) {
-    return `checks are off (CI or ${NO_CHECK_VAR} is set)`;
+  const off = offReason(env);
+  if (off !== undefined) {
+    return `checks are off (${off})`;
   }
   const stuck = leftBehind(`${statePath(env)}.lock`);
   if (stuck !== undefined) {
