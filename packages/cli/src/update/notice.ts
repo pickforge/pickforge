@@ -7,6 +7,8 @@ import { isNewer, latestRelease, type Fetch } from "./release.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const NOTICE_TIMEOUT_MS = 3_000;
+/** A lookup that stored no answer for this long is over: its command stopped or lost the state lock. */
+const LOST_LOOKUP_MS = 60_000;
 const STATE_FILE = "update-check.json";
 /** Any value of this variable turns the lookup and the notice off. */
 export const NO_CHECK_VAR = "PICKFORGE_NO_UPDATE_CHECK";
@@ -20,6 +22,8 @@ const stateSchema = z.object({
   noticedAt: z.number(),
   /** Whether the last lookup got no answer, or one that it could not trust. */
   failed: z.boolean(),
+  /** A lookup started at `checkedAt` and its answer is not stored yet. */
+  pending: z.boolean().optional(),
 });
 type State = z.infer<typeof stateSchema>;
 
@@ -83,24 +87,6 @@ function change<T>(env: EnvLike, edit: (state: State) => T | undefined): T | und
   }
 }
 
-/**
- * `change` for a write that must not get lost. Another command holds the lock
- * for a moment only, so this tries a few times.
- */
-function record(env: EnvLike, edit: (state: State) => void): void {
-  const pause = new Int32Array(new SharedArrayBuffer(4));
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const done = change(env, (state) => {
-      edit(state);
-      return true;
-    });
-    if (done === true) {
-      return;
-    }
-    Atomics.wait(pause, 0, 0, 5);
-  }
-}
-
 /** A day passed since `then`, or the clock moved back. */
 function dayPassed(now: number, then: number): boolean {
   return now - then >= DAY_MS || now < then;
@@ -140,19 +126,28 @@ export async function afterCommand(deps: NoticeDeps): Promise<void> {
   }
 }
 
-/** Asks for the latest release when no command did in the last 24 hours. */
+/** A lookup is due: none started in the last 24 hours, or the last one stored no answer. */
+function due(state: State, now: number): boolean {
+  return (
+    dayPassed(now, state.checkedAt) ||
+    (state.pending === true && now - state.checkedAt >= LOST_LOOKUP_MS)
+  );
+}
+
+/** Asks for the latest release when a lookup is due. */
 async function look(deps: NoticeDeps): Promise<void> {
   // Most commands stop at this read, without the lock.
-  if (!dayPassed(deps.now(), read(deps.env).checkedAt)) {
+  if (!due(read(deps.env), deps.now())) {
     return;
   }
   // The command that writes the time is the one that asks.
   const mine = change(deps.env, (state) => {
     const now = deps.now();
-    if (!dayPassed(now, state.checkedAt)) {
+    if (!due(state, now)) {
       return undefined;
     }
     state.checkedAt = now;
+    state.pending = true;
     return true;
   });
   if (mine !== true) {
@@ -166,11 +161,15 @@ async function look(deps: NoticeDeps): Promise<void> {
   } catch {
     failed = true;
   }
-  record(deps.env, (state) => {
+  // When another command holds the state now, `pending` stays, and a later
+  // command asks again.
+  change(deps.env, (state) => {
     state.failed = failed;
+    state.pending = false;
     if (!failed) {
       state.latest = latest;
     }
+    return true;
   });
 }
 
@@ -206,8 +205,15 @@ function tell(deps: NoticeDeps): void {
  */
 export function remember(env: EnvLike, now: number, latest: string | undefined): void {
   try {
-    record(env, (state) => {
-      Object.assign(state, { checkedAt: now, latest, noticedAt: latest === undefined ? 0 : now, failed: false });
+    change(env, (state) => {
+      Object.assign(state, {
+        checkedAt: now,
+        latest,
+        noticedAt: latest === undefined ? 0 : now,
+        failed: false,
+        pending: false,
+      });
+      return true;
     });
   } catch {
     // The update itself is done; its record is not worth an error.
@@ -232,6 +238,9 @@ export function updateStatus(env: EnvLike, current: string, installed: boolean):
   }
   if (state.checkedAt === 0) {
     return "not checked yet";
+  }
+  if (state.pending === true) {
+    return "the last check did not finish";
   }
   return state.failed ? "the last check failed" : "up to date at the last check";
 }

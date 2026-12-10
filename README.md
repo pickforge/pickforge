@@ -830,7 +830,10 @@ There is no request and no notice in CI, when `PICKFORGE_NO_UPDATE_CHECK` has
 any value, with `--json`, from `pickforge-mcp`, `mcp serve`, `browser
 devtools-mcp`, `doctor`, `update` and the hidden `internal` commands, from a
 source checkout, or when the state home does not exist. `pickforge-lab doctor` shows what the last lookup found.
-The state is `update-check.json` in the state home (`~/.pickforge/lab`).
+The state is `update-check.json` in the state home (`~/.pickforge/lab`). The
+lookup asks DNS directly, so that it can stop in time. It does not use an entry
+for github.com in the hosts file. `pickforge-lab update` uses the resolver of
+the system.
 
 `pickforge-lab update` and the daily lookup use `update.json` only after its
 minisign signature matches the key built into the package. The update installs

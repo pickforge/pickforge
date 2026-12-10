@@ -53,14 +53,22 @@ function free(file: string): void {
   }
 }
 
+/** A process holds the breaker for a moment only. One that is this old was left. */
+const BREAKER_AGE_MS = 10_000;
+
 /**
  * The breaker of `file` when a process that is gone left it. No process
- * removes it, so the lock stays shut until a person does.
+ * removes it, so the lock stays shut until a person does. The age counts too,
+ * because another program can have the process id by now.
  */
 export function leftBehind(file: string): string | undefined {
   const breaker = `${file}.break`;
-  const pid = holder(breaker);
-  return pid !== undefined && !alive(pid) ? breaker : undefined;
+  const stat = fs.lstatSync(breaker, { throwIfNoEntry: false });
+  if (stat === undefined) {
+    return undefined;
+  }
+  const old = Date.now() - stat.mtimeMs >= BREAKER_AGE_MS;
+  return old || !alive(holder(breaker)) ? breaker : undefined;
 }
 
 /**

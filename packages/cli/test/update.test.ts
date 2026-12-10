@@ -439,6 +439,21 @@ describe("update notice", () => {
     expect(updateStatus(deps.env, "0.7.1", true)).toBe("the last check failed");
   });
 
+  it("asks again when the last lookup stored no answer", async () => {
+    const { deps, requests, home } = notice();
+    // A command that was stopped in its lookup left this state two minutes ago.
+    fs.writeFileSync(
+      path.join(home, "update-check.json"),
+      JSON.stringify({ checkedAt: START - 120_000, noticedAt: 0, failed: false, pending: true }),
+    );
+    expect(updateStatus(deps.env, "0.7.1", true)).toBe("the last check did not finish");
+
+    await afterCommand(deps);
+
+    expect(requests).toHaveLength(2);
+    expect(updateStatus(deps.env, "0.7.1", true)).toContain("pickforge 9.9.9 is available");
+  });
+
   it("tells once when two commands run at the same moment", async () => {
     const { deps, notes, home } = notice();
     const old = START - 2 * DAY_MS;

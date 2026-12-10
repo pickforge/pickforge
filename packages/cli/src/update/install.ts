@@ -208,9 +208,6 @@ async function stage(
   binary: Binary & { target: string },
   staging: string,
 ): Promise<Staged> {
-  if (!fs.lstatSync(binary.target).isFile()) {
-    throw new Error(`${binary.target} is not a regular file, so it cannot be replaced`);
-  }
   const entry = release.assets[binary.asset];
   if (entry === undefined) {
     throw new Error(`update.json of ${release.version} has no ${binary.asset}`);
@@ -320,6 +317,11 @@ async function installRelease(
   const packageBehind = isNewer(release.version, from);
   if (!packageBehind && stale.length === 0) {
     return { status: "current", version: from };
+  }
+  for (const { target } of stale) {
+    if (!fs.lstatSync(target).isFile()) {
+      throw new Error(`${target} is not a regular file, so it cannot be replaced`);
+    }
   }
   const staging = fs.mkdtempSync(path.join(install.binDir, ".pickforge-update-"));
   try {

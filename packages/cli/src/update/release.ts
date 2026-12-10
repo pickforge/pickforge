@@ -1,6 +1,7 @@
 import dns from "node:dns";
 import type { IncomingMessage } from "node:http";
 import https from "node:https";
+import type { LookupAddress } from "node:dns";
 import type { LookupFunction } from "node:net";
 import { z } from "zod";
 import { verifyMinisign } from "./minisign.js";
@@ -36,16 +37,15 @@ export interface FetchOptions {
    * Ask DNS with queries that can be stopped, not with the resolver of the
    * system. That one cannot be stopped, and it keeps the process alive until
    * it gives up, long after the time limit. The notice sets this, so a
-   * resolver that does not answer does not hold a command.
+   * resolver that does not answer does not hold a command. These queries do
+   * not read the hosts file. With a proxy from the environment, Node.js
+   * resolves the proxy host with the resolver of the system.
    */
   stoppableDns?: boolean;
 }
 
-/** Whether no DNS query got an answer: each one ran out of time or was stopped. */
-function unanswered(error: unknown): boolean {
-  const errors = error instanceof AggregateError ? (error.errors as NodeJS.ErrnoException[]) : [];
-  return errors.every(({ code }) => code === "ETIMEOUT" || code === "ECANCELLED");
-}
+/** After one address family answers, the other one gets this long. */
+const OTHER_FAMILY_MS = 250;
 
 /** A `lookup` for the requests of one `Fetch` call. `signal` stops its queries. */
 function stoppableLookup(signal: AbortSignal): { lookup: LookupFunction; stop: () => void } {
@@ -54,24 +54,35 @@ function stoppableLookup(signal: AbortSignal): { lookup: LookupFunction; stop: (
   const stop = (): void => resolver.cancel();
   signal.addEventListener("abort", stop, { once: true });
   const lookup: LookupFunction = (hostname, options, callback) => {
-    Promise.any([
-      resolver.resolve4(hostname).then((list) => list.map((address) => ({ address, family: 4 }))),
-      resolver.resolve6(hostname).then((list) => list.map((address) => ({ address, family: 6 }))),
-    ]).then(
-      (found) => {
-        const first = found[0] ?? { address: "", family: 4 };
-        return options.all === true ? callback(null, found) : callback(null, first.address, first.family);
-      },
-      (error: unknown) => {
-        if (signal.aborted || unanswered(error)) {
-          callback(new Error(`DNS did not answer for ${hostname}`), "");
-        } else {
-          // DNS answered that it does not know the name. The resolver of the
-          // system then answers fast too, and it also reads the hosts file.
-          dns.lookup(hostname, options, callback);
-        }
-      },
-    );
+    const found: LookupAddress[][] = [[], []];
+    const queries = [
+      resolver.resolve4(hostname).then((list) => {
+        found[0] = list.map((address) => ({ address, family: 4 }));
+      }),
+      resolver.resolve6(hostname).then((list) => {
+        found[1] = list.map((address) => ({ address, family: 6 }));
+      }),
+    ];
+    const pause = new Promise<void>((resolve) => {
+      setTimeout(resolve, OTHER_FAMILY_MS).unref();
+    });
+    Promise.any(queries)
+      .then(() => Promise.race([Promise.allSettled(queries), pause]))
+      .then(
+        () => {
+          // IPv4 first. Node.js tries the next address when one does not connect.
+          const addresses = found.flat().filter(({ family }) => !options.family || family === options.family);
+          const first = addresses[0];
+          if (first === undefined) {
+            callback(new Error(`DNS has no address for ${hostname}`), "");
+          } else if (options.all === true) {
+            callback(null, addresses);
+          } else {
+            callback(null, first.address, first.family);
+          }
+        },
+        () => callback(new Error(`DNS did not answer for ${hostname}`), ""),
+      );
   };
   return { lookup, stop };
 }
@@ -84,7 +95,7 @@ function get(
 ): Promise<IncomingMessage> {
   return new Promise((resolve, reject) => {
     https
-      .get(url, { agent: false, headers: { "user-agent": userAgent }, lookup, signal }, resolve)
+      .get(url, { headers: { "user-agent": userAgent }, lookup, signal }, resolve)
       .on("error", reject);
   });
 }
