@@ -1,0 +1,499 @@
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import https from "node:https";
+import os from "node:os";
+import path from "node:path";
+import { Readable } from "node:stream";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runUpdate } from "../src/commands/update.js";
+import { buildProgram, withoutNotice } from "../src/program.js";
+import { update, type UpdateDeps } from "../src/update/install.js";
+import { afterCommand, updateStatus, type NoticeDeps } from "../src/update/notice.js";
+import {
+  downloadUrl,
+  httpsFetch,
+  isNewer,
+  MANIFEST_URL,
+  UPDATE_PUBLIC_KEY,
+  type Fetch,
+} from "../src/update/release.js";
+
+// The fixtures are release 9.9.9: a manifest that real minisign signed with a
+// throwaway key, and the two "binaries" it names, which are shell scripts.
+const FIXTURES = fileURLToPath(new URL("./fixtures/update/", import.meta.url));
+const fixture = (name: string): Buffer => fs.readFileSync(path.join(FIXTURES, name));
+// update.pub is a minisign public file: a comment line, then the key.
+const TEST_KEY = fixture("update.pub").toString("utf8").trim().split("\n")[1] ?? "";
+const DAY_MS = 24 * 60 * 60 * 1000;
+const START = 1_800_000_000_000;
+
+let dir: string;
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "pickforge-update-"));
+});
+afterEach(() => {
+  fs.rmSync(dir, { recursive: true, force: true });
+  vi.restoreAllMocks();
+});
+
+/** An in-memory release server. `requests` lists the URLs that were read. */
+function server(overrides: Record<string, Buffer> = {}) {
+  const files: Record<string, Buffer> = {
+    [MANIFEST_URL]: fixture("update.json"),
+    [downloadUrl("9.9.9", "update.json.minisig")]: fixture("update.json.minisig"),
+    [downloadUrl("9.9.9", "pickforge-linux-x86_64")]: fixture("pickforge-linux-x86_64"),
+    [downloadUrl("9.9.9", "pickforge-viewer-linux-x86_64")]: fixture(
+      "pickforge-viewer-linux-x86_64",
+    ),
+    ...overrides,
+  };
+  const requests: string[] = [];
+  const fetch: Fetch = async (url, limit) => {
+    requests.push(url);
+    const body = files[url];
+    if (body === undefined || body.length > limit) {
+      throw new Error(`${url} is missing or larger than ${limit} bytes`);
+    }
+    return body;
+  };
+  return { fetch, requests };
+}
+
+function script(file: string, line: string): void {
+  fs.writeFileSync(file, `#!/bin/sh\necho "${line}"\n`, { mode: 0o755 });
+}
+
+/** A global install of pickforge 0.7.1 in the layout of npm or bun. */
+function install(manager: "npm" | "bun", binaries = ["pickforge", "pickforge-viewer"]) {
+  const root = path.join(dir, manager);
+  const modules =
+    manager === "npm"
+      ? path.join(root, "lib", "node_modules")
+      : path.join(root, "install", "global", "node_modules");
+  const packageRoot = path.join(modules, "pickforge");
+  const binDir = path.join(root, "bin");
+  fs.mkdirSync(path.join(packageRoot, "dist"), { recursive: true });
+  fs.mkdirSync(binDir);
+  const write = (version: string): void => {
+    fs.writeFileSync(path.join(packageRoot, "package.json"), JSON.stringify({ version }));
+    fs.writeFileSync(
+      path.join(packageRoot, "dist", "pickforge-lab.js"),
+      `console.log("${version}");\n`,
+    );
+  };
+  write("0.7.1");
+  fs.symlinkSync(
+    path.join(packageRoot, "dist", "pickforge-lab.js"),
+    path.join(binDir, "pickforge-lab"),
+  );
+  for (const name of binaries) {
+    script(path.join(binDir, name), `${name} 0.7.1`);
+  }
+  const runs: Array<{ command: string; args: string[]; bunInstall?: string }> = [];
+  const deps: UpdateDeps = {
+    fetch: server().fetch,
+    publicKey: TEST_KEY,
+    current: "0.7.1",
+    packageRoot,
+    platform: "linux",
+    arch: "x64",
+    // The fake package manager installs the version it is asked for.
+    run: async (command, args, env) => {
+      runs.push({ command, args, bunInstall: env.BUN_INSTALL });
+      write(args.at(-1)?.split("@")[1] ?? "");
+      return 0;
+    },
+    env: {},
+  };
+  return { root, binDir, deps, runs, write };
+}
+
+const read = (file: string): string => fs.readFileSync(file, "utf8");
+
+const SIGNATURE_URL = downloadUrl("9.9.9", "update.json.minisig");
+/** The signature of the fixture, with its four lines changed. */
+function signature(change: (lines: string[]) => Array<string | undefined>): Buffer {
+  const lines = fixture("update.json.minisig").toString("utf8").split("\n");
+  return Buffer.from(change(lines).join("\n"));
+}
+
+describe("isNewer", () => {
+  it.each([
+    ["0.8.0", "0.7.1", true],
+    ["0.7.1", "0.7.1", false],
+    ["0.7.0", "0.7.1", false],
+    ["0.10.0", "0.9.9", true],
+    ["0.8.0", "0.8.0-beta.1", true],
+    ["0.9.0-beta.1", "0.7.1", false],
+    ["0.9", "0.7.1", false],
+  ])("%s over %s is %s", (candidate, current, expected) => {
+    expect(isNewer(candidate, current)).toBe(expected);
+  });
+});
+
+describe("pickforge-lab update", () => {
+  it("does not follow a redirect to a URL that is not HTTPS, and stops at the size limit", async () => {
+    const answer = (status: number, headers: Record<string, string>, body = "") =>
+      vi.spyOn(https, "get").mockImplementation(((
+        _url: unknown,
+        _options: unknown,
+        callback: (response: unknown) => void,
+      ) => {
+        const response = Object.assign(Readable.from([Buffer.from(body)]), { statusCode: status, headers });
+        queueMicrotask(() => callback(response));
+        return new EventEmitter();
+      }) as never);
+
+    const request = answer(302, { location: "http://localhost/update.json" });
+    await expect(httpsFetch("test")(MANIFEST_URL, 10, 1000)).rejects.toThrow("not HTTPS");
+    expect(request).toHaveBeenCalledTimes(1);
+
+    answer(200, {}, "x".repeat(11));
+    await expect(httpsFetch("test")(MANIFEST_URL, 10, 1000)).rejects.toThrow("larger than 10 bytes");
+  });
+
+  it("moves the npm package and the Rust binaries to the signed release", async () => {
+    const { root, binDir, deps, runs } = install("npm");
+    // A lock that a dead process left does not block the update.
+    fs.symlinkSync("999999999", path.join(binDir, ".pickforge-update.lock"));
+
+    const result = await update(deps, false);
+
+    expect(result).toEqual({
+      status: "updated",
+      from: "0.7.1",
+      to: "9.9.9",
+      kept: [path.join(binDir, "pickforge.prev"), path.join(binDir, "pickforge-viewer.prev")],
+      skipped: [],
+    });
+    expect(runs).toEqual([
+      {
+        command: "npm",
+        args: ["install", "--global", "--engine-strict", "--prefix", root, "pickforge@9.9.9"],
+        bunInstall: undefined,
+      },
+    ]);
+    expect(read(path.join(binDir, "pickforge"))).toBe(read(path.join(FIXTURES, "pickforge-linux-x86_64")));
+    expect(read(path.join(binDir, "pickforge.prev"))).toContain("pickforge 0.7.1");
+    expect(fs.statSync(path.join(binDir, "pickforge-viewer")).mode & 0o777).toBe(0o755);
+    // Neither the lock nor the staging folder stays behind.
+    expect(fs.readdirSync(binDir).sort()).toEqual([
+      "pickforge",
+      "pickforge-lab",
+      "pickforge-viewer",
+      "pickforge-viewer.prev",
+      "pickforge.prev",
+    ]);
+  });
+
+  it("uses bun for a bun install and leaves out binaries that are not installed", async () => {
+    const { root, deps, runs } = install("bun", []);
+
+    const result = await update(deps, false);
+
+    expect(result).toMatchObject({ status: "updated", kept: [], skipped: ["pickforge", "pickforge-viewer"] });
+    expect(runs).toEqual([
+      { command: "bun", args: ["add", "--global", "pickforge@9.9.9"], bunInstall: root },
+    ]);
+  });
+
+  it.each([
+    [
+      "an edited manifest",
+      { [MANIFEST_URL]: Buffer.concat([fixture("update.json"), Buffer.from(" ")]) },
+      TEST_KEY,
+      "does not match update.json",
+    ],
+    ["a signature from another key", {}, UPDATE_PUBLIC_KEY, "from another key"],
+    [
+      "a changed trusted comment",
+      { [SIGNATURE_URL]: signature((lines) => [lines[0], lines[1], `${lines[2]}!`, lines[3]]) },
+      TEST_KEY,
+      "does not match update.json",
+    ],
+    [
+      "a signature that is not prehashed",
+      {
+        [SIGNATURE_URL]: signature((lines) => {
+          const legacy = Buffer.from(lines[1] ?? "", "base64");
+          legacy.write("Ed", "latin1");
+          return [lines[0], legacy.toString("base64"), lines[2], lines[3]];
+        }),
+      },
+      TEST_KEY,
+      "not a prehashed signature",
+    ],
+    [
+      "a changed binary",
+      { [downloadUrl("9.9.9", "pickforge-linux-x86_64")]: Buffer.from("#!/bin/sh\necho hacked 9.9.9\n") },
+      TEST_KEY,
+      "pickforge-linux-x86_64 does not match update.json",
+    ],
+  ])("refuses %s and changes nothing", async (_name, overrides, publicKey, reason) => {
+    const { binDir, deps, runs } = install("npm");
+    const before = read(path.join(binDir, "pickforge"));
+
+    await expect(
+      update({ ...deps, fetch: server(overrides).fetch, publicKey }, false),
+    ).rejects.toThrow(reason);
+
+    expect(runs).toEqual([]);
+    expect(read(path.join(binDir, "pickforge"))).toBe(before);
+    expect(fs.readdirSync(binDir).sort()).toEqual(["pickforge", "pickforge-lab", "pickforge-viewer"]);
+  });
+
+  it("keeps the old binaries when the package manager fails", async () => {
+    const { binDir, deps } = install("npm");
+
+    await expect(update({ ...deps, run: async () => 1 }, false)).rejects.toThrow(
+      "failed with exit code 1",
+    );
+
+    expect(read(path.join(binDir, "pickforge"))).toContain("pickforge 0.7.1");
+    expect(fs.existsSync(path.join(binDir, "pickforge.prev"))).toBe(false);
+  });
+
+  it("changes nothing for a release that is not newer, and still checks its signature", async () => {
+    const { deps, runs } = install("npm");
+    const edited = { [MANIFEST_URL]: Buffer.concat([fixture("update.json"), Buffer.from(" ")]) };
+
+    const result = await update({ ...deps, current: "99.0.0" }, false);
+
+    expect(result).toEqual({ status: "current", version: "99.0.0" });
+    await expect(
+      update({ ...deps, fetch: server(edited).fetch, current: "99.0.0" }, false),
+    ).rejects.toThrow("does not match update.json");
+    expect(runs).toEqual([]);
+  });
+
+  it("replaces only the binaries when the package is at the release already", async () => {
+    const { binDir, deps, runs, write } = install("npm");
+    // An update that stopped after the package manager, or a plain `npm install`.
+    write("9.9.9");
+
+    const result = await update({ ...deps, current: "9.9.9" }, false);
+
+    expect(result).toMatchObject({ status: "updated", from: "9.9.9", to: "9.9.9" });
+    expect(runs).toEqual([]);
+    expect(read(path.join(binDir, "pickforge-viewer"))).toContain("pickforge-viewer 9.9.9");
+    expect(await update({ ...deps, current: "9.9.9" }, false)).toEqual({
+      status: "current",
+      version: "9.9.9",
+    });
+  });
+
+  it("reports with --check the binaries that are behind, and changes nothing", async () => {
+    const { binDir, deps, write } = install("npm");
+    write("9.9.9");
+
+    expect(await update({ ...deps, current: "9.9.9" }, true)).toEqual({
+      status: "mixed",
+      version: "9.9.9",
+      behind: ["pickforge", "pickforge-viewer"],
+    });
+    expect(read(path.join(binDir, "pickforge"))).toContain("pickforge 0.7.1");
+  });
+
+  it("stops before the package changes when it cannot keep an old binary", async () => {
+    const { binDir, deps, runs } = install("npm");
+    fs.mkdirSync(path.join(binDir, "pickforge-viewer.prev"));
+
+    await expect(update(deps, false)).rejects.toThrow("pickforge-viewer.prev is not a regular file");
+
+    expect(runs).toEqual([]);
+    expect(read(path.join(binDir, "pickforge"))).toContain("pickforge 0.7.1");
+  });
+
+  it("only reports with --check, and stops for a running update", async () => {
+    const { binDir, deps, runs } = install("npm");
+
+    expect(await update(deps, true)).toEqual({
+      status: "available",
+      current: "0.7.1",
+      latest: "9.9.9",
+    });
+    const lock = path.join(binDir, ".pickforge-update.lock");
+    fs.symlinkSync(String(process.pid), lock);
+    await expect(update(deps, false)).rejects.toThrow("another pickforge update is running");
+    // A lock of a live process stays.
+    expect(fs.readlinkSync(lock)).toBe(String(process.pid));
+
+    expect(runs).toEqual([]);
+  });
+
+  it("refuses an install that no package manager owns", async () => {
+    const { deps } = install("npm");
+    const checkout = path.join(dir, "checkout", "packages", "cli");
+    fs.mkdirSync(checkout, { recursive: true });
+
+    await expect(update({ ...deps, packageRoot: checkout }, true)).rejects.toThrow(
+      "not a global npm or bun install",
+    );
+  });
+
+  it("prints the result and records it for the notice", async () => {
+    const { deps } = install("npm");
+    const home = path.join(dir, "home");
+    fs.mkdirSync(home);
+    const env = { PICKFORGE_HOME: home };
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    expect(await runUpdate({ check: true }, { ...deps, env })).toBe(0);
+    expect(log).toHaveBeenLastCalledWith(
+      "pickforge 9.9.9 is available (this is 0.7.1); run 'pickforge-lab update'",
+    );
+    expect(updateStatus(env, "0.7.1", true)).toContain("pickforge 9.9.9 is available");
+
+    expect(await runUpdate({}, { ...deps, env })).toBe(0);
+    expect(log.mock.calls.map(([line]) => line)).toContain("updated pickforge 0.7.1 to 9.9.9");
+    expect(await runUpdate({}, { ...deps, env, current: "9.9.9" })).toBe(0);
+    expect(log).toHaveBeenLastCalledWith("pickforge 9.9.9 is up to date");
+    expect(updateStatus(env, "9.9.9", true)).toBe("up to date at the last check");
+    expect(updateStatus(env, "9.9.9", false)).toBe("checks are off (this is not a global install)");
+  });
+});
+
+describe("update notice", () => {
+  function notice(overrides: Partial<NoticeDeps> = {}) {
+    const home = path.join(dir, "home");
+    fs.mkdirSync(home, { recursive: true });
+    const { fetch, requests } = server();
+    const notes: string[] = [];
+    const deps: NoticeDeps = {
+      fetch,
+      publicKey: TEST_KEY,
+      current: "0.7.1",
+      env: { PICKFORGE_HOME: home },
+      now: () => START,
+      installed: true,
+      note: (line) => notes.push(line),
+      ...overrides,
+    };
+    return { deps, requests, notes, home };
+  }
+
+  it("asks once and tells once in 24 hours", async () => {
+    const { deps, requests, notes } = notice();
+
+    await afterCommand(deps);
+    await afterCommand({ ...deps, now: () => START + DAY_MS - 1 });
+
+    expect(notes).toEqual([
+      "pickforge 9.9.9 is available (this is 0.7.1); run 'pickforge-lab update'",
+    ]);
+    expect(requests).toHaveLength(2);
+
+    await afterCommand({ ...deps, now: () => START + DAY_MS });
+    expect(notes).toHaveLength(2);
+    expect(requests).toHaveLength(4);
+  });
+
+  it("knows the commands that get no notice in the real command tree", () => {
+    const program = buildProgram();
+    const command = (line: string) =>
+      line.split(" ").reduce((group, name) => {
+        const found = group.commands.find((entry) => entry.name() === name);
+        if (found === undefined) {
+          throw new Error(`pickforge-lab has no command ${line}`);
+        }
+        return found;
+      }, program);
+    const internal = command("internal").commands[0]?.name() ?? "";
+
+    for (const line of ["mcp serve", "browser devtools-mcp", "doctor", "update", `internal ${internal}`]) {
+      expect(withoutNotice(command(line)), line).toBe(true);
+    }
+    expect(withoutNotice(command("init"))).toBe(false);
+  });
+
+  const silent: Array<[string, Partial<NoticeDeps>]> = [
+    ["CI has a value", { env: { CI: "false" } }],
+    ["the opt-out has a value", { env: { PICKFORGE_NO_UPDATE_CHECK: "0" } }],
+    [
+      "Node.js uses a proxy from the environment",
+      { env: { NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: "http://proxy.example:3128" } },
+    ],
+    ["the install is not a global install", { installed: false }],
+    ["the state home does not exist", { env: { PICKFORGE_HOME: "/nonexistent/pickforge-home" } }],
+  ];
+  it.each(silent)("makes no request when %s", async (_name, overrides) => {
+    const { deps, requests, notes, home } = notice();
+    const env = { PICKFORGE_HOME: home, ...overrides.env };
+
+    await afterCommand({ ...deps, ...overrides, env });
+
+    expect(requests).toEqual([]);
+    expect(notes).toEqual([]);
+  });
+
+  it("stays silent for a day after a lookup that got no answer", async () => {
+    const { deps, notes } = notice();
+    let calls = 0;
+    const fetch: Fetch = async () => {
+      calls += 1;
+      throw new Error("offline");
+    };
+
+    await afterCommand({ ...deps, fetch });
+    await afterCommand({ ...deps, fetch, now: () => START + 1000 });
+
+    expect(calls).toBe(1);
+    expect(notes).toEqual([]);
+    expect(updateStatus(deps.env, "0.7.1", true)).toBe("the last check failed");
+  });
+
+  it("asks again when the last lookup stored no answer", async () => {
+    const { deps, requests, home } = notice();
+    // A command that was stopped in its lookup left this state two minutes ago.
+    fs.writeFileSync(
+      path.join(home, "update-check.json"),
+      JSON.stringify({ checkedAt: START - 120_000, noticedAt: 0, failed: false, pending: true }),
+    );
+    expect(updateStatus(deps.env, "0.7.1", true)).toBe("the last check did not finish");
+
+    await afterCommand(deps);
+
+    expect(requests).toHaveLength(2);
+    expect(updateStatus(deps.env, "0.7.1", true)).toContain("pickforge 9.9.9 is available");
+  });
+
+  it("tells once when two commands run at the same moment", async () => {
+    const { deps, notes, home } = notice();
+    const old = START - 2 * DAY_MS;
+    fs.writeFileSync(
+      path.join(home, "update-check.json"),
+      JSON.stringify({ checkedAt: old, latest: "9.9.9", noticedAt: old, failed: false }),
+    );
+    let answer = (): void => {};
+    const waiting = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    const slow: Fetch = async (url, limit, timeoutMs) => {
+      await waiting;
+      return deps.fetch(url, limit, timeoutMs);
+    };
+
+    // One clock for both commands. The second one starts a moment later.
+    let clock = START;
+    const now = (): number => clock;
+
+    const first = afterCommand({ ...deps, now, fetch: slow });
+    clock += 1;
+    await afterCommand({ ...deps, now });
+    answer();
+    await first;
+
+    expect(notes).toHaveLength(1);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("does not fail when it cannot write the state", async () => {
+    const { deps, notes, home } = notice();
+    fs.chmodSync(home, 0o000);
+
+    await expect(afterCommand(deps)).resolves.toBeUndefined();
+
+    fs.chmodSync(home, 0o700);
+    expect(notes).toEqual([]);
+  });
+});

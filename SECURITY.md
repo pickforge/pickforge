@@ -360,6 +360,48 @@ What it does not do, and you must account for:
 
 Planned hardening tracked separately: per-session uid isolation.
 
+## Updates
+
+Pickforge never updates on its own. `pickforge-lab update` trusts one thing: the
+minisign key built into the package. It reads `update.json` from the latest
+published GitHub release and stops unless the signature matches. The manifest
+names the version, and the size and SHA-256 of each Rust binary. A binary that
+does not match is refused before the install changes.
+
+The limits:
+
+- The npm package is not covered by that signature. The update installs
+  `pickforge@<version>` from the npm registry, where the release publishes it
+  with provenance. The signed manifest only fixes the version.
+- The manifest has no expiry date. Someone who can answer for GitHub can serve
+  an older signed manifest and so hide a newer release. They cannot make a
+  client install an older or a changed release.
+- The update lock is a link that names a process id, not an operating system
+  lock. After a crash, another program can get that process id. The update then
+  stops and names the lock file to remove.
+- The daily lookup tells GitHub the address of the machine and the installed
+  version. `PICKFORGE_NO_UPDATE_CHECK` turns it off.
+
+### The update key
+
+The secret half of the key is the `PICKFORGE_UPDATE_KEY` secret of the release
+workflow. Only the step "Sign the update manifest" reads it. The maintainer
+keeps one more copy outside every repo.
+
+Replace the key when it is lost or when someone else can have read it:
+
+1. Make a pair without a password: `minisign -G -W -p update.pub -s update.key`.
+2. Put the second line of `update.pub` in `UPDATE_PUBLIC_KEY` in
+   `packages/cli/src/update/release.ts`.
+3. Set the secret: `gh secret set PICKFORGE_UPDATE_KEY --repo pickforge/pickforge < update.key`.
+4. Publish a release. The workflow stops when the secret and the public key do
+   not match.
+
+An install that has the old key refuses each release that the new key signs.
+Those users must run the installer once, so say that in the release notes.
+The secret key alone does not change an install: `pickforge-lab update` reads
+the manifest and the binaries only from the Pickforge releases on github.com.
+
 ## Reporting a vulnerability
 
 Please report privately. Do not open a public issue for security bugs.

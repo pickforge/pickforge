@@ -1,0 +1,13 @@
+{
+  "version": "9.9.9",
+  "assets": {
+    "pickforge-linux-x86_64": {
+      "size": 33,
+      "sha256": "63c6041c75fec07ac0002a9c504c822130c0a509936df91c7d6f11a13a54e69f"
+    },
+    "pickforge-viewer-linux-x86_64": {
+      "size": 40,
+      "sha256": "f8a0bf388e99464a75be44e090368e35f73ce14657bf7002d0426bbcc025b58e"
+    }
+  }
+}

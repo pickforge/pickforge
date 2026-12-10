@@ -36,6 +36,15 @@ npm install -g pickforge
 
 This does not install the Rust binary. Never install with sudo.
 
+To update an install later, run `pickforge-lab update`. It moves the npm
+package and the Rust binaries next to it to the latest published release, and
+only when the release manifest has a valid signature. Do not run it unless the
+user asks: a new version can change behavior.
+
+Tell the user that a global install asks GitHub for the latest release at most
+once in 24 hours and prints one `note:` line when a newer one exists. Any value
+of `PICKFORGE_NO_UPDATE_CHECK` turns this off, and so does `CI`.
+
 ### Prereleases
 
 Use `npm install -g pickforge@next` to opt into the TypeScript prerelease
