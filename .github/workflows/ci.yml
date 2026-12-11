@@ -14,16 +14,13 @@ concurrency:
 jobs:
   dependency-audit:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Scan dependency lockfiles
-        uses: google/osv-scanner-action/osv-scanner-action@9a498708959aeaef5ef730655706c5a1df1edbc2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          scan-args: |-
-            scan source
-            --recursive
-            ./
+          persist-credentials: false
+      - uses: pickforge/.github/actions/dependency-gate@57af730a714b2029a498db92aacc910ce02b3803
 
   gitleaks:
     runs-on: ubuntu-latest
