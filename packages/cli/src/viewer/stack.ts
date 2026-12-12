@@ -22,6 +22,7 @@ export const FOLD_COOLDOWN_MS = 400;
 export const LEAVE_DEBOUNCE_MS = 250;
 const WATCH_DEBOUNCE_MS = 10;
 const WATCH_POLL_MS = 1_000;
+const WATCH_FALLBACK_POLL_MS = 5_000;
 const MEMBER_FILE = /^([0-9a-f]{32})\.json$/;
 const SESSION_ID = /^(desk|andr|duo|brow)-[0-9a-f]{6,}$/;
 const MEMBER_KEYS = ["launchId", "sessionId", "hostPid", "hostStartTicks", "monitor", "mode", "stackedAt", "hover", "width", "height"] as const;
@@ -157,19 +158,29 @@ export function watchStack(ctx: StackContext, onChange: () => void): () => void 
     timer = setTimeout(() => { timer = undefined; if (!stopped) onChange(); }, WATCH_DEBOUNCE_MS);
     timer.unref();
   };
+  let poll: NodeJS.Timeout | undefined;
+  const startPoll = (ms: number): void => {
+    if (poll !== undefined) clearInterval(poll);
+    if (stopped) return;
+    poll = setInterval(fire, ms);
+    poll.unref();
+  };
   let watcher: fs.FSWatcher | undefined;
   try {
     watcher = fs.watch(stackDir(ctx), { persistent: false }, fire);
-    watcher.on("error", () => { watcher?.close(); watcher = undefined; });
+    watcher.on("error", () => {
+      watcher?.close();
+      watcher = undefined;
+      startPoll(WATCH_POLL_MS);
+    });
   } catch {
     watcher = undefined;
   }
-  const poll = setInterval(fire, WATCH_POLL_MS);
-  poll.unref();
+  startPoll(watcher === undefined ? WATCH_POLL_MS : WATCH_FALLBACK_POLL_MS);
   return () => {
     stopped = true;
     watcher?.close();
-    clearInterval(poll);
+    if (poll !== undefined) clearInterval(poll);
     if (timer !== undefined) clearTimeout(timer);
   };
 }

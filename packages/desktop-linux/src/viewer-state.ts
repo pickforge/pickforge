@@ -46,6 +46,8 @@ export interface ViewerHyprlandLaunch {
   xdgRuntimeDir: string;
   /** Set for a hyprlang config; absent for the Lua config provider. */
   provider?: "hyprlang";
+  /** Optional explicit transport override (`"subprocess"` forces `hyprctl` even when a live socket exists). */
+  transport?: "ipc" | "subprocess";
   /** Name of the runtime window rule, disabled once the window has mapped. */
   ruleName: string;
   /** Anchored regex that matches only this launch's window class. */
@@ -299,6 +301,13 @@ function validHyprland(
     return false;
   }
   if (hyprland.provider !== undefined && hyprland.provider !== "hyprlang") {
+    return false;
+  }
+  if (
+    hyprland.transport !== undefined &&
+    hyprland.transport !== "ipc" &&
+    hyprland.transport !== "subprocess"
+  ) {
     return false;
   }
   if (hyprland.ruleName !== `pickforge-viewer-${launchId}`) {
