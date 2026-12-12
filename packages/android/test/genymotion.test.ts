@@ -1,7 +1,8 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import {
   getSession,
   isPidAlive,
@@ -486,6 +487,43 @@ describe("Genymotion device lifecycle", () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(await stopGenymotionDevice({ ...base, pid: handle.pid, startTicks: handle.startTicks })).toBe(true);
     expect(fixture.calls()).not.toContainEqual(["admin", "stop", "Alpha"]);
+  });
+
+  it("uses the recorded PID guard during immediate rollback if the original player died and was replaced", async () => {
+    const fixture = makeFixture(["Alpha|u-a|Off|0.0.0.0"]);
+    const missingSdk = path.join(fixture.state, "missing-sdk");
+    const realAccessSync = fs.accessSync.bind(fs);
+    let replacementPid = 0;
+    const accessSpy = vi.spyOn(fs, "accessSync").mockImplementation((target, mode) => {
+      if (String(target).startsWith(missingSdk) && replacementPid === 0) {
+        const origPid = Number(fs.readFileSync(path.join(fixture.state, "player.pid"), "utf8").trim());
+        process.kill(origPid, "SIGKILL");
+        const replacement = spawn(PLAYER, ["--vm-name", "u-a"], { stdio: "ignore", detached: true });
+        replacement.unref();
+        replacementPid = replacement.pid ?? 0;
+        if (replacementPid > 0) startedPids.push(replacementPid);
+      }
+      return realAccessSync(target, mode);
+    });
+    try {
+      await expect(
+        startGenymotionDevice({
+          deviceName: "Alpha",
+          env: fixture.env,
+          sdk: missingSdk,
+          logPath: path.join(fixture.state, "genymotion.log"),
+          timeoutMs: 2_000,
+        }),
+      ).rejects.toThrow(/adb/i);
+    } finally {
+      accessSpy.mockRestore();
+      trackPlayer(fixture.state);
+    }
+    expect(replacementPid).toBeGreaterThan(0);
+    // Original player died and an outside replacement is now running; guarded rollback must NOT stop it.
+    expect(isPidAlive(replacementPid)).toBe(true);
+    expect(fixture.calls()).not.toContainEqual(["admin", "stop", "Alpha"]);
+    process.kill(replacementPid, "SIGKILL");
   });
 });
 

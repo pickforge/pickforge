@@ -659,13 +659,12 @@ async function stopOwnedStart(
     }
   }
   const stopOpts: StopGenymotionOptions = { ...opts, ...owned, gmtool, signal: undefined };
+  if (owned.pid !== undefined) {
+    return stopGenymotionDevice(stopOpts);
+  }
   const stopped = await requestStop(stopOpts);
   await disconnectAdb(stopOpts);
-  if (owned.pid === undefined) return stopped;
-  const timeoutMs = opts.timeoutMs ?? GMTOOL_STOP_TIMEOUT_MS;
-  if (stopped && (await waitForExit(owned.pid, timeoutMs))) return true;
-  if (!isPidAlive(owned.pid)) return true;
-  return identityIsAlive(owned.pid, owned.startTicks) ? stopPid(owned.pid) : true;
+  return stopped;
 }
 
 /** Stops a device this call started. Keeps ownership on the error if that fails. */
