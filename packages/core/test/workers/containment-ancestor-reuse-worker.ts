@@ -1,6 +1,6 @@
 // Ancestor-migration safety worker, run with `bun`. Like the self-exclusion
 // worker, this process performs the cleanup for the very scope it runs inside,
-// so its own chain has to be moved out of the cgroup before `cgroup.kill`.
+// so its own chain has to be moved out of the cgroup before freezing or signalling it.
 // Here every `/proc/<ppid>/stat` read *after* the first reports a different
 // start time: exactly what a caller would see if its parent had exited, been
 // reaped, and had its pid handed to an unrelated process between the moment

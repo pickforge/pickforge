@@ -150,8 +150,9 @@ start the app inside it:
 
 - On a host with a delegated cgroup v2 (a normal systemd user session), the
   session gets its own cgroup. A process cannot leave a cgroup without
-  privileges, so daemonised descendants stay members and `cgroup.kill` stops
-  them all at once.
+  privileges, so daemonised descendants stay members, and cleanup freezes the
+  cgroup where the kernel supports it and sends SIGKILL only to proven member
+  identities.
 - Otherwise Pickforge falls back to a per-session random token exported as
   `PICKFORGE_CONTAINMENT_TOKEN`. Descendants inherit it, and cleanup finds them
   by reading `/proc/<pid>/environ`.
@@ -167,8 +168,7 @@ When a shell or another parent process must launch the app itself, apply the
 same environment first:
 
 ```sh
-eval "$(pickforge-lab desktop env --session <id>)"
-flutter run -d linux
+recipe="$(pickforge-lab desktop env --session <id>)" && eval "$recipe" && flutter run -d linux
 ```
 
 `desktop env --json` returns the same `exports`, `unset`, and `script` recipe

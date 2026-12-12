@@ -35,8 +35,8 @@ const hasPython3 =
 // Scope ids that name a directory in the shared delegated cgroup get a
 // per-run suffix. Two concurrent runs of this file would otherwise share one
 // `pickforge-<id>` directory: one run's create prunes the other run's empty
-// scope and re-creates it, and either run's cgroup.kill can then reach the
-// other run's processes. Marker-only ids never touch the cgroup.
+// scope and re-creates it, and either run's cgroup freeze or cleanup could then
+// interfere with the other run's scope. Marker-only ids never touch the cgroup.
 const RUN_SUFFIX = randomBytes(4).toString("hex");
 function runScopeId(name: string): string {
   return `${name}-${RUN_SUFFIX}`;
@@ -48,7 +48,7 @@ function runScopeId(name: string): string {
 //
 // The probe scope is created by the create worker from inside a private
 // parent cgroup. Created in the shared delegated cgroup, a concurrent
-// creator's prune could remove it between its mkdir and its cgroup.kill
+// creator's prune could remove it between its mkdir and its probe
 // check, and the probe would then report "marker" on a delegated host. When
 // the private parent cannot be made, the worker probes in place: a host that
 // refuses that mkdir also refuses the probe's own, so no prune is involved.
@@ -571,8 +571,9 @@ describe("containment refuses to signal anything it does not own", () => {
 
       // The worker is started *through the supervisor*, so it and its
       // supervisor are cgroup members exactly like `session destroy` typed into
-      // a `desktop exec xterm` would be. A cgroup.kill that did not move the
-      // caller's chain out first would kill the worker before it could report.
+      // a `desktop exec xterm` would be. Freezing or signalling the scope without
+      // moving the caller's chain out first would freeze or stop the worker
+      // before it could report.
       const report = path.join(root, "self-exclusion-cgroup.json");
       const worker = path.join(here, "workers", "containment-self-worker.ts");
       const built = buildContainedCommand(process.execPath, scope, BUN, [
@@ -631,7 +632,8 @@ describe("containment refuses to signal anything it does not own", () => {
       expect(await waitFor(() => cgroupMembers(scope).includes(victim))).toBe(true);
 
       // The worker's parent (its containment supervisor) is a cgroup member and
-      // an ancestor, so cleanup must move it out before `cgroup.kill`. The
+      // an ancestor, so cleanup must move it out before freezing or signalling
+      // the cgroup. The
       // worker makes every `/proc/<ppid>/stat` read after the first report a
       // changed start time, which is what a reaped-and-reused ancestor pid
       // looks like: `cgroup.procs` takes a bare number, so an unpinned write
