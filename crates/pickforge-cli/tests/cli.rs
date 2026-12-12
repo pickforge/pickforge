@@ -758,6 +758,28 @@ fn monorepo_and_hybrid_projects_require_explicit_pack_while_flutter_android_subd
         serde_json::from_slice(&dart_init.get_output().stdout).unwrap();
     assert_eq!(dart_init_json["plan"]["pack"]["name"], "pickforge-base");
 
+    // 3b. A JVM-only Gradle project with commented-out Android plugins selects base.
+    let jvm_gradle = temp.path().join("jvm-gradle");
+    std::fs::create_dir_all(&jvm_gradle).unwrap();
+    std::fs::write(
+        jvm_gradle.join("settings.gradle.kts"),
+        "rootProject.name = \"jvm\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        jvm_gradle.join("build.gradle.kts"),
+        "// Removed com.android.application\n/* id(\"com.android.library\") */\nplugins { java }\n",
+    )
+    .unwrap();
+    let jvm_init = pickforge(temp.path(), &["claude"])
+        .args(["init", "--dry-run", "--json", "--project-dir"])
+        .arg(&jvm_gradle)
+        .assert()
+        .success();
+    let jvm_init_json: serde_json::Value =
+        serde_json::from_slice(&jvm_init.get_output().stdout).unwrap();
+    assert_eq!(jvm_init_json["plan"]["pack"]["name"], "pickforge-base");
+
     // 4. Hybrid root with both pubspec.yaml and root Gradle Android asks for --pack.
     let hybrid = android_project(temp.path(), "hybrid");
     std::fs::write(hybrid.join("pubspec.yaml"), FLUTTER_PUBSPEC).unwrap();

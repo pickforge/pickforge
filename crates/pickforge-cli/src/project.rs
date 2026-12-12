@@ -362,6 +362,69 @@ fn open_regular_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+fn consume_gradle_quoted(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    quote: char,
+    out: &mut String,
+) {
+    out.push(quote);
+    while let Some(ch) = chars.next() {
+        out.push(ch);
+        if ch == '\\' {
+            if let Some(escaped) = chars.next() {
+                out.push(escaped);
+            }
+        } else if ch == quote {
+            break;
+        }
+    }
+}
+
+fn skip_gradle_block_comment(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(c) = chars.next() {
+        if c == '*' && chars.peek() == Some(&'/') {
+            chars.next();
+            break;
+        }
+    }
+}
+
+fn strip_gradle_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '"' | '\'') {
+            consume_gradle_quoted(&mut chars, ch, &mut out);
+        } else if ch == '/' && chars.peek() == Some(&'/') {
+            for c in chars.by_ref() {
+                if c == '\n' {
+                    out.push('\n');
+                    break;
+                }
+            }
+        } else if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            skip_gradle_block_comment(&mut chars);
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn has_android_plugin_declaration(text: &str) -> bool {
+    static PLUGIN_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = PLUGIN_RE.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r#"\b(?:id\s*\(\s*|id\s+|apply\s*\(\s*plugin\s*=\s*|apply\s+plugin\s*:\s*)"#,
+            r#"(?:"com\.android\.(?:application|library)"|'com\.android\.(?:application|library)')"#,
+        ))
+        .unwrap()
+    });
+    re.is_match(&strip_gradle_comments(text))
+}
+
 fn file_contains_android_plugin(path: &Path) -> bool {
     let Ok(file) = open_regular_nonblocking(path) else {
         return false;
@@ -377,7 +440,7 @@ fn file_contains_android_plugin(path: &Path) -> bool {
     let Ok(text) = std::str::from_utf8(&raw) else {
         return false;
     };
-    text.contains("com.android.application") || text.contains("com.android.library")
+    has_android_plugin_declaration(text)
 }
 
 /// Cautiously detect a standalone native Android Gradle project at `project_dir`.
