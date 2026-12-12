@@ -658,22 +658,42 @@ fn is_android_plugin_id(token: &GradleToken) -> bool {
     )
 }
 
+fn is_complete_plugin_arg(next: Option<&GradleToken>, in_parens: bool) -> bool {
+    if in_parens {
+        matches!(next, Some(GradleToken::Punct(')' | ',')))
+    } else {
+        matches!(
+            next,
+            None | Some(GradleToken::Punct(',' | ';' | '}') | GradleToken::Ident(_))
+        )
+    }
+}
+
 fn is_plugin_declaration_at(tokens: &[GradleToken], i: usize) -> bool {
     match tokens.get(i) {
         Some(GradleToken::Ident(name)) if name == "id" => match tokens.get(i + 1) {
-            Some(GradleToken::Punct('(')) => tokens.get(i + 2).is_some_and(is_android_plugin_id),
-            Some(next) => is_android_plugin_id(next),
+            Some(GradleToken::Punct('(')) => {
+                tokens.get(i + 2).is_some_and(is_android_plugin_id)
+                    && matches!(tokens.get(i + 3), Some(GradleToken::Punct(')')))
+            }
+            Some(next) => {
+                is_android_plugin_id(next) && is_complete_plugin_arg(tokens.get(i + 2), false)
+            }
             None => false,
         },
         Some(GradleToken::Ident(name)) if name == "apply" => {
             matches!(
                 tokens.get(i + 1..i + 5),
                 Some([GradleToken::Punct('('), GradleToken::Ident(p), GradleToken::Punct('='), arg])
-                    if p == "plugin" && is_android_plugin_id(arg)
+                    if p == "plugin"
+                        && is_android_plugin_id(arg)
+                        && is_complete_plugin_arg(tokens.get(i + 5), true)
             ) || matches!(
                 tokens.get(i + 1..i + 4),
                 Some([GradleToken::Ident(p), GradleToken::Punct(':'), arg])
-                    if p == "plugin" && is_android_plugin_id(arg)
+                    if p == "plugin"
+                        && is_android_plugin_id(arg)
+                        && is_complete_plugin_arg(tokens.get(i + 4), false)
             )
         }
         _ => false,
