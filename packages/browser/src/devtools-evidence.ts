@@ -499,7 +499,6 @@ function redactRawJsonContainers(
 }
 
 const ESCAPED_QUOTE_RE = /\\["u]/i;
-const AFTER_QUOTED_DELIM_RE = /^[\s,}\]);:]/;
 
 function tryRedactQuotedCandidate(
   value: string,
@@ -511,26 +510,6 @@ function tryRedactQuotedCandidate(
   if (!ESCAPED_QUOTE_RE.test(slice)) return undefined;
   const replaced = tryRedactJsonSlice(slice, depth);
   return replaced === undefined || replaced === slice ? undefined : replaced;
-}
-
-function isSharedOpeningQuote(nextChar: string | undefined): boolean {
-  return nextChar !== undefined && !AFTER_QUOTED_DELIM_RE.test(nextChar);
-}
-
-function appendQuotedReplacement(
-  value: string,
-  cursor: number,
-  start: number,
-  end: number,
-  replaced: string,
-): { chunk: string; nextCursor: number; nextIndex: number } {
-  const shared = isSharedOpeningQuote(value[end + 1]);
-  const text = shared ? replaced.slice(0, -1) : replaced;
-  return {
-    chunk: value.slice(cursor, start) + text,
-    nextCursor: shared ? end : end + 1,
-    nextIndex: shared ? end - 1 : end,
-  };
 }
 
 function redactQuotedJsonStrings(
@@ -548,10 +527,11 @@ function redactQuotedJsonStrings(
     if (end < 0) continue;
     const replaced = tryRedactQuotedCandidate(value, i, end, depth);
     if (replaced === undefined) continue;
-    const step = appendQuotedReplacement(value, cursor, i, end, replaced);
-    out += step.chunk;
-    cursor = step.nextCursor;
-    i = step.nextIndex;
+    // Leave the closing quote at `end` for the next iteration so a prose quote
+    // cannot consume the opening quote of a following argument (even with space).
+    out += value.slice(cursor, i) + replaced.slice(0, -1);
+    cursor = end;
+    i = end - 1;
   }
   return cursor === 0 ? value : out + value.slice(cursor);
 }
