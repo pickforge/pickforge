@@ -67,8 +67,10 @@ describe("pickforge-lab android (fake adb)", () => {
     expect(activity.code).toBe(0);
     expect(adbLogLines(adbLog)).toEqual([
       `-s ${FAKE_SERIAL} shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.example.app`,
+      `-s ${FAKE_SERIAL} shell dumpsys power`,
       `-s ${FAKE_SERIAL} shell am start -W -n com.example.app/.MainActivity`,
       `-s ${FAKE_SERIAL} shell pidof com.example.app`,
+      `-s ${FAKE_SERIAL} shell dumpsys power`,
       `-s ${FAKE_SERIAL} shell am start -W -n com.example.app/.MainActivity`,
       `-s ${FAKE_SERIAL} shell pidof com.example.app`,
     ]);

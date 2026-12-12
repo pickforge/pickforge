@@ -11,6 +11,7 @@ import { sleep } from "./util.js";
 
 export const KEYCODE_HOME = "KEYCODE_HOME";
 export const KEYCODE_BACK = "KEYCODE_BACK";
+export const KEYCODE_WAKEUP = "KEYCODE_WAKEUP";
 export const UI_DUMP_REMOTE_PATH = "/sdcard/pickforge-lab-ui.xml";
 
 const SERIAL_PATTERN = /^[A-Za-z0-9._:-]+$/;
@@ -25,6 +26,8 @@ const INSTALL_TIMEOUT_MS = 300_000;
 const LAUNCH_TIMEOUT_MS = 120_000;
 const DEFAULT_LAUNCH_SETTLE_MS = 10_000;
 const LAUNCH_SETTLE_POLL_MS = 500;
+const DEFAULT_WAKE_TIMEOUT_MS = 3_000;
+const WAKE_POLL_MS = 100;
 const LAUNCHER_COMPONENT_PATTERN =
   /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+\/\.?[A-Za-z_$][A-Za-z0-9_$]*(\.[A-Za-z_$][A-Za-z0-9_$]*)*$/;
 const SCREENSHOT_TIMEOUT_MS = 60_000;
@@ -308,6 +311,51 @@ export function buildDensityArgs(serial: string): string[] {
   return ["-s", serial, "shell", "wm", "density"];
 }
 
+export function buildPowerDumpArgs(serial: string): string[] {
+  assertSerial(serial);
+  return ["-s", serial, "shell", "dumpsys", "power"];
+}
+
+function parseWakefulnessInteractive(output: string): boolean | undefined {
+  const match =
+    /^\s*mGlobalWakefulness=(\w+)\b/im.exec(output) ??
+    /^\s*mWakefulness=(\w+)\b/im.exec(output);
+  if (match === null) return undefined;
+  const value = match[1].toLowerCase();
+  if (value === "awake") return true;
+  if (value === "asleep" || value === "dozing" || value === "dreaming") return false;
+  return undefined;
+}
+
+function parseDisplayPowerInteractive(output: string): boolean | undefined {
+  const match = /^\s*Display Power:\s*state=(\w+)\b/im.exec(output);
+  if (match === null) return undefined;
+  const value = match[1].toUpperCase();
+  if (value === "ON") return true;
+  if (value === "OFF" || value === "DOZE" || value === "DOZE_SUSPEND") return false;
+  return undefined;
+}
+
+/**
+ * Parse `dumpsys power` output to determine whether the screen is interactive.
+ * Returns `undefined` when no recognized power-state fields are present.
+ */
+export function parseScreenInteractive(output: string): boolean | undefined {
+  const interactive = /^\s*mInteractive=(true|false)\b/im.exec(output);
+  if (interactive !== null) {
+    return interactive[1].toLowerCase() === "true";
+  }
+  const wakefulness = parseWakefulnessInteractive(output);
+  const displayPower = parseDisplayPowerInteractive(output);
+  if (wakefulness === false || displayPower === false) return false;
+  if (wakefulness === true || displayPower === true) return true;
+  const screenOn = /^\s*mScreenOn=(true|false)\b/im.exec(output);
+  if (screenOn !== null) {
+    return screenOn[1].toLowerCase() === "true";
+  }
+  return undefined;
+}
+
 export interface LogcatArgsOptions {
   lines?: number;
   filter?: string;
@@ -429,6 +477,8 @@ export interface LaunchAppOptions extends AdbTargetOptions {
   activity?: string;
   /** How long to wait for the app process after a successful start. */
   settleTimeoutMs?: number;
+  /** How long to wait for the screen to become interactive after KEYCODE_WAKEUP. */
+  wakeTimeoutMs?: number;
 }
 
 export interface LaunchAppResult {
@@ -482,15 +532,65 @@ async function waitForAppProcess(
   }
 }
 
+async function queryScreenInteractive(
+  opts: AdbTargetOptions,
+  timeoutMs?: number,
+): Promise<{ interactive: boolean | undefined; timedOut: boolean }> {
+  const args = buildPowerDumpArgs(opts.serial);
+  const result = await execAdb(opts, args, timeoutMs === undefined ? {} : { timeoutMs });
+  if (result.timedOut && timeoutMs !== undefined) {
+    return { interactive: undefined, timedOut: true };
+  }
+  if (!result.ok) {
+    throw commandFailure("power state check", args, result);
+  }
+  return { interactive: parseScreenInteractive(result.stdout), timedOut: false };
+}
+
+/**
+ * Ensure the device screen is interactive before launching an activity (#386).
+ * If `dumpsys power` reports the screen is not interactive, send KEYCODE_WAKEUP
+ * and wait until it becomes interactive, failing clearly if it stays asleep.
+ */
+async function ensureScreenInteractive(opts: LaunchAppOptions): Promise<void> {
+  const wakeTimeoutMs = opts.wakeTimeoutMs ?? DEFAULT_WAKE_TIMEOUT_MS;
+  if (!Number.isFinite(wakeTimeoutMs) || wakeTimeoutMs < 0) {
+    throw new Error(
+      `Invalid wakeTimeoutMs ${wakeTimeoutMs}: expected a non-negative number`,
+    );
+  }
+  const initial = await queryScreenInteractive(opts);
+  if (initial.interactive !== false) return;
+
+  await pressKey({ ...opts, key: KEYCODE_WAKEUP });
+  const deadline = Date.now() + wakeTimeoutMs;
+  const notInteractiveError = (): Error =>
+    new Error(
+      `Cannot launch ${opts.packageName} on ${opts.serial}: ` +
+        `screen is not interactive after ${KEYCODE_WAKEUP}`,
+    );
+  for (;;) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw notInteractiveError();
+    const poll = await queryScreenInteractive(opts, Math.min(ADB_TIMEOUT_MS, remaining));
+    if (poll.interactive === true && Date.now() <= deadline) return;
+    const afterRemaining = deadline - Date.now();
+    if (poll.timedOut || afterRemaining <= 0) throw notInteractiveError();
+    await sleep(Math.min(WAKE_POLL_MS, afterRemaining));
+  }
+}
+
 /**
  * Launch the app's launcher activity (or the given one) and confirm it is
- * running. Fails distinctly when no launcher activity resolves, when
- * `am start -W` reports an error, and when the start was accepted but no
- * process for the package is alive afterwards.
+ * running. Wakes the screen first when it is not interactive (#386). Fails
+ * distinctly when no launcher activity resolves, when the screen stays
+ * non-interactive, when `am start -W` reports an error, and when the start was
+ * accepted but no process for the package is alive afterwards.
  */
 export async function launchApp(opts: LaunchAppOptions): Promise<LaunchAppResult> {
   const activity = opts.activity ?? (await resolveLauncherActivity(opts));
   const args = buildLaunchAppArgs(opts.serial, opts.packageName, activity);
+  await ensureScreenInteractive(opts);
   const result = await execAdb(opts, args, { timeoutMs: LAUNCH_TIMEOUT_MS });
   if (launchRejected(result)) {
     throw commandFailure(`launch of ${opts.packageName}`, args, result);
