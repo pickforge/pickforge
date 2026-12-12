@@ -402,6 +402,31 @@ fn absolute_pickforge_home_overrides_the_default_root() {
 }
 
 #[test]
+fn brontes_home_takes_precedence_over_pickforge_home() {
+    let temp = TempDir::new().unwrap();
+    let project_dir = temp.path().join("app");
+    write_project(&project_dir, Some(FLUTTER_PUBSPEC));
+    let brontes_root = temp.path().join("brontes-state");
+    let pickforge_root = temp.path().join("pickforge-state");
+
+    let report = diagnose(
+        &project_dir,
+        &env_with(temp.path(), &all_tools())
+            .with_var("BRONTES_HOME", &brontes_root)
+            .with_var("PICKFORGE_HOME", &pickforge_root),
+    );
+
+    assert!(report.ready);
+    let expected = brontes_root
+        .join("projects")
+        .join(report.project.project_id.clone().unwrap());
+    assert_eq!(
+        report.project.state_dir.as_deref(),
+        Some(expected.to_string_lossy().as_ref())
+    );
+}
+
+#[test]
 fn relative_pickforge_home_fails_the_storage_check() {
     let temp = TempDir::new().unwrap();
     let project_dir = temp.path().join("app");

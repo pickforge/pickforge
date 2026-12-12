@@ -105,6 +105,9 @@ describe("class pattern and Lua literals", () => {
     const pattern = new RegExp(viewerClassPattern(LAUNCH_ID));
     expect(pattern.test(APP_CLASS)).toBe(true);
     expect(pattern.test(X11_CLASS)).toBe(true);
+    expect(pattern.test(`brontes-viewer-${LAUNCH_ID}`)).toBe(true);
+    expect(new RegExp(viewerClassPattern(LAUNCH_ID, "native")).test(`brontes-viewer-${LAUNCH_ID}`)).toBe(true);
+    expect(new RegExp(viewerClassPattern(LAUNCH_ID, "native")).test(X11_CLASS)).toBe(true);
     expect(pattern.test(`chrome-127.0.0.1__viewer_${"f".repeat(32)}-Default`)).toBe(false);
     expect(pattern.test(`chrome-127x0x0x1__viewer_${LAUNCH_ID}-Default`)).toBe(false);
     expect(pattern.test(`${X11_CLASS}-other`)).toBe(false);

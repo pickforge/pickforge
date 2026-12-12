@@ -376,12 +376,13 @@ describe("raw MCP stdio wire", () => {
     expect(toolNames(tools)).toEqual(EXPECTED_TOOLS);
     expect(resources.result?.resources).toEqual([
       expect.objectContaining({ uri: "pickforge://runs" }),
+      expect.objectContaining({ uri: "brontes://runs" }),
     ]);
     const resourceTemplates = templates.result?.resourceTemplates as
       | Array<{ uriTemplate: string }>
       | undefined;
     const promptsList = prompts.result?.prompts as Array<{ name: string }> | undefined;
-    expect(resourceTemplates?.map(({ uriTemplate }) => uriTemplate)).toHaveLength(6);
+    expect(resourceTemplates?.map(({ uriTemplate }) => uriTemplate)).toHaveLength(12);
     expect(promptsList?.map(({ name }) => name).sort()).toEqual([
       "debug-android-apk",
       "device_pass",
@@ -492,7 +493,7 @@ describe("isolated-home real CLI contract", () => {
 
     expect(toolNames(tools)).toEqual(EXPECTED_TOOLS);
     expect(prompts.result?.prompts).toHaveLength(5);
-    expect(resources.result?.resources).toHaveLength(1);
+    expect(resources.result?.resources).toHaveLength(2);
     expect(JSON.stringify(artifact.result)).toContain(wire.projectDir);
     expect(wire.projectDir).toBe(path.join(wire.root, "project"));
     expect(await wire.finishInput()).toEqual({ code: 0, signal: null });

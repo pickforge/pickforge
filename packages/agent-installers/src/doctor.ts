@@ -265,21 +265,29 @@ function pushRegistrationCheck(
   });
 }
 
+function findLabBinaryInDir(dir: string): string | undefined {
+  for (const name of ["brontes-lab", "pickforge-lab"]) {
+    const candidate = path.join(dir, name);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
 function checkPickforgeOnPath(env: EnvLike, checks: AgentsDoctorCheck[]): void {
   const pathValue = env.PATH ?? "";
   for (const dir of pathValue.split(path.delimiter)) {
     if (dir === "") {
       continue;
     }
-    const candidate = path.join(dir, "pickforge-lab");
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      if (fs.statSync(candidate).isFile()) {
-        checks.push({ id: "pickforge-lab-bin", status: "ok", detail: candidate });
-        return;
-      }
-    } catch {
-      continue;
+    const found = findLabBinaryInDir(dir);
+    if (found !== undefined) {
+      checks.push({ id: "pickforge-lab-bin", status: "ok", detail: found });
+      return;
     }
   }
   checks.push({

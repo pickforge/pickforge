@@ -82,8 +82,8 @@ export function hyprlandRuleName(launchId: string): string {
  * The launch id is lowercase hex, so it needs no regex escaping.
  */
 export function viewerClassPattern(launchId: string, kind?: "native"): string {
-  if (kind === "native") return `^pickforge-viewer-${launchId}$`;
-  return `^(chrome-127\\.0\\.0\\.1__viewer_${launchId}-Default|pickforge-viewer-${launchId})$`;
+  if (kind === "native") return `^(brontes|pickforge)-viewer-${launchId}$`;
+  return `^(chrome-127\\.0\\.0\\.1__viewer_${launchId}-Default|(brontes|pickforge)-viewer-${launchId})$`;
 }
 
 /** A Lua string literal. Rejects control characters instead of escaping them. */

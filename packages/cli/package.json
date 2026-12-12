@@ -29,6 +29,8 @@
     "node": "^20.19.0 || ^22.12.0 || >=23.0.0"
   },
   "bin": {
+    "brontes-lab": "dist/pickforge-lab.js",
+    "brontes-mcp": "dist/pickforge-mcp.js",
     "pickforge-lab": "dist/pickforge-lab.js",
     "pickforge-mcp": "dist/pickforge-mcp.js"
   },

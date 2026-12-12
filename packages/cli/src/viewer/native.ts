@@ -18,11 +18,13 @@ export const nativeViewerVersion = (() => {
  */
 export const nativeViewerProtocolVersion = 3;
 
-/** Run one bounded probe against a candidate `pickforge-viewer` binary. */
-async function probeMatches(
+const VIEWER_BINARIES = ["brontes-viewer", "pickforge-viewer"] as const;
+
+/** Run one bounded probe against a candidate native viewer binary. */
+async function probeMatchesAny(
   binary: string,
   flag: "--version" | "--protocol-version",
-  expected: string,
+  expected: readonly string[],
   env: EnvLike,
 ): Promise<boolean> {
   const result = await runCommand(binary, [flag], {
@@ -31,21 +33,31 @@ async function probeMatches(
     timeoutMs: 2_000,
     maxOutputBytes: 1024,
   });
-  return result.ok && !result.stdoutTruncated && result.stdout.trim() === expected;
+  return result.ok && !result.stdoutTruncated && expected.includes(result.stdout.trim());
 }
 
 /** A mismatched standalone binary is unavailable, just like an npm-only install. */
 export async function detectNativeViewer(env: EnvLike = process.env): Promise<string | null> {
   if (!hasGraphicalSession(env)) return null;
-  const binary = findOnPath("pickforge-viewer", env);
-  if (binary === null) return null;
-  try {
-    const versionOk = await probeMatches(binary, "--version", `pickforge-viewer ${nativeViewerVersion}`, env);
-    const protocolOk = versionOk
-      && await probeMatches(binary, "--protocol-version", `pickforge-viewer-protocol ${nativeViewerProtocolVersion}`, env);
-    if (protocolOk) return binary;
-  } catch { /* Use the existing browser fallback. */ }
-  console.error("Native viewer version or protocol check failed; using the browser viewer");
+  const expectedVersions = VIEWER_BINARIES.map((name) => `${name} ${nativeViewerVersion}`);
+  const expectedProtocols = VIEWER_BINARIES.map(
+    (name) => `${name}-protocol ${nativeViewerProtocolVersion}`,
+  );
+  let sawCandidate = false;
+  for (const name of VIEWER_BINARIES) {
+    const binary = findOnPath(name, env);
+    if (binary === null) continue;
+    sawCandidate = true;
+    try {
+      const versionOk = await probeMatchesAny(binary, "--version", expectedVersions, env);
+      const protocolOk = versionOk
+        && await probeMatchesAny(binary, "--protocol-version", expectedProtocols, env);
+      if (protocolOk) return binary;
+    } catch { /* Try the next candidate or use the existing browser fallback. */ }
+  }
+  if (sawCandidate) {
+    console.error("Native viewer version or protocol check failed; using the browser viewer");
+  }
   return null;
 }
 
