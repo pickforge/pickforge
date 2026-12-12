@@ -21,6 +21,12 @@ export interface OpenVncViewerOptions {
   port: number;
   env?: EnvLike;
   waitForExit?: boolean;
+  /**
+   * Include an SSH port-forwarding tunnel hint in missing-client guidance.
+   * Callers whose VNC server returns to read-only on failure (such as
+   * `watch --control`, #369) set this to `false`.
+   */
+  includeTunnelHint?: boolean;
 }
 
 export interface OpenVncViewerResult {
@@ -56,6 +62,31 @@ export function buildVncViewerArgs(name: VncViewerName, port: number): string[] 
   return [`127.0.0.1::${port}`];
 }
 
+export const SUPPORTED_VNC_CLIENTS =
+  "remote-viewer (virt-viewer) or a TigerVNC client (xtigervncviewer, tigervncviewer, vncviewer)";
+
+export function missingVncViewerGuidance(opts: {
+  hasGui: boolean;
+  hasClient?: boolean;
+  port?: number;
+  includeTunnelHint?: boolean;
+}): string {
+  const parts: string[] = [];
+  if (!opts.hasGui) parts.push("No graphical host session is available.");
+  if (opts.hasClient === false || opts.hasGui) {
+    parts.push("No supported VNC client was found on PATH.");
+  }
+  const reason = parts.join(" ");
+  if (opts.includeTunnelHint === false || opts.port === undefined) {
+    return `${reason} Install ${SUPPORTED_VNC_CLIENTS}.`;
+  }
+  const endpoint = `vnc://127.0.0.1:${opts.port}`;
+  return (
+    `${reason} Install virt-viewer or TigerVNC, or connect remotely with ` +
+    `ssh -N -L ${opts.port}:127.0.0.1:${opts.port} <host> and open ${endpoint}.`
+  );
+}
+
 export async function openVncViewer(
   opts: OpenVncViewerOptions,
 ): Promise<OpenVncViewerResult> {
@@ -67,15 +98,15 @@ export async function openVncViewer(
     (env.WAYLAND_DISPLAY !== undefined && env.WAYLAND_DISPLAY !== "");
   const viewer = detectVncViewer(env);
   if (!hasGui || viewer === null) {
-    const reason = !hasGui
-      ? "No graphical host session is available."
-      : "No supported VNC viewer was found on PATH.";
     return {
       opened: false,
       endpoint,
-      guidance:
-        `${reason} Install virt-viewer or TigerVNC, or connect remotely with ` +
-        `ssh -N -L ${opts.port}:127.0.0.1:${opts.port} <host> and open ${endpoint}.`,
+      guidance: missingVncViewerGuidance({
+        hasGui,
+        hasClient: viewer !== null,
+        port: opts.port,
+        includeTunnelHint: opts.includeTunnelHint,
+      }),
     };
   }
 

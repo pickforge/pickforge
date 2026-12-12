@@ -1,4 +1,7 @@
+import fs from "node:fs";
 import net from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   isPidAlive,
   readProcessIdentity,
@@ -22,6 +25,12 @@ export interface VncArgsOptions {
   viewOnly?: boolean;
 }
 
+export interface VncGateTarget {
+  pid: number;
+  startTimeTicks: number;
+  port: number;
+}
+
 export interface StartVncOptions {
   display: string;
   port?: number;
@@ -31,6 +40,13 @@ export interface StartVncOptions {
   /** Per-session runtime dir and D-Bus endpoints (#86). */
   runtime?: DesktopRuntimeLayout;
   homePolicy?: "private" | "inherit";
+  /**
+   * When set, spawns x11vnc behind the pipe-gated launcher (`vnc-gate-main.js`)
+   * and invokes `beforeExec` with the gate's verified process-group identity
+   * BEFORE x11vnc is exec'd. If `beforeExec` throws or the caller dies, the
+   * gate sees EOF on stdin and exits without ever spawning x11vnc (#369).
+   */
+  beforeExec?: (gate: VncGateTarget) => Promise<void>;
 }
 
 export interface VncHandle {
@@ -159,6 +175,69 @@ async function abandonStartup(
   });
 }
 
+function resolveVncGateScript(moduleUrl: string = import.meta.url): string {
+  const script = path.join(path.dirname(fileURLToPath(moduleUrl)), "vnc-gate-main.js");
+  if (!fs.existsSync(script)) {
+    throw new Error(`Writable VNC gate script not found at ${script}; rebuild the package`);
+  }
+  return script;
+}
+
+async function spawnVncDaemon(
+  binary: string,
+  args: readonly string[],
+  port: number,
+  opts: StartVncOptions,
+  env: EnvLike,
+): Promise<OwnedDaemonHandle> {
+  if (opts.beforeExec === undefined) {
+    return startDaemon(binary, args, {
+      logDir: opts.logDir,
+      name: "x11vnc",
+      env,
+      cleanEnv: true,
+      owned: true,
+    });
+  }
+  const daemon = await startDaemon(process.execPath, [resolveVncGateScript(), binary, ...args], {
+    logDir: opts.logDir,
+    name: "x11vnc",
+    env,
+    cleanEnv: true,
+    owned: true,
+    stdinPipe: true,
+  });
+  const identity = readProcessIdentity(daemon.pid);
+  if (identity === undefined) {
+    daemon.child.stdin?.destroy();
+    throw await abandonStartup(
+      daemon,
+      port,
+      "identity",
+      `Could not verify x11vnc gate process identity for pid ${daemon.pid}`,
+    );
+  }
+  try {
+    await opts.beforeExec({ pid: daemon.pid, startTimeTicks: identity.startTicks, port });
+  } catch (error) {
+    daemon.child.stdin?.destroy();
+    const cleanupConfirmed = await stopOwnedDaemonGroup(daemon);
+    if (!cleanupConfirmed) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new VncStartError("identity", detail, {
+        pid: daemon.pid,
+        startTimeTicks: identity.startTicks,
+        port,
+        logPath: daemon.logPath,
+        cleanupConfirmed: false,
+      });
+    }
+    throw error;
+  }
+  daemon.child.stdin?.end("go\n");
+  return daemon;
+}
+
 export async function startVnc(opts: StartVncOptions): Promise<VncHandle> {
   const port = opts.port ?? VNC_BASE_PORT + parseDisplayNumber(opts.display);
   const args = buildVncArgs({
@@ -183,13 +262,7 @@ export async function startVnc(opts: StartVncOptions): Promise<VncHandle> {
       `VNC endpoint 127.0.0.1:${port} is already in use; refusing to claim ownership`,
     );
   }
-  const daemon = await startDaemon(binary, args, {
-    logDir: opts.logDir,
-    name: "x11vnc",
-    env,
-    cleanEnv: true,
-    owned: true,
-  });
+  const daemon = await spawnVncDaemon(binary, args, port, opts, env);
 
   const deadline = Date.now() + STARTUP_TIMEOUT_MS;
   while (Date.now() < deadline) {

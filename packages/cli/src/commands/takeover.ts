@@ -1,3 +1,4 @@
+import { restoreCdpBrowser } from "@pickforge/lab-browser";
 import { getTakeoverStatus, resolveDesktopCapableSession } from "@pickforge/lab-core";
 import { runTakeoverWatchdogLoop } from "@pickforge/lab-desktop-linux";
 import {
@@ -49,6 +50,9 @@ export interface TakeoverWatchdogOptions {
   session: string;
   lease: string;
   interval?: string;
+  vncPid?: string;
+  vncStartTicks?: string;
+  vncPort?: string;
 }
 
 /**
@@ -62,11 +66,25 @@ export interface TakeoverWatchdogOptions {
 export async function runTakeoverWatchdog(
   opts: TakeoverWatchdogOptions,
 ): Promise<number> {
+  const unstoppedVnc =
+    opts.vncPid !== undefined && opts.vncPort !== undefined
+      ? {
+          vncPid: parseIntArg(opts.vncPid, "--vnc-pid"),
+          vncPort: parseIntArg(opts.vncPort, "--vnc-port"),
+          ...(opts.vncStartTicks === undefined
+            ? {}
+            : { vncStartTimeTicks: parseIntArg(opts.vncStartTicks, "--vnc-start-ticks") }),
+        }
+      : undefined;
   await runTakeoverWatchdogLoop({
     sessionId: opts.session,
     leaseId: opts.lease,
     pollIntervalMs:
       opts.interval === undefined ? undefined : parseIntArg(opts.interval, "--interval"),
+    ...(unstoppedVnc === undefined ? {} : { unstoppedVnc }),
+    beforeRelease: async (sessionId) => {
+      await restoreCdpBrowser(sessionId, process.env);
+    },
   });
   return 0;
 }

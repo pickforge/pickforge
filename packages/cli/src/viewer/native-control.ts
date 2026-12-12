@@ -53,6 +53,13 @@ export class NativeControl {
       const handle = await startHumanTakeover(this.options.sessionId, {
         ...this.options.takeoverOptions, transport: "viewer", registryEnv: this.options.env, env: this.options.env,
         afterLease: (lease) => enterPlainBrowser(lease.sessionId, this.options.env),
+        beforeStaleRelease: async (sessionId) => {
+          await restoreCdpBrowser(sessionId, this.options.env);
+        },
+        rollbackAfterLease: (lease) => restoreCdpBrowser(lease.sessionId, this.options.env),
+        onRollbackFailed: (lease) => {
+          this.options.spawnWatchdog?.(lease);
+        },
       });
       this.handle = handle;
       this.held = holdHumanLease(handle, {
@@ -103,6 +110,7 @@ export class NativeControl {
       await restoreCdpBrowser(handle.sessionId, this.options.env);
     } catch (error) {
       console.error(`Browser could not reopen under DevTools: ${error instanceof Error ? error.message : String(error)}`);
+      throw error;
     } finally {
       this.held?.stopRenewing();
     }
@@ -120,17 +128,22 @@ export class NativeControl {
     // Grants stop while ending. The lease heartbeat runs until the browser is
     // back under DevTools, since a relaunch can outlast the lease TTL.
     await this.revoke(handle, reason);
+    let restored = false;
     try {
       await endHumanTakeover(handle, {
         registryEnv: this.options.env, env: this.options.env,
         reason: reason === "returned" ? "return" : reason === "lease-lost" ? "timeout" : "cancelled",
         beforeRelease: () => this.restoreBrowser(handle),
+        keepLeaseOnHookFailure: true,
       });
+      restored = true;
+    } catch {
+      // Keep the lease and watchdog alive so the watchdog retries DevTools restoration (#369).
     } finally {
       this.held?.stopRenewing();
     }
     this.handle = undefined;
-    this.held?.stop();
+    if (restored) this.held?.stop();
     this.options.returned(reason);
   }
 }

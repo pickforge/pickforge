@@ -114,6 +114,19 @@ describe("VNC viewer command", () => {
     expect(fs.existsSync(marker)).toBe(false);
   });
 
+  it("omits the SSH tunnel hint and names supported clients when includeTunnelHint is false (#369)", async () => {
+    const result = await openVncViewer({
+      port: 5992,
+      includeTunnelHint: false,
+      env: { PATH: binDir, DISPLAY: ":0", WAYLAND_DISPLAY: undefined },
+    });
+    expect(result.opened).toBe(false);
+    expect(result.guidance).toContain("No supported VNC client was found on PATH");
+    expect(result.guidance).toContain("remote-viewer");
+    expect(result.guidance).toContain("vncviewer");
+    expect(result.guidance).not.toContain("ssh -N -L");
+  });
+
   it("passes the endpoint as one argv item with shell disabled semantics", async () => {
     const argsPath = path.join(root, "args.json");
     await executable(

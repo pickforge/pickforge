@@ -260,7 +260,7 @@ describe("session registry", () => {
     const helper = spawn(
       process.execPath,
       ["-e", "setInterval(() => {}, 1000)"],
-      { stdio: "ignore" },
+      { detached: true, stdio: "ignore" },
     );
     const vncPid = helper.pid;
     if (vncPid === undefined) {
@@ -334,7 +334,7 @@ describe("session registry", () => {
     const helper = spawn(
       process.execPath,
       ["-e", "setInterval(() => {}, 1000)"],
-      { stdio: "ignore" },
+      { detached: true, stdio: "ignore" },
     );
     const helperPid = helper.pid;
     if (helperPid === undefined) throw new Error("helper pid missing");
@@ -369,7 +369,7 @@ describe("session registry", () => {
     const helper = spawn(
       process.execPath,
       ["-e", "setInterval(() => {}, 1000)"],
-      { stdio: "ignore" },
+      { detached: true, stdio: "ignore" },
     );
     const pid = helper.pid;
     if (pid === undefined) {
@@ -467,7 +467,7 @@ describe("session registry", () => {
     const helper = spawn(
       process.execPath,
       ["-e", "setInterval(() => {}, 1000)"],
-      { stdio: "ignore" },
+      { detached: true, stdio: "ignore" },
     );
     const pid = helper.pid;
     if (pid === undefined) {
@@ -615,7 +615,7 @@ describe("session registry", () => {
     const helper = spawn(
       process.execPath,
       ["-e", "setInterval(() => {}, 1000)"],
-      { stdio: "ignore" },
+      { detached: true, stdio: "ignore" },
     );
     const xvfbPid = helper.pid;
     if (xvfbPid === undefined) {

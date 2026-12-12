@@ -8,12 +8,13 @@ import type {
   OpenVncViewerResult,
 } from "@pickforge/lab-desktop-linux";
 
-const { startHumanTakeover, endHumanTakeover, renewHumanTakeover, openVncViewer, enterPlainBrowser, restoreCdpBrowser } =
+const { startHumanTakeover, endHumanTakeover, renewHumanTakeover, openVncViewer, detectVncViewer, enterPlainBrowser, restoreCdpBrowser } =
   vi.hoisted(() => ({
     startHumanTakeover: vi.fn(),
     endHumanTakeover: vi.fn(),
     renewHumanTakeover: vi.fn(),
     openVncViewer: vi.fn(),
+    detectVncViewer: vi.fn(),
     enterPlainBrowser: vi.fn(),
     restoreCdpBrowser: vi.fn(),
   }));
@@ -29,6 +30,7 @@ vi.mock("@pickforge/lab-desktop-linux", async (importOriginal) => {
     endHumanTakeover,
     renewHumanTakeover,
     openVncViewer,
+    detectVncViewer,
   };
 });
 
@@ -96,13 +98,18 @@ async function createDesktop(): Promise<string> {
   return record.id;
 }
 
+let savedDisplay: string | undefined;
+
 beforeEach(async () => {
   root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pickforge-lab-watch-control-"));
   process.env.PICKFORGE_HOME = path.join(root, "home");
+  savedDisplay = process.env.DISPLAY;
+  process.env.DISPLAY = ":0";
   startHumanTakeover.mockReset();
   endHumanTakeover.mockReset();
   renewHumanTakeover.mockReset();
   openVncViewer.mockReset();
+  detectVncViewer.mockReset().mockReturnValue({ name: "remote-viewer", binary: "/usr/bin/remote-viewer" });
   enterPlainBrowser.mockReset().mockResolvedValue(false);
   restoreCdpBrowser.mockReset().mockResolvedValue(false);
   endHumanTakeover.mockResolvedValue({ reason: "return" } satisfies EndHumanTakeoverResult);
@@ -113,6 +120,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   delete process.env.PICKFORGE_HOME;
+  if (savedDisplay === undefined) delete process.env.DISPLAY;
+  else process.env.DISPLAY = savedDisplay;
   await fs.promises.rm(root, { recursive: true, force: true });
 });
 
@@ -148,13 +157,25 @@ describe("watch --control (mocked)", () => {
       _spawnWatchdog: spawnWatchdog,
     });
 
-    expect(startHumanTakeover).toHaveBeenCalledWith(id, { registryEnv: process.env, afterLease: expect.any(Function) });
+    expect(startHumanTakeover).toHaveBeenCalledWith(id, {
+      registryEnv: process.env,
+      onLeaseAcquired: expect.any(Function),
+      afterLease: expect.any(Function),
+      beforeStaleRelease: expect.any(Function),
+      rollbackAfterLease: expect.any(Function),
+      onRollbackFailed: expect.any(Function),
+    });
     expect(spawnWatchdog).toHaveBeenCalledWith(handle);
-    expect(openVncViewer).toHaveBeenCalledWith({ port: handle.vncPort, waitForExit: true });
+    expect(openVncViewer).toHaveBeenCalledWith({
+      port: handle.vncPort,
+      waitForExit: true,
+      includeTunnelHint: false,
+    });
     expect(endHumanTakeover).toHaveBeenCalledWith(handle, {
       registryEnv: process.env,
       reason: "return",
       beforeRelease: expect.any(Function),
+      keepLeaseOnHookFailure: true,
     });
     // The watchdog is stopped once control returns cleanly — it must not
     // linger polling a lease that no longer exists.
@@ -167,6 +188,28 @@ describe("watch --control (mocked)", () => {
       resumeScreenshot: "screenshots/abc.png",
     });
     expect(result.lines?.join("\n")).toContain("returned (return)");
+  });
+
+  it("reports VNC as stopped on normal exit when read-only restart failed (#369)", async () => {
+    const id = await createDesktop();
+    const handle = fakeHandle({ sessionId: id });
+    startHumanTakeover.mockResolvedValue(handle);
+    openVncViewer.mockResolvedValue(fakeViewer());
+    endHumanTakeover.mockResolvedValue({
+      reason: "return",
+      vncState: "stopped",
+    } satisfies EndHumanTakeoverResult);
+
+    const result = await watchDesktopSession({
+      session: id,
+      projectDir: root,
+      control: true,
+      _spawnWatchdog: spawnWatchdog,
+    });
+
+    expect(result.data?.vncState).toBe("stopped");
+    expect(result.lines?.join("\n")).toContain("VNC is stopped");
+    expect(result.lines?.join("\n")).not.toContain("VNC is read-only again");
   });
 
   it("ends with reason 'cancelled' when a SIGINT arrives while the viewer is open", async () => {
@@ -318,7 +361,100 @@ describe("watch --control (mocked)", () => {
         guidance: "No graphical host session is available.",
       }),
     );
-    endHumanTakeover.mockResolvedValue({ reason: "return" } satisfies EndHumanTakeoverResult);
+    endHumanTakeover.mockResolvedValue({
+      reason: "return",
+      vncStopped: true,
+    } satisfies EndHumanTakeoverResult);
+
+    const result = await watchDesktopSession({
+      session: id,
+      projectDir: root,
+      control: true,
+      _spawnWatchdog: spawnWatchdog,
+    });
+
+    expect(endHumanTakeover).toHaveBeenCalledWith(handle, {
+      registryEnv: process.env,
+      reason: "return",
+      restoreReadOnlyVnc: false,
+      beforeRelease: expect.any(Function),
+      keepLeaseOnHookFailure: true,
+    });
+    expect(result.errors?.join("\n")).toContain("No writable VNC viewer could be opened");
+    expect(result.errors?.join("\n")).toContain("The VNC server started for this attempt was stopped.");
+    expect(result.errors?.join("\n")).toContain("No graphical host session is available.");
+  });
+
+  it("cleans up without restarting VNC and reports errors when the VNC viewer fails to spawn (#369)", async () => {
+    const id = await createDesktop();
+    const handle = fakeHandle({ sessionId: id });
+    startHumanTakeover.mockResolvedValue(handle);
+    openVncViewer.mockRejectedValue(new Error("spawn /usr/bin/remote-viewer EACCES"));
+    endHumanTakeover.mockResolvedValue({
+      reason: "return",
+      vncStopped: true,
+    } satisfies EndHumanTakeoverResult);
+
+    const result = await watchDesktopSession({
+      session: id,
+      projectDir: root,
+      control: true,
+      _spawnWatchdog: spawnWatchdog,
+    });
+
+    expect(endHumanTakeover).toHaveBeenCalledWith(handle, {
+      registryEnv: process.env,
+      reason: "return",
+      restoreReadOnlyVnc: false,
+      beforeRelease: expect.any(Function),
+      keepLeaseOnHookFailure: true,
+    });
+    expect(watchdogKill).toHaveBeenCalledTimes(1);
+    expect(result.data).toMatchObject({ opened: false, vncStopped: true });
+    const message = result.errors?.join("\n") ?? "";
+    expect(message).toContain("VNC viewer failed to launch");
+    expect(message).toContain("EACCES");
+    expect(message).toContain("The VNC server started for this attempt was stopped.");
+  });
+
+  it("treats a nonzero VNC viewer exit as a failure and reports VNC state (#369)", async () => {
+    const id = await createDesktop();
+    const handle = fakeHandle({ sessionId: id });
+    startHumanTakeover.mockResolvedValue(handle);
+    openVncViewer.mockResolvedValue(fakeViewer({ exitCode: 1, signal: null }));
+    endHumanTakeover.mockResolvedValue({
+      reason: "return",
+      vncStopped: true,
+    } satisfies EndHumanTakeoverResult);
+
+    const result = await watchDesktopSession({
+      session: id,
+      projectDir: root,
+      control: true,
+      _spawnWatchdog: spawnWatchdog,
+    });
+
+    expect(endHumanTakeover).toHaveBeenCalledWith(handle, {
+      registryEnv: process.env,
+      reason: "return",
+      restoreReadOnlyVnc: false,
+      beforeRelease: expect.any(Function),
+      keepLeaseOnHookFailure: true,
+    });
+    const message = result.errors?.join("\n") ?? "";
+    expect(message).toContain("remote-viewer exited with code 1");
+    expect(message).toContain("The VNC server started for this attempt was stopped.");
+  });
+
+  it("keeps an existing read-only VNC server when the VNC viewer fails (#369)", async () => {
+    const id = await createDesktop();
+    const handle = fakeHandle({ sessionId: id, hadReadOnlyVnc: true });
+    startHumanTakeover.mockResolvedValue(handle);
+    openVncViewer.mockResolvedValue(fakeViewer({ exitCode: 2, signal: null }));
+    endHumanTakeover.mockResolvedValue({
+      reason: "return",
+      vncState: "read-only",
+    } satisfies EndHumanTakeoverResult);
 
     const result = await watchDesktopSession({
       session: id,
@@ -331,9 +467,104 @@ describe("watch --control (mocked)", () => {
       registryEnv: process.env,
       reason: "return",
       beforeRelease: expect.any(Function),
+      keepLeaseOnHookFailure: true,
     });
-    expect(result.errors?.join("\n")).toContain("No writable VNC viewer could be opened");
-    expect(result.errors?.join("\n")).toContain("No graphical host session is available.");
+    const message = result.errors?.join("\n") ?? "";
+    expect(message).toContain("remote-viewer exited with code 2");
+    expect(message).toContain("The existing read-only VNC server remains running");
+  });
+
+  it("reports when a previous read-only VNC server could not be restarted after viewer failure (#369)", async () => {
+    const id = await createDesktop();
+    const handle = fakeHandle({ sessionId: id, hadReadOnlyVnc: true });
+    startHumanTakeover.mockResolvedValue(handle);
+    openVncViewer.mockResolvedValue(fakeViewer({ exitCode: 2, signal: null }));
+    endHumanTakeover.mockResolvedValue({
+      reason: "return",
+      vncState: "stopped",
+    } satisfies EndHumanTakeoverResult);
+
+    const result = await watchDesktopSession({
+      session: id,
+      projectDir: root,
+      control: true,
+      _spawnWatchdog: spawnWatchdog,
+    });
+
+    const message = result.errors?.join("\n") ?? "";
+    expect(message).toContain("previous read-only VNC server could not be restarted");
+    expect(message).not.toContain("remains running");
+  });
+
+  it("keeps the crash-recovery watchdog alive when teardown fails to stop writable VNC (#369)", async () => {
+    const id = await createDesktop();
+    const handle = fakeHandle({ sessionId: id });
+    startHumanTakeover.mockResolvedValue(handle);
+    openVncViewer.mockResolvedValue(fakeViewer({ exitCode: 1, signal: null }));
+    endHumanTakeover.mockRejectedValue(new Error("failed to stop writable x11vnc"));
+
+    await expect(
+      watchDesktopSession({
+        session: id,
+        projectDir: root,
+        control: true,
+        _spawnWatchdog: spawnWatchdog,
+      }),
+    ).rejects.toThrow(/failed to stop writable x11vnc/);
+
+    expect(watchdogKill).not.toHaveBeenCalled();
+  });
+
+  it("passes restoreReadOnlyVnc: false to timeout teardown when no VNC existed before (#369)", async () => {
+    const id = await createDesktop();
+    const handle = fakeHandle({ sessionId: id, heartbeatMs: 10, hadReadOnlyVnc: false });
+    startHumanTakeover.mockResolvedValue(handle);
+    renewHumanTakeover.mockResolvedValue(undefined);
+    openVncViewer.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      throw new Error("spawn EACCES");
+    });
+    endHumanTakeover.mockResolvedValue({
+      reason: "timeout",
+      vncStopped: true,
+      vncState: "stopped",
+    } satisfies EndHumanTakeoverResult);
+
+    const result = await watchDesktopSession({
+      session: id,
+      projectDir: root,
+      control: true,
+      _spawnWatchdog: spawnWatchdog,
+    });
+
+    expect(endHumanTakeover).toHaveBeenCalledWith(handle, {
+      registryEnv: process.env,
+      reason: "timeout",
+      restoreReadOnlyVnc: false,
+      beforeRelease: expect.any(Function),
+      keepLeaseOnHookFailure: true,
+    });
+    expect(result.errors?.join("\n")).toContain("The VNC server started for this attempt was stopped.");
+  });
+
+  it("refuses --control before starting VNC when no VNC client is installed and omits any SSH tunnel hint (#369)", async () => {
+    const id = await createDesktop();
+    detectVncViewer.mockReturnValue(null);
+
+    const result = await watchDesktopSession({
+      session: id,
+      projectDir: root,
+      control: true,
+      _spawnWatchdog: spawnWatchdog,
+    });
+
+    expect(startHumanTakeover).not.toHaveBeenCalled();
+    expect(openVncViewer).not.toHaveBeenCalled();
+    const message = result.errors?.join("\n") ?? "";
+    expect(message).toContain("No supported VNC client was found on PATH");
+    expect(message).toContain("remote-viewer");
+    expect(message).toContain("vncviewer");
+    expect(message).not.toContain("ssh -N -L");
   });
 
   describe("browser handoff (#380)", () => {
@@ -366,15 +597,15 @@ describe("watch --control (mocked)", () => {
       expect(result.errors).toBeUndefined();
     });
 
-    it("reports a failed restore and still releases the lease", async () => {
+    it("reports a failed restore and preserves the lease and watchdog for retry (#369)", async () => {
       const id = await createDesktop();
       const order = runHooks();
       restoreCdpBrowser.mockRejectedValue(new Error("supervisor gone"));
       openVncViewer.mockResolvedValue(fakeViewer());
       const result = await watchDesktopSession({ session: id, projectDir: root, control: true, _spawnWatchdog: spawnWatchdog });
-      expect(order).toContain("release");
+      expect(order).not.toContain("release");
       expect(result.errors).toEqual([expect.stringContaining("could not reopen under DevTools: supervisor gone")]);
-      expect(watchdogKill).toHaveBeenCalledTimes(1);
+      expect(watchdogKill).not.toHaveBeenCalled();
     });
   });
 });

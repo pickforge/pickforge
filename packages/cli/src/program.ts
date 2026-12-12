@@ -265,6 +265,9 @@ function registerWatchAndBrowserCommands(program: Command): void {
     .requiredOption("--session <id>", "session id")
     .requiredOption("--lease <leaseId>", "lease id to watch")
     .option("--interval <ms>", "poll interval in ms")
+    .option("--vnc-pid <pid>", "unrecorded writable VNC pid for fallback recovery")
+    .option("--vnc-start-ticks <ticks>", "unrecorded writable VNC start ticks for fallback recovery")
+    .option("--vnc-port <port>", "unrecorded writable VNC port for fallback recovery")
     .action(lazy(() => import("./commands/takeover.js").then((m) => m.runTakeoverWatchdog)));
 
   const browser = program
