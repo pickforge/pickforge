@@ -55,6 +55,7 @@ function snapshot(
       avdName: "pickforge-avd",
       avds: ["pickforge-avd"],
       avdExists: true,
+      genymotion: { gmtool: null, healthy: false, devices: [], usableDevices: [] },
       ...overrides.android,
     },
     labUser: {
@@ -156,6 +157,45 @@ describe("evaluateChecks", () => {
     );
     expect(check.status).toBe("warn");
     expect(check.hint).toContain("slow");
+  });
+
+  it("reports Genymotion as optional and names its stopped devices when ready", () => {
+    const absent = checkById(snapshot(), "genymotion");
+    expect(absent.status).toBe("ok");
+    expect(absent.detail).toContain("AVD emulator");
+
+    const ready = checkById(
+      snapshot({
+        android: {
+          genymotion: {
+            gmtool: "/opt/genymotion/gmtool",
+            healthy: true,
+            devices: [{ name: "Pixel", state: "off" }],
+            usableDevices: ["Pixel"],
+          },
+        },
+      }),
+      "genymotion",
+    );
+    expect(ready.status).toBe("ok");
+    expect(ready.detail).toContain("Pixel");
+
+    const broken = checkById(
+      snapshot({
+        android: {
+          genymotion: {
+            gmtool: "/opt/genymotion/gmtool",
+            healthy: false,
+            devices: [],
+            usableDevices: [],
+            error: "gmtool admin list exited with code 4",
+          },
+        },
+      }),
+      "genymotion",
+    );
+    expect(broken.status).toBe("warn");
+    expect(broken.detail).toContain("code 4");
   });
 
   it("hints the exact sdkmanager command when system images are missing", () => {

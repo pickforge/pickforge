@@ -2,7 +2,9 @@ import {
   createAndroidSession,
   destroyAndroidSession,
   getAndroidSessionStatus,
+  parseAndroidBackend,
   teardownAndroidSession,
+  type AndroidBackendSelection,
 } from "@pickforge/lab-android";
 import {
   createBrowserSession,
@@ -54,10 +56,22 @@ export interface SessionCreateOptions extends BaseCliOptions {
   vncControl?: boolean;
   inheritHome?: boolean;
   avdName?: string;
+  backend?: string;
   coldBoot?: boolean;
   readOnly?: boolean;
   viewer?: boolean;
   title?: string;
+}
+
+function androidBackendOf(
+  flag: string | undefined,
+  configured: unknown,
+): AndroidBackendSelection | undefined {
+  if (flag !== undefined) return parseAndroidBackend(flag, "--backend");
+  if (typeof configured === "string") {
+    return parseAndroidBackend(configured, "config android.backend");
+  }
+  return undefined;
 }
 
 function createRuntime(opts: SessionCreateOptions): LocalSessionCreateRuntime {
@@ -104,10 +118,12 @@ function createRuntime(opts: SessionCreateOptions): LocalSessionCreateRuntime {
       create: async () => {
         const config = await loadConfig(projectDir);
         const avdName = opts.avdName ?? config.android?.avdName;
+        const backend = androidBackendOf(opts.backend, config.android?.backend);
         return createAndroidSession({
           projectDir,
           ...titled,
           ...(avdName === undefined ? {} : { avdName }),
+          ...(backend === undefined ? {} : { backend }),
           ...(opts.coldBoot === true ? { coldBoot: true } : {}),
           ...(opts.readOnly === true ? { readOnly: true } : {}),
         });

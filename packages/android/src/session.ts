@@ -1,3 +1,4 @@
+import path from "node:path";
 import {
   createSession,
   destroySessionRecord,
@@ -15,10 +16,18 @@ import {
   type SessionRecord,
   type SessionVncLockOptions,
 } from "@pickforge/lab-core";
-import { listDevices } from "./adb.js";
+import { listDevices, resolveAdb } from "./adb.js";
 import { DEFAULT_AVD_NAME } from "./avd.js";
+import {
+  ANDROID_BACKEND_META_KEY,
+  selectAndroidBackend,
+  type AndroidBackendChoice,
+  type AndroidBackendName,
+  type AndroidBackendSelection,
+} from "./backend.js";
 import { startFailureRecord, type EmulatorBootMode } from "./diagnostics.js";
-import { startEmulator, stopEmulator, type EmulatorHandle } from "./emulator.js";
+import { startEmulator, stopEmulator, waitForBoot } from "./emulator.js";
+import { startGenymotionDevice, stopGenymotionDevice } from "./genymotion.js";
 
 /** Session record `meta` key that keeps the last emulator start diagnostics. */
 export const ANDROID_START_FAILURE_META_KEY = "androidStartFailure";
@@ -37,6 +46,10 @@ export interface CreateAndroidSessionOptions {
   coldBoot?: boolean;
   /** Share the AVD with another running emulator (emulator `-read-only`). */
   readOnly?: boolean;
+  /** `auto` (default) prefers a ready Genymotion device, else the AVD. */
+  backend?: AndroidBackendSelection;
+  /** Genymotion device to start; otherwise the first stopped device by name. */
+  genymotionDevice?: string;
   bootTimeoutMs?: number;
   bootPollIntervalMs?: number;
   onProgress?: (message: string) => void;
@@ -45,6 +58,8 @@ export interface CreateAndroidSessionOptions {
 
 export interface AndroidSessionHandle {
   id: string;
+  backend: AndroidBackendName;
+  /** The AVD name, or the Genymotion device name. */
   avdName: string;
   serial: string;
   consolePort: number;
@@ -74,24 +89,27 @@ export function androidSessionLogDir(
   return sessionDataDir(id, registryEnv);
 }
 
+interface StartedDevice {
+  backend: AndroidBackendName;
+  deviceName: string;
+  serial: string;
+  pid: number;
+  consolePort: number;
+  logPath: string;
+  bootMode: EmulatorBootMode;
+  readOnly: boolean;
+  stop: () => Promise<boolean>;
+}
+
 async function recordStartFailure(
   record: SessionRecord,
   avdName: string,
-  emulator: EmulatorHandle | undefined,
+  started: StartedDevice | undefined,
   error: unknown,
-  opts: CreateAndroidSessionOptions,
   registryEnv: EnvLike,
 ): Promise<void> {
-  let emulatorGone = true;
-  if (emulator !== undefined) {
-    emulatorGone = await stopEmulator({
-      serial: emulator.serial,
-      pid: emulator.pid,
-      sdk: opts.sdk,
-      env: opts.env,
-      registryEnv,
-    }).catch(() => false);
-  }
+  const deviceGone =
+    started === undefined ? true : await started.stop().catch(() => false);
   const meta: Record<string, unknown> = { ...record.meta };
   delete meta[REAPER_CLEANUP_PENDING_META_KEY];
   const failure = startFailureRecord(error);
@@ -99,25 +117,148 @@ async function recordStartFailure(
     meta[ANDROID_START_FAILURE_META_KEY] = failure;
   }
   const patch: Partial<SessionRecord> = { status: "error", meta };
-  if (!emulatorGone) {
+  if (!deviceGone) {
     meta[REAPER_CLEANUP_PENDING_META_KEY] = true;
     patch.android = {
       avdName,
-      serial: emulator?.serial,
-      emulatorPid: emulator?.pid,
-      consolePort: emulator?.consolePort,
+      serial: started?.serial,
+      emulatorPid: started?.pid,
+      consolePort: started?.consolePort,
     };
   }
   await updateSession(record.id, patch, registryEnv).catch(() => {});
 }
 
-export async function createAndroidSession(
+function adbPortOf(serial: string): number {
+  const port = Number(serial.slice(serial.lastIndexOf(":") + 1));
+  return Number.isInteger(port) && port > 0 ? port : 0;
+}
+
+async function startAvdDevice(
+  avdName: string,
+  logDir: string,
   opts: CreateAndroidSessionOptions,
-): Promise<AndroidSessionHandle> {
-  const registryEnv = opts.registryEnv ?? process.env;
-  const avdName = opts.avdName ?? DEFAULT_AVD_NAME;
-  const readOnly = opts.readOnly === true;
-  await reapDeadRunningSessions(registryEnv, {
+  registryEnv: EnvLike,
+): Promise<StartedDevice> {
+  const emulator = await startEmulator({
+    avdName,
+    sdk: opts.sdk,
+    headless: opts.headless,
+    port: opts.port,
+    coldBoot: opts.coldBoot,
+    readOnly: opts.readOnly === true,
+    logDir,
+    env: opts.env,
+    registryEnv,
+    bootTimeoutMs: opts.bootTimeoutMs,
+    bootPollIntervalMs: opts.bootPollIntervalMs,
+    onProgress: opts.onProgress,
+    signal: opts.signal,
+  });
+  return {
+    backend: "avd",
+    deviceName: avdName,
+    serial: emulator.serial,
+    pid: emulator.pid,
+    consolePort: emulator.consolePort,
+    logPath: emulator.logPath,
+    bootMode: emulator.bootMode,
+    readOnly: opts.readOnly === true,
+    stop: () =>
+      stopEmulator({
+        serial: emulator.serial,
+        pid: emulator.pid,
+        sdk: opts.sdk,
+        env: opts.env,
+        registryEnv,
+      }),
+  };
+}
+
+async function startGenymotionBackend(
+  deviceName: string,
+  gmtool: string,
+  logDir: string,
+  opts: CreateAndroidSessionOptions,
+): Promise<StartedDevice> {
+  const logPath = path.join(logDir, "genymotion.log");
+  opts.onProgress?.(`starting Genymotion device "${deviceName}"`);
+  const device = await startGenymotionDevice({
+    deviceName,
+    gmtool,
+    logPath,
+    sdk: opts.sdk,
+    env: opts.env,
+    timeoutMs: opts.bootTimeoutMs,
+    signal: opts.signal,
+  });
+  return {
+    backend: "genymotion",
+    deviceName,
+    serial: device.serial,
+    pid: device.pid,
+    consolePort: adbPortOf(device.serial),
+    logPath,
+    bootMode: "unknown",
+    readOnly: false,
+    stop: () =>
+      stopGenymotionDevice({
+        deviceName,
+        gmtool,
+        serial: device.serial,
+        pid: device.pid,
+        sdk: opts.sdk,
+        env: opts.env,
+      }),
+  };
+}
+
+async function waitForGenymotionBoot(
+  started: StartedDevice,
+  opts: CreateAndroidSessionOptions,
+): Promise<void> {
+  await waitForBoot({
+    serial: started.serial,
+    adbPath: resolveAdb({ sdk: opts.sdk, env: opts.env }),
+    env: opts.env,
+    timeoutMs: opts.bootTimeoutMs,
+    pollIntervalMs: opts.bootPollIntervalMs,
+    isEmulatorAlive: () => isPidAlive(started.pid),
+    logPath: started.logPath,
+    avdName: started.deviceName,
+    onProgress: opts.onProgress,
+    signal: opts.signal,
+  });
+}
+
+function sessionInfo(started: StartedDevice): AndroidSessionInfo {
+  return {
+    avdName: started.deviceName,
+    serial: started.serial,
+    emulatorPid: started.pid,
+    consolePort: started.consolePort,
+    bootMode: started.bootMode,
+    readOnly: started.readOnly,
+  };
+}
+
+function sessionHandle(id: string, logDir: string, started: StartedDevice): AndroidSessionHandle {
+  return {
+    id,
+    backend: started.backend,
+    avdName: started.deviceName,
+    serial: started.serial,
+    consolePort: started.consolePort,
+    emulatorPid: started.pid,
+    logPath: started.logPath,
+    logDir,
+    bootMode: started.bootMode,
+    readOnly: started.readOnly,
+  };
+}
+
+function reapStaleSessions(opts: CreateAndroidSessionOptions, registryEnv: EnvLike): Promise<unknown> {
+  return reapDeadRunningSessions(registryEnv, {
     android: {
       teardown: (id, finalize, options) =>
         teardownAndroidSession(
@@ -129,53 +270,51 @@ export async function createAndroidSession(
         ),
     },
   });
+}
+
+function chooseBackend(opts: CreateAndroidSessionOptions): Promise<AndroidBackendChoice> {
+  return selectAndroidBackend({
+    backend: opts.backend,
+    genymotionDevice: opts.genymotionDevice,
+    avdOnlyOptions: opts.readOnly === true || opts.port !== undefined,
+    env: opts.env,
+    signal: opts.signal,
+  });
+}
+
+export async function createAndroidSession(
+  opts: CreateAndroidSessionOptions,
+): Promise<AndroidSessionHandle> {
+  const registryEnv = opts.registryEnv ?? process.env;
+  await reapStaleSessions(opts, registryEnv);
+  const choice = await chooseBackend(opts);
+  opts.onProgress?.(`android backend: ${choice.backend} (${choice.reason})`);
+  const avdName =
+    choice.backend === "genymotion" ? choice.deviceName : (opts.avdName ?? DEFAULT_AVD_NAME);
   const record = await createSession(
-    { type: "android", projectDir: opts.projectDir, android: { avdName }, ...(opts.title === undefined ? {} : { title: opts.title }) },
+    {
+      type: "android",
+      projectDir: opts.projectDir,
+      android: { avdName },
+      meta: { [ANDROID_BACKEND_META_KEY]: choice.backend },
+      ...(opts.title === undefined ? {} : { title: opts.title }),
+    },
     registryEnv,
   );
   const logDir = androidSessionLogDir(record.id, registryEnv);
 
-  let emulator: EmulatorHandle | undefined;
+  let started: StartedDevice | undefined;
   try {
-    emulator = await startEmulator({
-      avdName,
-      sdk: opts.sdk,
-      headless: opts.headless,
-      port: opts.port,
-      coldBoot: opts.coldBoot,
-      readOnly,
-      logDir,
-      env: opts.env,
-      registryEnv,
-      bootTimeoutMs: opts.bootTimeoutMs,
-      bootPollIntervalMs: opts.bootPollIntervalMs,
-      onProgress: opts.onProgress,
-      signal: opts.signal,
-    });
-
-    const android: AndroidSessionInfo = {
-      avdName,
-      serial: emulator.serial,
-      emulatorPid: emulator.pid,
-      consolePort: emulator.consolePort,
-      bootMode: emulator.bootMode,
-      readOnly,
-    };
-    await updateSession(record.id, { status: "running", android }, registryEnv);
-
-    return {
-      id: record.id,
-      avdName,
-      serial: emulator.serial,
-      consolePort: emulator.consolePort,
-      emulatorPid: emulator.pid,
-      logPath: emulator.logPath,
-      logDir,
-      bootMode: emulator.bootMode,
-      readOnly,
-    };
+    if (choice.backend === "genymotion") {
+      started = await startGenymotionBackend(choice.deviceName, choice.gmtool, logDir, opts);
+      await waitForGenymotionBoot(started, opts);
+    } else {
+      started = await startAvdDevice(avdName, logDir, opts, registryEnv);
+    }
+    await updateSession(record.id, { status: "running", android: sessionInfo(started) }, registryEnv);
+    return sessionHandle(record.id, logDir, started);
   } catch (error) {
-    await recordStartFailure(record, avdName, emulator, error, opts, registryEnv);
+    await recordStartFailure(record, avdName, started, error, registryEnv);
     throw error;
   }
 }
@@ -185,6 +324,30 @@ async function retainAndroidOnlyLogs(record: SessionRecord, env: EnvLike): Promi
   if (record.type !== "desktop+android" && record.desktop === undefined) {
     await retainSessionLogs(record, env);
   }
+}
+
+/** The backend a record runs on; records from before backends are AVD. */
+export function androidSessionBackend(record: SessionRecord): AndroidBackendName {
+  return record.meta?.[ANDROID_BACKEND_META_KEY] === "genymotion" ? "genymotion" : "avd";
+}
+
+function stopRecordedDevice(
+  record: SessionRecord,
+  registryEnv: EnvLike,
+  opts: AndroidSessionOpOptions,
+): Promise<boolean> {
+  const android = record.android;
+  const target = {
+    serial: android?.serial,
+    pid: android?.emulatorPid,
+    sdk: opts.sdk,
+    env: opts.env,
+    timeoutMs: opts.timeoutMs,
+  };
+  if (androidSessionBackend(record) === "genymotion") {
+    return stopGenymotionDevice({ ...target, deviceName: android?.avdName });
+  }
+  return stopEmulator({ ...target, registryEnv });
 }
 
 async function stopAndroidEmulator(
@@ -198,14 +361,7 @@ async function stopAndroidEmulator(
     let stopped: boolean;
     let failure: Error | undefined;
     try {
-      stopped = await stopEmulator({
-        serial: android.serial,
-        pid: android.emulatorPid,
-        sdk: opts.sdk,
-        env: opts.env,
-        registryEnv,
-        timeoutMs: opts.timeoutMs,
-      });
+      stopped = await stopRecordedDevice(record, registryEnv, opts);
     } catch (error) {
       stopped = false;
       failure = error instanceof Error ? error : new Error(String(error));

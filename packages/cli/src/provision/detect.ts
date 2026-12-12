@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import {
   detectAndroidEnvironment,
+  detectGenymotion,
   findOnPath,
   listAvds,
+  type GenymotionStatus,
   type KvmStatus,
   type SdkToolPaths,
   type SystemImage,
@@ -46,6 +48,8 @@ export interface DetectionSnapshot {
     avdName: string;
     avds: string[];
     avdExists: boolean;
+    /** Optional lightweight backend; `auto` sessions prefer it when ready. */
+    genymotion: GenymotionStatus;
   };
   labUser: {
     name: string;
@@ -177,6 +181,7 @@ export async function collectSnapshot(
     kvmPath: nonEmpty(readPickforgeEnv(env, "KVM_PATH")),
   });
   const avds = await listAvds({ sdk: androidEnv.sdkRoot, env });
+  const genymotion = await detectGenymotion({ env });
 
   return {
     pickforgeHome: {
@@ -198,6 +203,7 @@ export async function collectSnapshot(
       avdName,
       avds,
       avdExists: avds.includes(avdName),
+      genymotion,
     },
     labUser: {
       name: labUserName,

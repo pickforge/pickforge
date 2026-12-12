@@ -30,10 +30,19 @@ export interface SetupAndroidReport {
   avdName: string;
   avds: string[];
   avdExists: boolean;
+  genymotion: DetectionSnapshot["android"]["genymotion"];
   dryRun: boolean;
   plan: ProvisioningStep[];
   results: StepResult[];
   errors: string[];
+}
+
+function describeGenymotion(status: SetupAndroidReport["genymotion"]): string {
+  if (status.gmtool === null) return "gmtool not found (sessions use the AVD emulator)";
+  if (!status.healthy) return `gmtool failed: ${status.error ?? "unknown error"}`;
+  return status.usableDevices.length > 0
+    ? `ready (${status.usableDevices.join(", ")})`
+    : "no stopped device (sessions use the AVD emulator)";
 }
 
 function describe(report: SetupAndroidReport): string[] {
@@ -50,6 +59,7 @@ function describe(report: SetupAndroidReport): string[] {
     }`,
     `KVM:            ${report.kvm.supported ? "available" : "unavailable"}`,
     `AVDs:           ${report.avds.length > 0 ? report.avds.join(", ") : "none"}`,
+    `Genymotion:     ${describeGenymotion(report.genymotion)}`,
   ];
   if (report.systemImages.length === 0) {
     lines.push(
@@ -88,6 +98,7 @@ export async function runSetupAndroid(
     avdName: android.avdName,
     avds: android.avds,
     avdExists: android.avdExists,
+    genymotion: android.genymotion,
     dryRun: opts.dryRun === true,
     plan: [],
     results: [],
