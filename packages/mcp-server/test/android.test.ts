@@ -5,6 +5,7 @@ import {
   activePointerPath,
   listRuns,
   readActions,
+  type EvidenceAction,
 } from "@pickforge/lab-core";
 import {
   adbLogLines,
@@ -544,6 +545,104 @@ describe("android tools (fake adb)", () => {
     expect(report.ok).toBe(true);
     expect(report.output).toContain("[REDACTED]");
     expect(report.output).not.toContain(PLANTED_TOKEN);
+  });
+
+  it("saves redacted UI tree and logcat artifacts directly into evidence and records unavailable on error (#388)", async () => {
+    const compactReport = parseToolJson(
+      await lab.client.callTool({
+        name: "android_get_ui_tree",
+        arguments: {},
+      }),
+    );
+    expect(compactReport.evidenceArtifact).toMatchObject({
+      origin: "android-ui-tree",
+      kind: "tree",
+      status: "captured",
+      format: "text",
+    });
+    const compactStored = fs.readFileSync(compactReport.evidenceArtifact.path, "utf8");
+    expect(compactStored).toContain("[REDACTED]");
+    expect(compactStored).not.toContain(PLANTED_TOKEN);
+
+    const rawReport = parseToolJson(
+      await lab.client.callTool({
+        name: "android_get_ui_tree",
+        arguments: { raw: true },
+      }),
+    );
+    expect(rawReport.evidenceArtifact).toMatchObject({
+      origin: "android-ui-tree",
+      kind: "tree",
+      status: "captured",
+      format: "xml",
+    });
+    const rawStored = fs.readFileSync(rawReport.evidenceArtifact.path, "utf8");
+    expect(rawStored).toContain("<hierarchy");
+    expect(rawStored).not.toContain(PLANTED_TOKEN);
+
+    const logReport = parseToolJson(
+      await lab.client.callTool({
+        name: "android_logcat",
+        arguments: { lines: 5 },
+      }),
+    );
+    expect(logReport.evidenceArtifact).toMatchObject({
+      origin: "android-logcat",
+      kind: "log",
+      status: "captured",
+      format: "text",
+    });
+    const logStored = fs.readFileSync(logReport.evidenceArtifact.path, "utf8");
+    expect(logStored).toContain("[REDACTED]");
+    expect(logStored).not.toContain(PLANTED_TOKEN);
+
+    const [manifestBeforeFailure] = await listRuns(dirs.projectDir);
+    expect(manifestBeforeFailure).toBeDefined();
+    const runDir = path.join(
+      dirs.projectDir,
+      ".picklab",
+      "runs",
+      manifestBeforeFailure!.runId,
+    );
+    await fs.promises.rm(path.join(runDir, "logs"), { recursive: true, force: true });
+    const unavailTree = parseToolJson(
+      await lab.client.callTool({
+        name: "android_get_ui_tree",
+        arguments: {},
+      }),
+    );
+    expect(unavailTree.ok).toBe(true);
+    expect(unavailTree.evidenceArtifact).toMatchObject({
+      origin: "android-ui-tree",
+      kind: "tree",
+      status: "unavailable",
+    });
+
+    writeScript(
+      path.join(dirs.root, "adb-sdk", "platform-tools", "adb"),
+      [
+        'PATH="/usr/bin:/bin:$PATH"',
+        `echo "logcat failed token=${PLANTED_TOKEN}" >&2`,
+        "exit 1",
+      ].join("\n"),
+    );
+    const failedLog = await lab.client.callTool({
+      name: "android_logcat",
+      arguments: { lines: 5 },
+    });
+    expect((failedLog as { isError?: boolean }).isError).toBe(true);
+
+    const records = (await readActions(runDir)).filter(
+      (entry): entry is EvidenceAction => "tool" in entry,
+    );
+    expect(records.map((r) => r.textArtifacts?.[0])).toMatchObject([
+      { origin: "android-ui-tree", kind: "tree", status: "captured", format: "text" },
+      { origin: "android-ui-tree", kind: "tree", status: "captured", format: "xml" },
+      { origin: "android-logcat", kind: "log", status: "captured", format: "text" },
+      { origin: "android-ui-tree", kind: "tree", status: "unavailable" },
+      { origin: "android-logcat", kind: "log", status: "unavailable" },
+    ]);
+    expect(JSON.stringify(records)).not.toContain(PLANTED_TOKEN);
   });
 
   it("redacts secrets from android_run_adb output", async () => {

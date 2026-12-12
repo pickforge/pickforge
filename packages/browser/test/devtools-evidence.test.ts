@@ -414,4 +414,128 @@ describe("DevTools evidence recorder", () => {
     ).resolves.toBeUndefined();
     expect(failures).toHaveLength(1);
   });
+
+  it("captures redacted accessibility snapshot, console messages, and Lighthouse report (#388)", async () => {
+    const evidence = await recorder();
+    await evidence.beforeForward(call(1, "take_snapshot", {}));
+    await evidence.afterResponse(
+      response(1, {
+        content: [{ type: "text", text: `RootWebArea "App" token=${SECRET}` }],
+      }),
+    );
+    await evidence.beforeForward(call(2, "list_console_messages", {}));
+    await evidence.afterResponse(
+      response(2, {
+        content: [],
+        structuredContent: {
+          consoleMessages: [{ type: "log", text: `Authorization: Bearer ${SECRET}` }],
+        },
+      }),
+    );
+    await evidence.beforeForward(call(3, "lighthouse_audit", {}));
+    await evidence.afterResponse(
+      response(3, {
+        content: [
+          {
+            type: "text",
+            text: `<!doctype html><html><body><script>x</script>password=${SECRET}</body></html>`,
+          },
+        ],
+      }),
+    );
+
+    const records = await actions();
+    const [manifest] = await listRuns(projectDir);
+    const runDir = path.join(projectDir, ".picklab", "runs", manifest!.runId);
+    const snap = records.find((r) => r.tool === "chrome_devtools/take_snapshot");
+    const cons = records.find((r) => r.tool === "chrome_devtools/list_console_messages");
+    const lh = records.find((r) => r.tool === "chrome_devtools/lighthouse_audit");
+
+    expect(snap?.textArtifacts?.[0]).toMatchObject({
+      kind: "tree",
+      origin: "devtools-accessibility",
+      status: "captured",
+      format: "text",
+    });
+    expect(cons?.textArtifacts?.[0]).toMatchObject({
+      kind: "log",
+      origin: "devtools-console",
+      status: "captured",
+      format: "json",
+    });
+    expect(lh?.textArtifacts?.[0]).toMatchObject({
+      kind: "report",
+      origin: "lighthouse",
+      status: "captured",
+      format: "html",
+    });
+
+    for (const rec of [snap!, cons!, lh!]) {
+      const rel = rec.textArtifacts![0]!.path!;
+      expect(rec.artifacts).toContain(rel);
+      expect(rel).toMatch(/^logs\/.+\.txt$/);
+      const body = fs.readFileSync(path.join(runDir, rel), "utf8");
+      expect(body).not.toContain(SECRET);
+      expect(body).toContain("[REDACTED]");
+    }
+    expect(() =>
+      JSON.parse(fs.readFileSync(path.join(runDir, cons!.textArtifacts![0]!.path!), "utf8")),
+    ).not.toThrow();
+  });
+
+  it("records unavailable with reason for failed, empty, or interrupted DevTools captures (#388)", async () => {
+    const evidence = await recorder();
+    await evidence.beforeForward(call(1, "take_snapshot", {}));
+    await evidence.afterResponse(
+      response(1, { isError: true, content: [{ type: "text", text: `token=${SECRET}` }] }),
+    );
+    await evidence.beforeForward(call(2, "list_console_messages", {}));
+    await evidence.afterResponse(response(2, { content: [] }));
+    await evidence.beforeForward(call(3, "lighthouse_audit", {}));
+    await evidence.flushPending("cancelled");
+
+    const records = await actions();
+    expect(records.map((r) => r.textArtifacts?.[0])).toMatchObject([
+      {
+        kind: "tree",
+        origin: "devtools-accessibility",
+        status: "unavailable",
+        reason: "DevTools tool failed",
+      },
+      {
+        kind: "log",
+        origin: "devtools-console",
+        status: "unavailable",
+        reason: "DevTools response contained no capturable content",
+      },
+      {
+        kind: "report",
+        origin: "lighthouse",
+        status: "unavailable",
+        reason: "DevTools relay ended before the tool returned",
+      },
+    ]);
+    expect(JSON.stringify(records)).not.toContain(SECRET);
+  });
+
+  it("removes captured log artifacts when an action is dropped by the evidence cap (#388)", async () => {
+    const evidence = await createDevtoolsEvidenceRecorder({
+      projectDir,
+      sessionId: "browser-text-cap",
+      maxBytes: 120,
+    });
+    expect(evidence).toBeDefined();
+    await evidence!.beforeForward(call(1, "click", { uid: "1_1" }));
+    await evidence!.afterResponse(response(1, { content: [] }));
+    await evidence!.beforeForward(call(2, "take_snapshot", {}));
+    await evidence!.afterResponse(
+      response(2, { content: [{ type: "text", text: "RootWebArea \"Capped\"" }] }),
+    );
+
+    const [manifest] = await listRuns(projectDir);
+    const logs = await fs.promises.readdir(
+      path.join(projectDir, ".picklab", "runs", manifest!.runId, "logs"),
+    );
+    expect(logs).toEqual([]);
+  });
 });

@@ -10,7 +10,11 @@ import {
   sanitizeErrorText,
   sanitizeNetworkFailure,
   sanitizeTypedValue,
+  saveTextEvidenceArtifact,
+  unavailableTextArtifact,
   type EvidenceAction,
+  type EvidenceTextArtifactOrigin,
+  type EvidenceTextArtifactRecord,
   type AppendOutcome,
   type EnvLike,
   type RunHandle,
@@ -91,6 +95,12 @@ const TYPED_ARGUMENT_KEYS: Readonly<Record<string, string>> = {
   press_key: "key",
   handle_dialog: "promptText",
   evaluate_script: "function",
+};
+const TEXT_ARTIFACT_ORIGINS: Readonly<Record<string, EvidenceTextArtifactOrigin>> = {
+  "chrome_devtools/take_snapshot": "devtools-accessibility",
+  "chrome_devtools/list_console_messages": "devtools-console",
+  "chrome_devtools/get_console_message": "devtools-console",
+  "chrome_devtools/lighthouse_audit": "lighthouse",
 };
 
 interface PendingAction {
@@ -357,11 +367,39 @@ async function captureInlinePng(
   return path.join("screenshots", filename);
 }
 
-function removeInlineScreenshot(
+function removeCapturedArtifact(
   run: RunHandle,
   artifact: string,
 ): Promise<boolean> {
-  return run.removeArtifact("screenshots", path.basename(artifact));
+  const subdir = artifact.startsWith("logs/") ? "logs" : "screenshots";
+  return run.removeArtifact(subdir, path.basename(artifact));
+}
+
+function extractTextBlocks(message: JsonRpcMessage): string {
+  if (!isObject(message.result) || !Array.isArray(message.result.content)) {
+    return "";
+  }
+  const parts: string[] = [];
+  for (const entry of message.result.content) {
+    if (isObject(entry) && entry.type === "text" && typeof entry.text === "string") {
+      parts.push(entry.text);
+    }
+  }
+  return parts.join("\n");
+}
+
+function extractDevtoolsTextPayload(
+  message: JsonRpcMessage,
+  origin: EvidenceTextArtifactOrigin,
+): string | undefined {
+  const structured = structuredContent(message);
+  const text = extractTextBlocks(message);
+  if (origin === "devtools-console" && structured !== undefined) {
+    return JSON.stringify(structured, null, 2);
+  }
+  if (text.trim().length > 0) return text;
+  if (structured !== undefined) return JSON.stringify(structured, null, 2);
+  return undefined;
 }
 
 interface RecorderContext {
@@ -455,10 +493,46 @@ async function responseArtifacts(
   }
 }
 
+async function responseTextArtifacts(
+  ctx: RecorderContext,
+  message: JsonRpcMessage,
+  action: PendingAction,
+  error: string | undefined,
+): Promise<{ paths: string[]; records: EvidenceTextArtifactRecord[] }> {
+  const origin = TEXT_ARTIFACT_ORIGINS[action.tool];
+  if (origin === undefined) return { paths: [], records: [] };
+  if (error !== undefined) {
+    return { paths: [], records: [unavailableTextArtifact(origin, error)] };
+  }
+  const payload = extractDevtoolsTextPayload(message, origin);
+  if (payload === undefined) {
+    return {
+      paths: [],
+      records: [
+        unavailableTextArtifact(
+          origin,
+          "DevTools response contained no capturable content",
+        ),
+      ],
+    };
+  }
+  const saved = await saveTextEvidenceArtifact(ctx.run, {
+    actionId: action.actionId,
+    origin,
+    content: payload,
+  });
+  const paths =
+    saved.record.status === "captured" && saved.record.path !== undefined
+      ? [saved.record.path]
+      : [];
+  return { paths, records: [saved.record] };
+}
+
 function responseActionRecord(
   ctx: RecorderContext,
   action: PendingAction,
   artifacts: string[],
+  textArtifacts: EvidenceTextArtifactRecord[],
   error: string | undefined,
 ): EvidenceAction {
   const record: EvidenceAction = {
@@ -472,6 +546,7 @@ function responseActionRecord(
   };
   if (action.target !== undefined) record.target = action.target;
   if (artifacts.length > 0) record.artifacts = artifacts;
+  if (textArtifacts.length > 0) record.textArtifacts = textArtifacts;
   if (error !== undefined) record.error = error;
   return record;
 }
@@ -483,7 +558,7 @@ async function removeRejectedArtifacts(
 ): Promise<void> {
   if (outcome !== "capped" && outcome !== undefined) return;
   for (const artifact of artifacts) {
-    await removeInlineScreenshot(ctx.run, artifact).catch((error) =>
+    await removeCapturedArtifact(ctx.run, artifact).catch((error) =>
       reportRecorderFailure(ctx, error),
     );
   }
@@ -509,8 +584,16 @@ async function recordResponse(
   action: PendingAction,
 ): Promise<void> {
   const error = responseError(message);
-  const artifacts = await responseArtifacts(ctx, message, action, error);
-  const record = responseActionRecord(ctx, action, artifacts, error);
+  const screenshotArtifacts = await responseArtifacts(ctx, message, action, error);
+  const textResult = await responseTextArtifacts(ctx, message, action, error);
+  const artifacts = [...screenshotArtifacts, ...textResult.paths];
+  const record = responseActionRecord(
+    ctx,
+    action,
+    artifacts,
+    textResult.records,
+    error,
+  );
   const outcome = await appendRecorderAction(ctx, record);
   await removeRejectedArtifacts(ctx, artifacts, outcome);
   await appendResponseDiagnostics(ctx, message);
@@ -536,6 +619,8 @@ async function flushPending(
   const unfinished = [...ctx.pending.values()];
   ctx.pending.clear();
   for (const action of unfinished) {
+    const origin = TEXT_ARTIFACT_ORIGINS[action.tool];
+    const reason = "DevTools relay ended before the tool returned";
     await appendRecorderAction(ctx, {
       actionId: action.actionId,
       source: "devtools",
@@ -545,7 +630,10 @@ async function flushPending(
       durationMs: Date.now() - action.startedAt.getTime(),
       status,
       ...(action.target === undefined ? {} : { target: action.target }),
-      error: "DevTools relay ended before the tool returned",
+      ...(origin === undefined
+        ? {}
+        : { textArtifacts: [unavailableTextArtifact(origin, reason)] }),
+      error: reason,
     });
   }
 }
