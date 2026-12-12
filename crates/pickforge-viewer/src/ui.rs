@@ -16,26 +16,32 @@ use unicode_bidi::ParagraphBidiInfo;
 
 const FONT: &[u8] = include_bytes!("../assets/Geist-Medium.ttf");
 
-/// Pickforge design tokens as `0x00RRGGBB`.
+/// Pickforge Brand v3 (Marble and Ember / Pontilhado) design tokens as `0x00RRGGBB`.
 pub mod palette {
-    /// `--color-surface`, the letterbox.
+    /// `--color-ground` (`--color-surface`), the letterbox.
     pub const SURFACE: u32 = 0x000a_0a0b;
-    /// `--color-surface-1`, the bar.
+    /// `--color-surface-1`, the bar and title strip.
     pub const SURFACE_1: u32 = 0x000f_0f11;
-    /// `--color-text`.
+    /// `--color-surface-2`, floating pills, cards, and secondary controls.
+    pub const SURFACE_2: u32 = 0x0017_171a;
+    /// `--color-ink` (`--color-text`).
     pub const TEXT: u32 = 0x00f2_f2f3;
     /// `--color-muted`, secondary text such as the session id.
-    pub const MUTED: u32 = 0x006e_6e75;
-    /// White for the hairline and hover overlays.
+    pub const MUTED: u32 = 0x008b_8b93;
+    /// `--color-marble`, the Brontes Eye icon and primary highlights.
+    pub const MARBLE: u32 = 0x00e9_e6df;
+    /// `--color-on-marble`, dark ink on marble or ember pills.
+    pub const ON_MARBLE: u32 = 0x000a_0a0b;
+    /// White for hairlines and hover overlays.
     pub const WHITE: u32 = 0x00ff_ffff;
-    /// `--color-hairline` opacity, 0.08.
-    pub const HAIRLINE: u8 = 20;
-    /// `--color-hairline-strong` opacity, 0.14.
+    /// `--color-hairline` opacity, 0.10.
+    pub const HAIRLINE: u8 = 26;
+    /// Stronger structural border opacity, 0.14.
     pub const HAIRLINE_STRONG: u8 = 36;
     /// Hover fill opacity.
-    pub const HOVER: u8 = 15;
+    pub const HOVER: u8 = 18;
     /// Pressed fill opacity.
-    pub const PRESSED: u8 = 31;
+    pub const PRESSED: u8 = 34;
     /// `--color-ember`, the one highlight: Take control in the banner and
     /// the control state.
     pub const EMBER: u32 = 0x00ff_7a1a;
@@ -866,14 +872,19 @@ fn draw_button_background(
     hover: Option<Button>,
     pressed: Option<Button>,
 ) -> u32 {
-    let radius = metrics.px(6.0);
+    let radius = r.h as f32 / 2.0;
     let is_pressed = pressed == Some(button) && hover == Some(button);
+    let is_hover = hover == Some(button) || pressed == Some(button);
     if is_pressed {
+        canvas.rounded(r, radius, palette::SURFACE_2, 255);
         canvas.rounded(r, radius, palette::WHITE, palette::PRESSED);
-    } else if hover == Some(button) || pressed == Some(button) {
+    } else if is_hover {
+        canvas.rounded(r, radius, palette::SURFACE_2, 255);
         canvas.rounded(r, radius, palette::WHITE, palette::HOVER);
+    } else {
+        canvas.rounded(r, radius, palette::SURFACE_2, 180);
     }
-    if hover == Some(button) || is_pressed {
+    if is_hover || is_pressed {
         canvas.rounded_outline(
             r,
             radius,
@@ -881,15 +892,13 @@ fn draw_button_background(
             palette::WHITE,
             palette::HAIRLINE_STRONG,
         );
-    }
-    if hover == Some(button) || is_pressed {
-        palette::TEXT
+        palette::MARBLE
     } else {
-        blend(palette::TEXT, palette::SURFACE_1, 40)
+        blend(palette::TEXT, palette::SURFACE_1, 32)
     }
 }
 
-/// Return control: an ember outline and ember text, brighter on hover.
+/// Return control: a pill with an ember outline and ember text, brighter on hover.
 fn draw_ember_outline(
     canvas: &mut Canvas,
     metrics: Metrics,
@@ -898,12 +907,13 @@ fn draw_ember_outline(
     hover: Option<Button>,
     pressed: Option<Button>,
 ) -> u32 {
-    let radius = metrics.px(6.0);
+    let radius = r.h as f32 / 2.0;
     let active = hover == Some(button) || pressed == Some(button);
+    canvas.rounded(r, radius, palette::SURFACE_2, 200);
     if active {
-        canvas.rounded(r, radius, palette::EMBER, 40);
+        canvas.rounded(r, radius, palette::EMBER, 42);
     }
-    canvas.rounded_outline(r, radius, metrics.px(1.0), palette::EMBER, 200);
+    canvas.rounded_outline(r, radius, metrics.px(1.0), palette::EMBER, 210);
     palette::EMBER
 }
 
@@ -1120,21 +1130,27 @@ impl Banner {
         hover: Option<Button>,
         pressed: Option<Button>,
     ) {
-        let radius = metrics.px(8.0);
+        let radius = metrics.px(16.0).min(self.rect.h as f32 / 2.0);
         let clip = canvas.clip;
         canvas.clip = clip.intersect(&self.rect);
-        canvas.rounded(self.rect, radius, palette::SURFACE_1, 244);
-        canvas.rounded_outline(self.rect, radius, metrics.px(1.0), palette::EMBER, 160);
+        canvas.rounded(self.rect, radius, palette::SURFACE_2, 246);
+        canvas.rounded_outline(
+            self.rect,
+            radius,
+            metrics.px(1.0),
+            palette::WHITE,
+            palette::HAIRLINE,
+        );
         let font = metrics.font_px();
         for (line, &y) in self.lines.iter().zip(&self.line_y) {
             text.draw(canvas, line, self.text_x, y, font, palette::TEXT);
         }
         if let Some(r) = self.button {
             let button = Button::BannerTake;
-            let r_radius = metrics.px(6.0);
+            let r_radius = r.h as f32 / 2.0;
             canvas.rounded(r, r_radius, palette::EMBER, 255);
             if pressed == Some(button) && hover == Some(button) {
-                canvas.rounded(r, r_radius, palette::SURFACE, 48);
+                canvas.rounded(r, r_radius, palette::ON_MARBLE, 48);
             } else if hover == Some(button) {
                 canvas.rounded(r, r_radius, palette::WHITE, 40);
             }
@@ -1148,7 +1164,7 @@ impl Banner {
                 (cx - w / 2.0).round(),
                 cy,
                 font,
-                palette::SURFACE,
+                palette::ON_MARBLE,
             );
         }
         canvas.clip = clip;
@@ -1372,7 +1388,7 @@ impl TitleStrip {
         if self.hidden {
             canvas.fill(self.rect, palette::SURFACE_1);
         } else {
-            canvas.blend_fill(self.rect, palette::SURFACE, 224);
+            canvas.blend_fill(self.rect, palette::SURFACE_1, 236);
         }
         let line = metrics.round(1.0);
         let bottom = Rect::new(
@@ -1389,7 +1405,7 @@ impl TitleStrip {
         if let Some((button, r)) = self.button {
             let is_pressed = pressed == Some(button);
             let is_hover = hover == Some(button);
-            let radius = metrics.px(4.0);
+            let radius = r.h as f32 / 2.0;
             if is_pressed {
                 canvas.rounded(r, radius, palette::WHITE, palette::PRESSED);
             } else if is_hover || self.hidden {
@@ -1476,13 +1492,13 @@ pub fn draw_status(
     text: &mut Text,
 ) {
     let radius = rect.h as f32 / 2.0;
-    canvas.rounded(rect, radius, palette::SURFACE, 224);
+    canvas.rounded(rect, radius, palette::SURFACE_2, 236);
     canvas.rounded_outline(
         rect,
         radius,
         metrics.px(1.0),
         palette::WHITE,
-        palette::HAIRLINE_STRONG,
+        palette::HAIRLINE,
     );
     let font = metrics.font_px();
     let w = text.width(label, font);
@@ -1496,6 +1512,69 @@ pub fn draw_status(
         font,
         palette::TEXT,
     );
+}
+
+/// Sample one point of the canonical Brontes Eye app icon on a `128 × 128` grid.
+fn brontes_eye_sample(u: f32, v: f32) -> [f32; 4] {
+    let tile_dist = rounded_distance(Rect::new(0, 0, 128, 128), 28.0, u, v);
+    if tile_dist > 0.0 {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    let gx = (u - 22.0) / 1.75;
+    let gy = (v - 22.0) / 1.75;
+    let rgb = if (gx - 38.5).hypot(gy - 32.0) <= 6.3 {
+        palette::EMBER
+    } else {
+        let in_eye = (gx - 22.5).hypot(gy - 7.5) <= 24.0 && (gx - 22.5).hypot(gy - 37.5) <= 24.0;
+        let in_cutout = (gx - 22.5).hypot(gy - 22.5) <= 4.6 || (gx - 38.0).hypot(gy - 31.5) <= 10.2;
+        if in_eye && !in_cutout {
+            palette::MARBLE
+        } else {
+            palette::SURFACE
+        }
+    };
+    [
+        ((rgb >> 16) & 0xff) as f32,
+        ((rgb >> 8) & 0xff) as f32,
+        (rgb & 0xff) as f32,
+        255.0,
+    ]
+}
+
+/// Supersamples one pixel of the Brontes Eye icon into straight RGBA.
+fn brontes_eye_pixel(x: u32, y: u32, step: f32) -> [u8; 4] {
+    const OFFSETS: [(f32, f32); 4] = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
+    let mut acc = [0.0_f32; 4];
+    for (ox, oy) in OFFSETS {
+        let s = brontes_eye_sample((x as f32 + ox) * step, (y as f32 + oy) * step);
+        acc[0] += s[0] * 0.25;
+        acc[1] += s[1] * 0.25;
+        acc[2] += s[2] * 0.25;
+        acc[3] += s[3] * 0.25;
+    }
+    if acc[3] <= 0.0 {
+        return [0, 0, 0, 0];
+    }
+    let norm = 255.0 / acc[3];
+    [
+        (acc[0] * norm).round().clamp(0.0, 255.0) as u8,
+        (acc[1] * norm).round().clamp(0.0, 255.0) as u8,
+        (acc[2] * norm).round().clamp(0.0, 255.0) as u8,
+        acc[3].round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Renders the solid v3 Brontes Eye window icon as straight RGBA (`size × size`).
+pub fn brontes_eye_icon_rgba(size: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    let step = 128.0 / size as f32;
+    for y in 0..size {
+        for x in 0..size {
+            let idx = ((y * size + x) * 4) as usize;
+            out[idx..idx + 4].copy_from_slice(&brontes_eye_pixel(x, y, step));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1970,5 +2049,23 @@ mod tests {
             Some(Button::Show)
         );
         assert_inside(&pill.pieces, 0.0, show_rect.x as f32);
+    }
+
+    #[test]
+    fn brontes_eye_icon_renders_marble_eye_pupil_and_ember() {
+        let rgba = brontes_eye_icon_rgba(64);
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+        let px = |x: usize, y: usize| {
+            let i = (y * 64 + x) * 4;
+            (rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3])
+        };
+        // Corner outside the rounded tile is transparent.
+        assert_eq!(px(0, 0).3, 0);
+        // Center pupil cutout shows ground black (#0A0A0B).
+        assert_eq!(px(30, 30), (0x0a, 0x0a, 0x0b, 255));
+        // Left marble lobe of the eye (#E9E6DF).
+        assert_eq!(px(21, 30), (0xe9, 0xe6, 0xdf, 255));
+        // Lower-right ember dot (#FF7A1A).
+        assert_eq!(px(44, 39), (0xff, 0x7a, 0x1a, 255));
     }
 }

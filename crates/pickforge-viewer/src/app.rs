@@ -37,7 +37,7 @@ use winit::keyboard::{Key, KeyLocation, NamedKey, PhysicalKey};
 use winit::platform::wayland::{ActiveEventLoopExtWayland, WindowAttributesExtWayland};
 use winit::platform::x11::WindowAttributesExtX11;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Icon, Window, WindowAttributes, WindowId};
 use x11rb::protocol::xproto::{ConnectionExt as _, MapState};
 use x11rb::rust_connection::RustConnection;
 
@@ -403,8 +403,10 @@ impl App {
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         let (w, h) = self.thumbnail_logical();
         let class = self.config.class.clone();
+        let icon = Icon::from_rgba(ui::brontes_eye_icon_rgba(64), 64, 64).ok();
         let attributes: WindowAttributes = Window::default_attributes()
             .with_title(self.window_title())
+            .with_window_icon(icon)
             .with_decorations(false)
             .with_resizable(true)
             .with_active(false)
