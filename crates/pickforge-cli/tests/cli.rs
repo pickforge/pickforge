@@ -781,6 +781,50 @@ fn monorepo_and_hybrid_projects_require_explicit_pack_while_flutter_android_subd
         serde_json::from_slice(&jvm_init.get_output().stdout).unwrap();
     assert_eq!(jvm_init_json["plan"]["pack"]["name"], "pickforge-base");
 
+    // 3c. Groovy slashy strings stay base, while Groovy non-nested block comments
+    // containing `/*` still allow following Android library plugins to detect android.
+    let groovy_jvm = temp.path().join("groovy-jvm");
+    std::fs::create_dir_all(&groovy_jvm).unwrap();
+    std::fs::write(
+        groovy_jvm.join("settings.gradle"),
+        "rootProject.name = 'jvm'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        groovy_jvm.join("build.gradle"),
+        "plugins { id 'java' }\ndef example = /id 'com.android.application'/\n",
+    )
+    .unwrap();
+    let groovy_jvm_init = pickforge(temp.path(), &["claude"])
+        .args(["init", "--dry-run", "--json", "--project-dir"])
+        .arg(&groovy_jvm)
+        .assert()
+        .success();
+    let groovy_jvm_json: serde_json::Value =
+        serde_json::from_slice(&groovy_jvm_init.get_output().stdout).unwrap();
+    assert_eq!(groovy_jvm_json["plan"]["pack"]["name"], "pickforge-base");
+
+    let groovy_android = temp.path().join("groovy-android");
+    std::fs::create_dir_all(&groovy_android).unwrap();
+    std::fs::write(
+        groovy_android.join("settings.gradle"),
+        "rootProject.name = 'lib'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        groovy_android.join("build.gradle"),
+        "/* To start a block comment, type /* here. */\nplugins { id 'com.android.library' }\n",
+    )
+    .unwrap();
+    let groovy_android_doc = pickforge(temp.path(), &["android", "adb", "claude"])
+        .args(["doctor", "--json", "--project-dir"])
+        .arg(&groovy_android)
+        .assert()
+        .success();
+    let groovy_android_json: serde_json::Value =
+        serde_json::from_slice(&groovy_android_doc.get_output().stdout).unwrap();
+    assert_eq!(groovy_android_json["project"]["framework"], "android");
+
     // 4. Hybrid root with both pubspec.yaml and root Gradle Android asks for --pack.
     let hybrid = android_project(temp.path(), "hybrid");
     std::fs::write(hybrid.join("pubspec.yaml"), FLUTTER_PUBSPEC).unwrap();

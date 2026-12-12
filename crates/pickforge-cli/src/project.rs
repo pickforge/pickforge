@@ -420,11 +420,11 @@ fn read_gradle_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, quot
     value
 }
 
-fn skip_gradle_block_comment(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+fn skip_gradle_block_comment(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, nested: bool) {
     let mut depth = 1usize;
     while depth > 0 {
         match chars.next() {
-            Some('/') if chars.peek() == Some(&'*') => {
+            Some('/') if nested && chars.peek() == Some(&'*') => {
                 chars.next();
                 depth += 1;
             }
@@ -438,7 +438,10 @@ fn skip_gradle_block_comment(chars: &mut std::iter::Peekable<std::str::Chars<'_>
     }
 }
 
-fn skip_gradle_comment(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+fn skip_gradle_comment(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    is_kotlin: bool,
+) -> bool {
     if chars.peek() == Some(&'/') {
         for c in chars.by_ref() {
             if c == '\n' {
@@ -449,10 +452,51 @@ fn skip_gradle_comment(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> 
     }
     if chars.peek() == Some(&'*') {
         chars.next();
-        skip_gradle_block_comment(chars);
+        skip_gradle_block_comment(chars, is_kotlin);
         return true;
     }
     false
+}
+
+fn read_groovy_slashy_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut value = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'/') {
+            chars.next();
+            value.push('/');
+        } else if ch == '/' {
+            break;
+        } else {
+            value.push(ch);
+        }
+    }
+    value
+}
+
+fn read_groovy_dollar_slashy(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut value = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '$' && matches!(chars.peek(), Some('$' | '/')) {
+            value.push(chars.next().unwrap());
+        } else if ch == '/' && chars.peek() == Some(&'$') {
+            chars.next();
+            break;
+        } else {
+            value.push(ch);
+        }
+    }
+    value
+}
+
+fn can_start_groovy_slashy(prev: Option<&GradleToken>) -> bool {
+    match prev {
+        None => true,
+        Some(GradleToken::Punct(p)) => !matches!(p, ')' | ']' | '}'),
+        Some(GradleToken::Ident(name)) => {
+            matches!(name.as_str(), "return" | "case" | "in" | "assert" | "throw")
+        }
+        Some(GradleToken::Str(_)) => false,
+    }
 }
 
 fn read_gradle_ident(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, first: char) -> String {
@@ -467,21 +511,41 @@ fn read_gradle_ident(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, first
     ident
 }
 
-fn tokenize_gradle(text: &str) -> Vec<GradleToken> {
+fn next_gradle_token(
+    ch: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    prev: Option<&GradleToken>,
+    is_kotlin: bool,
+) -> Option<GradleToken> {
+    if ch == '/' && skip_gradle_comment(chars, is_kotlin) {
+        return None;
+    }
+    if !is_kotlin && ch == '/' && can_start_groovy_slashy(prev) {
+        return Some(GradleToken::Str(read_groovy_slashy_string(chars)));
+    }
+    if !is_kotlin && ch == '$' && chars.peek() == Some(&'/') {
+        chars.next();
+        return Some(GradleToken::Str(read_groovy_dollar_slashy(chars)));
+    }
+    if matches!(ch, '"' | '\'') {
+        return Some(GradleToken::Str(read_gradle_string(chars, ch)));
+    }
+    if ch.is_ascii_alphabetic() || ch == '_' {
+        return Some(GradleToken::Ident(read_gradle_ident(chars, ch)));
+    }
+    Some(GradleToken::Punct(ch))
+}
+
+fn tokenize_gradle(text: &str, is_kotlin: bool) -> Vec<GradleToken> {
     let mut tokens = Vec::new();
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch.is_whitespace() || (ch == '/' && skip_gradle_comment(&mut chars)) {
+        if ch.is_whitespace() {
             continue;
         }
-        let token = if matches!(ch, '"' | '\'') {
-            GradleToken::Str(read_gradle_string(&mut chars, ch))
-        } else if ch.is_ascii_alphabetic() || ch == '_' {
-            GradleToken::Ident(read_gradle_ident(&mut chars, ch))
-        } else {
-            GradleToken::Punct(ch)
-        };
-        tokens.push(token);
+        if let Some(token) = next_gradle_token(ch, &mut chars, tokens.last(), is_kotlin) {
+            tokens.push(token);
+        }
     }
     tokens
 }
@@ -515,8 +579,8 @@ fn is_plugin_declaration_at(tokens: &[GradleToken], i: usize) -> bool {
     }
 }
 
-fn has_android_plugin_declaration(text: &str) -> bool {
-    let tokens = tokenize_gradle(text);
+fn has_android_plugin_declaration(text: &str, is_kotlin: bool) -> bool {
+    let tokens = tokenize_gradle(text, is_kotlin);
     (0..tokens.len()).any(|i| is_plugin_declaration_at(&tokens, i))
 }
 
@@ -535,7 +599,8 @@ fn file_contains_android_plugin(path: &Path) -> bool {
     let Ok(text) = std::str::from_utf8(&raw) else {
         return false;
     };
-    has_android_plugin_declaration(text)
+    let is_kotlin = path.extension().and_then(|ext| ext.to_str()) == Some("kts");
+    has_android_plugin_declaration(text, is_kotlin)
 }
 
 /// Cautiously detect a standalone native Android Gradle project at `project_dir`.
