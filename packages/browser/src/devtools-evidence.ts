@@ -559,16 +559,9 @@ function tryRedactQuotedCandidate(
 
 const INCOMPLETE_UNICODE_TAIL_RE = /\\u[0-9a-f]{0,3}$/i;
 
-function findControlCharOrEnd(
-  text: string,
-  start: number,
-  budget: ScanBudget,
-): number {
-  for (let i = start; i < text.length; i += 1) {
-    if (--budget.remaining < 0) return -1;
-    if (text.charCodeAt(i) < 0x20) return i;
-  }
-  return text.length;
+function findNextConsoleArgOrEnd(text: string, start: number): number {
+  const match = /\r?\nArg #\d+:/.exec(text.slice(start));
+  return match === null ? text.length : start + match.index;
 }
 
 function trimIncompleteJsonEscape(raw: string): string {
@@ -597,8 +590,9 @@ function tryRedactTruncatedQuotedString(
   depth: number,
   budget: ScanBudget,
 ): { replaced: string; limit: number } | undefined {
-  const limit = findControlCharOrEnd(value, start + 1, budget);
-  if (limit < 0) return undefined;
+  const limit = findNextConsoleArgOrEnd(value, start + 1);
+  budget.remaining -= limit - start;
+  if (budget.remaining < 0) return undefined;
   const raw = value.slice(start, limit);
   if (!ESCAPED_QUOTE_RE.test(raw)) return undefined;
   const repaired = trimIncompleteJsonEscape(raw);
@@ -687,11 +681,6 @@ function scanPrimitiveEnd(text: string, start: number, escaped: boolean): number
   return i;
 }
 
-function findNextConsoleArgOrEnd(text: string, start: number): number {
-  const match = /\r?\nArg #\d+:/.exec(text.slice(start));
-  return match === null ? text.length : start + match.index;
-}
-
 function scanRawJsonValueEnd(
   text: string,
   start: number,
@@ -701,7 +690,7 @@ function scanRawJsonValueEnd(
   if (ch === '"') {
     const end = skipJsonString(text, start, budget);
     if (budget.remaining < 0) return -1;
-    return end < 0 ? findControlCharOrEnd(text, start + 1, budget) : end + 1;
+    return end < 0 ? findNextConsoleArgOrEnd(text, start + 1) : end + 1;
   }
   if (ch === "{" || ch === "[") {
     const end = findBalancedJsonEnd(text, start, budget);
@@ -803,13 +792,13 @@ function skipEscapedJsonString(
   openLen: number,
   budget: ScanBudget,
 ): number {
-  for (let i = start + openLen; i < text.length; i += 1) {
+  const limit = findNextConsoleArgOrEnd(text, start + openLen);
+  for (let i = start + openLen; i < limit; i += 1) {
     if (--budget.remaining < 0) return -1;
-    if (text.charCodeAt(i) < 0x20) return i;
     const closed = escapedStringCloseAt(text, i, budget);
     if (closed !== undefined) return closed;
   }
-  return text.length;
+  return limit;
 }
 
 function unescapedQuoteTokenLen(
@@ -838,13 +827,13 @@ function skipEscapedContainerString(
 function stepEscapedContainerChar(
   text: string,
   pos: number,
+  limit: number,
   stack: string[],
-  budget: ScanBudget,
 ): number | undefined {
-  if (text.charCodeAt(pos) < 0x20 || text[pos] === '"') return pos;
+  if (text[pos] === '"') return pos;
   const step = stepBalancedDelimiter(stack, text[pos]!);
   if (step === "done") return pos + 1;
-  return step === "mismatch" ? findControlCharOrEnd(text, pos, budget) : undefined;
+  return step === "mismatch" ? limit : undefined;
 }
 
 function scanEscapedContainerEnd(
@@ -853,7 +842,8 @@ function scanEscapedContainerEnd(
   budget: ScanBudget,
 ): number {
   const stack: string[] = [];
-  for (let i = start; i < text.length; i += 1) {
+  const limit = findNextConsoleArgOrEnd(text, start + 1);
+  for (let i = start; i < limit; i += 1) {
     if (--budget.remaining < 0) return -1;
     const skipped = skipEscapedContainerString(text, i, budget);
     if (skipped !== undefined) {
@@ -861,10 +851,10 @@ function scanEscapedContainerEnd(
       i = skipped - 1;
       continue;
     }
-    const done = stepEscapedContainerChar(text, i, stack, budget);
+    const done = stepEscapedContainerChar(text, i, limit, stack);
     if (done !== undefined) return done;
   }
-  return text.length;
+  return limit;
 }
 
 function scanEscapedJsonValueEnd(

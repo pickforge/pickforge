@@ -673,6 +673,8 @@ describe("DevTools evidence recorder", () => {
     const truncatedThriceUnicodeKeyText = `Arg #0: ${thriceCut}\\q\nArg #1: "ok"`;
     const truncatedQuotedOtpValueText = 'Arg #0: {"otp":"731236\nArg #1: "ok"';
     const truncatedObjectOtpValueText = 'Arg #0: {"otp":{"code":731237\nArg #1: "ok"';
+    const truncatedEscapedMultilineOtpText =
+      'Arg #0: "{\\"otp\\":{\t\\"code\\":731238,\n\\"pin\\":731239\nArg #1: "ok"';
 
     await evidence.beforeForward(call(1, "get_console_message", { msgid: 3 }));
     await evidence.afterResponse(
@@ -765,24 +767,29 @@ describe("DevTools evidence recorder", () => {
     await evidence.afterResponse(
       response(22, { content: [{ type: "text", text: truncatedObjectOtpValueText }] }),
     );
+    await evidence.beforeForward(call(23, "get_console_message", { msgid: 25 }));
+    await evidence.afterResponse(
+      response(23, { content: [{ type: "text", text: truncatedEscapedMultilineOtpText }] }),
+    );
 
     const records = await actions();
     const [manifest] = await listRuns(projectDir);
     const runDir = path.join(projectDir, ".picklab", "runs", manifest!.runId);
     const detailed = records.filter((r) => r.tool === "chrome_devtools/get_console_message");
-    expect(detailed).toHaveLength(22);
+    expect(detailed).toHaveLength(23);
     const bodies = detailed.map((r) =>
       fs.readFileSync(path.join(runDir, r.textArtifacts![0]!.path!), "utf8"),
     );
     expect(bodies[19]).toContain('Arg #1: "ok"');
     expect(bodies[20]).toContain('Arg #1: "ok"');
     expect(bodies[21]).toContain('Arg #1: "ok"');
+    expect(bodies[22]).toContain('Arg #1: "ok"');
     for (const leaked of [
       "112233", "445566", "223344", "556677", "334455", "667788", "778899",
       "998877", "665544", "887766", "554433", "776655", "443322",
       "665511", "332211", "554411", "221100", "119988", "889911", "123123", "456456",
       "730991", "730992", "730993", "730995", "730996", "730997", "730998", "731234",
-      "731235", "731236", "731237",
+      "731235", "731236", "731237", "731238", "731239",
     ]) {
       for (const body of bodies) {
         expect(body).not.toContain(leaked);
