@@ -309,6 +309,7 @@ export function fakeAdbEnv(): { env: Record<string, string>; adbLog: string } {
     "  *\"screencap -p\"*) printf '\\211PNG\\r\\n\\032\\n' ;;",
     '  *"uiautomator dump"*) echo "UI hierchary dumped to: /sdcard/pickforge-lab-ui.xml" ;;',
     `  *"cat /sdcard/pickforge-lab-ui.xml"*) printf '<?xml version="1.0"?><hierarchy rotation="0"><node text="token=${PLANTED_TOKEN}" /></hierarchy>' ;;`,
+    '  *"wm density"*) echo "Physical density: 440"; echo "Override density: 420" ;;',
     `  *"logcat -d"*) printf 'I/Auth( 123): authToken=${PLANTED_TOKEN}\\nI/App( 123): started\\n' ;;`,
     '  *"install -r"*) echo Success ;;',
     '  *resolve-activity*) echo "com.example.app/.MainActivity" ;;',
