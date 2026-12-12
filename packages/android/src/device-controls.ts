@@ -918,13 +918,32 @@ async function applyHingeStep(
   }
 }
 
+async function applyRelativeRotateStep(
+  opts: DeviceControlTargetOptions,
+  before: DeviceDisplayState,
+  applied: DeviceStateDefaults,
+  priorMutated: boolean,
+): Promise<DeviceDisplayState> {
+  const current = priorMutated ? await getDeviceDisplayState(opts) : before;
+  if (before.rotation !== null) applied.rotation = before.rotation;
+  try {
+    await runEmuControl(opts, "rotate", buildEmuRotateArgs(opts.serial));
+  } catch (error) {
+    if (!priorMutated && error instanceof UnsupportedDeviceControlError) {
+      delete applied.rotation;
+    }
+    throw error;
+  }
+  return current;
+}
+
 async function applyRotationStep(
   opts: DeviceControlTargetOptions,
   before: DeviceDisplayState,
   change: DeviceStateChange,
   applied: DeviceStateDefaults,
   timing: ApplyTiming,
-): Promise<void> {
+): Promise<DeviceDisplayState> {
   const priorMutated = hasDeviceStateDefaults(applied);
   if (change.rotation !== undefined) {
     if (priorMutated && before.rotation !== null) {
@@ -939,17 +958,12 @@ async function applyRotationStep(
         if (!priorMutated) delete applied.rotation;
       },
     });
-  } else if (change.rotate === true) {
-    if (before.rotation !== null) applied.rotation = before.rotation;
-    try {
-      await runEmuControl(opts, "rotate", buildEmuRotateArgs(opts.serial));
-    } catch (error) {
-      if (!priorMutated && error instanceof UnsupportedDeviceControlError) {
-        delete applied.rotation;
-      }
-      throw error;
-    }
+    return current;
   }
+  if (change.rotate === true) {
+    return applyRelativeRotateStep(opts, before, applied, priorMutated);
+  }
+  return before;
 }
 
 async function rollbackAppliedDefaults(
@@ -1000,10 +1014,10 @@ export async function applyDeviceStateChange(
   try {
     await applyDisplayPresetStep(opts, before, change, applied);
     await applyHingeStep(opts, before, change, applied);
-    await applyRotationStep(opts, before, change, applied, timing);
+    const settleBefore = await applyRotationStep(opts, before, change, applied, timing);
     const after = await waitForDisplaySettle(
       opts,
-      before,
+      settleBefore,
       change,
       timing.settleTimeoutMs,
       timing.pollIntervalMs,

@@ -923,5 +923,29 @@ describe("android device-controls live fake-adb behavior (#355)", () => {
     ).rejects.toThrow(UnsupportedDeviceControlError);
     expect(sideEffectFake.readState().deviceState).toBe("OPENED");
     expect(sideEffectFake.readState().rotation).toBe(0);
+
+    // Combined posture + relative rotate: posture moves rotation 0 -> 270, then rotate moves 270 -> 0.
+    // Settle must compare against 270 (pre-rotate), not 0 (batch start), and keep 0 in defaults.
+    const relativeWrapFake = makeFakeSdk({
+      profile: "foldable",
+      width: 2208,
+      height: 1840,
+      density: 420,
+      rotation: 0,
+      deviceState: "OPENED",
+      formDraft: "draft",
+      history: [],
+      postureChangesRotationTo: 270,
+    });
+    const wrapRes = await applyDeviceStateChange({
+      serial: "emulator-5554",
+      sdk: relativeWrapFake.sdk,
+      change: { posture: "half-opened", rotate: true },
+      settleTimeoutMs: 80,
+      pollIntervalMs: 10,
+    });
+    expect(wrapRes.after.deviceState).toBe("HALF_OPENED");
+    expect(wrapRes.after.rotation).toBe(0);
+    expect(wrapRes.defaults).toEqual({ posture: "opened", rotation: 0 });
   });
 });
