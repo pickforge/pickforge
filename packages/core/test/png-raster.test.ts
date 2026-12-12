@@ -99,6 +99,52 @@ it("decodes RGB and every PNG filter, including transparent RGB", () => {
     decodePng(png(Buffer.from([0, 20, 30, 40]), 1, 1, { transparency: transparent })).pixels[3],
   ).toBe(0);
 });
+function paethRef(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const da = Math.abs(p - a);
+  const db = Math.abs(p - b);
+  const dc = Math.abs(p - c);
+  return da <= db && da <= dc ? a : db <= dc ? b : c;
+}
+
+function encodeFilteredRgb(expected: Buffer, width: number, height: number, firstFilter: number): Buffer {
+  const channels = 3;
+  const stride = width * channels;
+  const raw = Buffer.alloc(height * (stride + 1));
+  for (let y = 0; y < height; y += 1) {
+    const filter = y === 0 ? firstFilter : (y + firstFilter) % 5;
+    raw[y * (stride + 1)] = filter;
+    for (let x = 0; x < stride; x += 1) {
+      const a = x >= channels ? expected[y * stride + x - channels]! : 0;
+      const b = y > 0 ? expected[(y - 1) * stride + x]! : 0;
+      const c = y > 0 && x >= channels ? expected[(y - 1) * stride + x - channels]! : 0;
+      const pred = [0, a, b, (a + b) >> 1, paethRef(a, b, c)][filter]!;
+      raw[y * (stride + 1) + 1 + x] = (expected[y * stride + x]! - pred) & 255;
+    }
+  }
+  return raw;
+}
+
+it("unfilters multi-pixel rows identically across all 5 PNG filter types including row 0", () => {
+  const width = 5;
+  const height = 6;
+  const expected = Buffer.alloc(width * height * 3);
+  for (let i = 0; i < expected.length; i += 1) {
+    expected[i] = (i * 53 + 17) & 255;
+  }
+  for (const firstFilter of [0, 1, 2, 3, 4]) {
+    const raw = encodeFilteredRgb(expected, width, height, firstFilter);
+    const decoded = decodePng(png(raw, width, height, { color: 2, depth: 8 }));
+    for (let p = 0; p < width * height; p += 1) {
+      expect([...decoded.pixels.subarray(p * 4, p * 4 + 4)]).toEqual([
+        expected[p * 3]!,
+        expected[p * 3 + 1]!,
+        expected[p * 3 + 2]!,
+        255,
+      ]);
+    }
+  }
+});
 it("rejects corrupt and excessive inputs", () => {
   expect(() => decodePng(Buffer.from("invalid"))).toThrow("Invalid PNG");
   const invalid = encodePng(raster(1, 1));

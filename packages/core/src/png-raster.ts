@@ -39,20 +39,83 @@ function paeth(a: number, b: number, c: number): number {
   return da <= db && da <= dc ? a : db <= dc ? b : c;
 }
 
-function unfilter(raw: Buffer, stride: number, height: number, channels: number): Buffer {
-  for (let y = 0; y < height; y += 1) {
-    const input = y * (stride + 1);
-    const row = input + 1;
-    const filter = raw[input]!;
-    if (filter > 4) {
-      throw new Error("Unsupported PNG row filter");
+function unfilterSub(raw: Buffer, row: number, stride: number, channels: number): void {
+  for (let x = channels; x < stride; x += 1) {
+    raw[row + x] = (raw[row + x]! + raw[row + x - channels]!) & 255;
+  }
+}
+
+function unfilterUp(raw: Buffer, row: number, prev: number, stride: number): void {
+  for (let x = 0; x < stride; x += 1) {
+    raw[row + x] = (raw[row + x]! + raw[prev + x]!) & 255;
+  }
+}
+
+function unfilterAverage(
+  raw: Buffer,
+  row: number,
+  prev: number,
+  stride: number,
+  channels: number,
+): void {
+  if (prev < 0) {
+    for (let x = channels; x < stride; x += 1) {
+      raw[row + x] = (raw[row + x]! + (raw[row + x - channels]! >> 1)) & 255;
     }
-    for (let x = 0; x < stride; x += 1) {
-      const a = x >= channels ? raw[row + x - channels]! : 0;
-      const b = y > 0 ? raw[row + x - stride - 1]! : 0;
-      const c = y > 0 && x >= channels ? raw[row + x - stride - 1 - channels]! : 0;
-      const predictor = [0, a, b, Math.floor((a + b) / 2), paeth(a, b, c)][filter]!;
-      raw[row + x] = (raw[input + x + 1]! + predictor) & 255;
+    return;
+  }
+  const head = Math.min(channels, stride);
+  for (let x = 0; x < head; x += 1) {
+    raw[row + x] = (raw[row + x]! + (raw[prev + x]! >> 1)) & 255;
+  }
+  for (let x = channels; x < stride; x += 1) {
+    raw[row + x] = (raw[row + x]! + ((raw[row + x - channels]! + raw[prev + x]!) >> 1)) & 255;
+  }
+}
+
+function unfilterPaeth(
+  raw: Buffer,
+  row: number,
+  prev: number,
+  stride: number,
+  channels: number,
+): void {
+  if (prev < 0) {
+    // When b = 0 and c = 0, paeth(a, 0, 0) === a.
+    unfilterSub(raw, row, stride, channels);
+    return;
+  }
+  const head = Math.min(channels, stride);
+  for (let x = 0; x < head; x += 1) {
+    // When a = 0 and c = 0, paeth(0, b, 0) === b.
+    raw[row + x] = (raw[row + x]! + raw[prev + x]!) & 255;
+  }
+  for (let x = channels; x < stride; x += 1) {
+    const a = raw[row + x - channels]!;
+    const b = raw[prev + x]!;
+    const c = raw[prev + x - channels]!;
+    raw[row + x] = (raw[row + x]! + paeth(a, b, c)) & 255;
+  }
+}
+
+function unfilter(raw: Buffer, stride: number, height: number, channels: number): Buffer {
+  const rowBytes = stride + 1;
+  for (let y = 0; y < height; y += 1) {
+    const input = y * rowBytes;
+    const row = input + 1;
+    const prev = y > 0 ? row - rowBytes : -1;
+    const filter = raw[input]!;
+    if (filter === 0) continue;
+    if (filter === 1) {
+      unfilterSub(raw, row, stride, channels);
+    } else if (filter === 2) {
+      if (prev >= 0) unfilterUp(raw, row, prev, stride);
+    } else if (filter === 3) {
+      unfilterAverage(raw, row, prev, stride, channels);
+    } else if (filter === 4) {
+      unfilterPaeth(raw, row, prev, stride, channels);
+    } else {
+      throw new Error("Unsupported PNG row filter");
     }
   }
   return raw;
@@ -204,6 +267,9 @@ function decodeRgb8(raw: Buffer, layout: PngLayout, pixels: Buffer): void {
     layout.color === 2 && transparency?.length === 6
       ? [transparency.readUInt16BE(0), transparency.readUInt16BE(2), transparency.readUInt16BE(4)]
       : undefined;
+  const tr = transparentRgb?.[0];
+  const tg = transparentRgb?.[1];
+  const tb = transparentRgb?.[2];
   for (let y = 0; y < layout.height; y += 1) {
     const row = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
     const output = y * layout.width * 4;
@@ -214,11 +280,13 @@ function decodeRgb8(raw: Buffer, layout: PngLayout, pixels: Buffer): void {
     for (let x = 0; x < layout.width; x += 1) {
       const source = x * 3;
       const target = output + x * 4;
-      pixels[target] = row[source]!;
-      pixels[target + 1] = row[source + 1]!;
-      pixels[target + 2] = row[source + 2]!;
-      const hidden = transparentRgb?.every((value, c) => value === row[source + c]);
-      pixels[target + 3] = hidden ? 0 : 255;
+      const r = row[source]!;
+      const g = row[source + 1]!;
+      const b = row[source + 2]!;
+      pixels[target] = r;
+      pixels[target + 1] = g;
+      pixels[target + 2] = b;
+      pixels[target + 3] = tr !== undefined && r === tr && g === tg && b === tb ? 0 : 255;
     }
   }
 }
@@ -295,7 +363,7 @@ export function encodePng(raster: PngRaster): Buffer {
   return Buffer.concat([
     PNG_SIGNATURE,
     chunk("IHDR", header),
-    chunk("IDAT", deflateSync(raw, { level: 9 })),
+    chunk("IDAT", deflateSync(raw, { level: 6 })),
     chunk("IEND", Buffer.alloc(0)),
   ]);
 }
