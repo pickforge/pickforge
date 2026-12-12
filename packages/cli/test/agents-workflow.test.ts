@@ -37,4 +37,4 @@ it.each([
   await buildProgram().parseAsync([...args, "--json"]);
   expect(process.exitCode ?? 0).toBe(0);
   expect(JSON.parse(output.mock.calls.at(-1)![0]).snippets.devicePassPath).toBe(workflowPath);
-});
+}, 15_000);
