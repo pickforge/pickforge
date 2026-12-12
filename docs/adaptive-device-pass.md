@@ -104,11 +104,16 @@ reset_android_state() {
     fi
   fi
   if [[ "$CHANGED_APP_LOCALES" -eq 1 ]]; then
-    local target_locales="${ORIG_APP_LOCALES:-empty}"
-    [[ -z "$target_locales" ]] && target_locales="empty"
-    if ! adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" --locales "$target_locales" >/dev/null; then
-      echo "cleanup error: failed to restore app locales ($target_locales) for $PKG on $SERIAL" >&2
-      cleanup_failed=1
+    if [[ -n "$ORIG_APP_LOCALES" ]]; then
+      if ! adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" --locales "$ORIG_APP_LOCALES" >/dev/null; then
+        echo "cleanup error: failed to restore app locales ($ORIG_APP_LOCALES) for $PKG on $SERIAL" >&2
+        cleanup_failed=1
+      fi
+    else
+      if ! adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" >/dev/null; then
+        echo "cleanup error: failed to clear app locales for $PKG on $SERIAL" >&2
+        cleanup_failed=1
+      fi
     fi
   fi
   if [[ "$CHANGED_FORCE_RTL" -eq 1 ]]; then
@@ -235,12 +240,17 @@ reset_state() {
     }
   fi
   if [[ "$CHANGED_APP_LOCALES" -eq 1 ]]; then
-    local target_locales="${ORIG_APP_LOCALES:-empty}"
-    [[ -z "$target_locales" ]] && target_locales="empty"
-    adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" --locales "$target_locales" >/dev/null || {
-      echo "cleanup error: failed to restore app locales ($target_locales) for $PKG on $SERIAL" >&2
-      cleanup_failed=1
-    }
+    if [[ -n "$ORIG_APP_LOCALES" ]]; then
+      adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" --locales "$ORIG_APP_LOCALES" >/dev/null || {
+        echo "cleanup error: failed to restore app locales ($ORIG_APP_LOCALES) for $PKG on $SERIAL" >&2
+        cleanup_failed=1
+      }
+    else
+      adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" >/dev/null || {
+        echo "cleanup error: failed to clear app locales for $PKG on $SERIAL" >&2
+        cleanup_failed=1
+      }
+    fi
   fi
   if [[ "$CHANGED_FORCE_RTL" -eq 1 ]]; then
     local target_rtl="${ORIG_FORCE_RTL:-0}"

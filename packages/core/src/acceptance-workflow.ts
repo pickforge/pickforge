@@ -38,8 +38,8 @@ When verifying UI layout, run the journey across three default cases unless scop
 Android state recipes pin an explicit Pickforge session (--session <id>) whose serial matches adb/maestro, save baselines before mutating, and restore only changed settings even after a failure:
 - Font scale: adb -s <serial> shell settings put system font_scale 2.0 (live config change; relaunch if text metrics are cached; restore saved baseline).
 - Dark mode: adb -s <serial> shell cmd uimode night yes (live uiMode config change; restore saved baseline).
-- RTL locale: adb -s <serial> shell cmd locale set-app-locales <pkg> --locales ar-EG on API 33+ (restarts/recreates the app; restore saved app locales) or settings put global debug.force_rtl 1 with an app relaunch (restore saved value).
-- Fold/posture/display preset/rotation: use android_device_state / pickforge-lab android device-state --session <id> and always call reset: true (--reset) on completion or failure.
+- RTL locale: adb -s <serial> shell cmd locale set-app-locales <pkg> --locales ar-EG on API 33+ only after reading the baseline with get-app-locales (restarts/recreates the app; restore saved locales or omit --locales to clear an empty baseline), or settings put global debug.force_rtl 1 with an app relaunch (restore saved value).
+- Fold/posture/display preset/rotation: use android_device_state / pickforge-lab android device-state --session <id> and call reset: true (--reset) on completion or failure only after a mutation succeeded and recorded its baseline.
 - Replay an existing Maestro flow across states with maestro --device <serial> test <flow.yaml> inside a reset-on-failure wrapper. Note: Android CLI Journeys are agent-interpreted tests, not deterministic replay.
 
 Browser sessions:
