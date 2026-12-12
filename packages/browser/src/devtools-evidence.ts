@@ -536,18 +536,32 @@ function redactQuotedJsonStrings(
   return cursor === 0 ? value : out + value.slice(cursor);
 }
 
+const ESCAPED_JSON_WS_RE = /^(?:[ \t\r\n]|\\[tnr]|\\u00(?:09|0a|0d|20))/i;
+
 function skipAsciiWhitespace(text: string, start: number): number {
   let i = start;
   while (i < text.length && /\s/.test(text[i]!)) i += 1;
   return i;
 }
 
-function scanPrimitiveEnd(text: string, start: number, stopAtQuote: boolean): number {
+function skipEscapedJsonWhitespace(text: string, start: number): number {
+  let i = start;
+  while (i < text.length) {
+    const match = ESCAPED_JSON_WS_RE.exec(text.slice(i, i + 6));
+    if (match === null) break;
+    i += match[0].length;
+  }
+  return i;
+}
+
+function scanPrimitiveEnd(text: string, start: number, escaped: boolean): number {
   let i = start;
   while (i < text.length) {
     const ch = text[i]!;
     if (ch === "," || ch === "}" || ch === "]" || /\s/.test(ch)) break;
-    if (stopAtQuote && ch === '"') break;
+    if (escaped && (ch === '"' || ESCAPED_JSON_WS_RE.test(text.slice(i, i + 6)))) {
+      break;
+    }
     i += 1;
   }
   return i;
@@ -763,9 +777,9 @@ function matchEscapedSecretValueSpan(
   if (matched === undefined || !isStructuredSecretKey(matched.key)) {
     return undefined;
   }
-  const colon = skipAsciiWhitespace(value, matched.keyEnd);
+  const colon = skipEscapedJsonWhitespace(value, matched.keyEnd);
   if (value[colon] !== ":") return undefined;
-  const valStart = skipAsciiWhitespace(value, colon + 1);
+  const valStart = skipEscapedJsonWhitespace(value, colon + 1);
   if (valStart >= value.length) return undefined;
   const valEnd = scanEscapedJsonValueEnd(value, valStart, budget);
   return valEnd > valStart ? { start: valStart, end: valEnd } : undefined;
