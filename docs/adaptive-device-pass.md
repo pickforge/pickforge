@@ -428,26 +428,29 @@ Inside an isolated Pickforge browser session (`session_create` with `type: "brow
    - **Stress phone (`390x844`, DPR 3, 200% text, dark, RTL)**:
      - Call `emulate` with `{"viewport": "390x844x3,mobile,touch", "colorScheme": "dark"}`.
      - For RTL verification on the web, navigate to an RTL route/locale supported by the app **before** applying DOM style overrides (a full navigation discards inline styles, and `navigator.language` alone does not flip page direction; record the case as **partial** if the app has no RTL route).
-     - On the loaded destination document, record its original inline root `font-size` value and `!important` priority, then double the destination's computed root font size via `evaluate_script` (Chrome DevTools MCP does not expose a native browser page-zoom tool, and a bare CSS `200%` resolves against the browser default rather than an app-set root size):
+     - On the loaded destination document — and again **after every full navigation or reload** during the stress journey (since a new document discards inline overrides) — save that document's own original inline root `font-size` declaration on its `window` (only once per document) and double its computed baseline root font size via `evaluate_script` (Chrome DevTools MCP does not expose a native browser page-zoom tool, and a bare CSS `200%` resolves against the browser default rather than an app-set root size):
 
 ```js
 () => {
   const root = document.documentElement;
-  const origValue = root.style.getPropertyValue("font-size");
-  const origPriority = root.style.getPropertyPriority("font-size");
-  const basePx = Number.parseFloat(getComputedStyle(root).fontSize);
+  if (!window.__pfRootFontOrig) {
+    window.__pfRootFontOrig = {
+      value: root.style.getPropertyValue("font-size"),
+      priority: root.style.getPropertyPriority("font-size"),
+      basePx: Number.parseFloat(getComputedStyle(root).fontSize),
+    };
+  }
+  const { basePx } = window.__pfRootFontOrig;
   const target = Number.isFinite(basePx) ? `${basePx * 2}px` : "200%";
   root.style.setProperty("font-size", target, "important");
   return {
-    origValue,
-    origPriority,
     baseFontSize: Number.isFinite(basePx) ? `${basePx}px` : null,
     appliedRootFontSize: getComputedStyle(root).fontSize,
   };
 }
 ```
 
-       Save the returned `origValue` and `origPriority` outside the page. Verify in step 3 that `rootFontSize` doubled from `baseFontSize` and inspect the screenshot to confirm body text actually scaled; if the app uses fixed `px` typography or native browser zoom is unavailable, record this stress case as **partial** rather than claiming full 200% text-scale coverage.
+       Verify in step 3 (and after any full navigation or reload) that `rootFontSize` doubled from `baseFontSize`, and inspect the screenshot to confirm body text actually scaled; if the app uses fixed `px` typography or native browser zoom is unavailable, record this stress case as **partial** rather than claiming full 200% text-scale coverage.
 3. **Observe the actual rendered settings** on the page before capturing screenshots (via `evaluate_script`):
 
 ```js
@@ -463,18 +466,19 @@ Inside an isolated Pickforge browser session (`session_create` with `type: "brow
 ```
 
 4. **Always reset on completion or failure**:
-   - Restore the destination page's original inline root `font-size` declaration and `!important` priority by passing the saved `origValue` and `origPriority` strings explicitly into `evaluate_script` (substituting the captured JSON string literals for `<origValue>` and `<origPriority>`):
+   - Restore the current document's original inline root `font-size` declaration and `!important` priority **only if** the override was recorded on that same document (`window.__pfRootFontOrig`), so cleanup never applies an earlier document's declaration after a navigation:
 
 ```js
 () => {
+  const saved = window.__pfRootFontOrig;
+  if (!saved) return;
   const root = document.documentElement;
-  const origValue = "<origValue>";
-  const origPriority = "<origPriority>";
-  if (origValue) {
-    root.style.setProperty("font-size", origValue, origPriority);
+  if (saved.value) {
+    root.style.setProperty("font-size", saved.value, saved.priority);
   } else {
     root.style.removeProperty("font-size");
   }
+  delete window.__pfRootFontOrig;
 }
 ```
 
