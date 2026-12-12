@@ -205,7 +205,10 @@ describe("Android UI tree accessibility heuristics (#358)", () => {
     expect(checks).toHaveLength(5);
     expect(checks.every((c) => c.step === "login-form")).toBe(true);
     expect(() =>
-      toAndroidAccessibilityEvidenceChecks(compact.accessibility!, { step: "bad\nstep" }),
+      toAndroidAccessibilityEvidenceChecks(compact.accessibility!, { step: "bad\tstep" }),
+    ).toThrow(/Invalid evidence step label/);
+    expect(() =>
+      toAndroidAccessibilityEvidenceChecks(compact.accessibility!, { step: "bad\tstep" }),
     ).toThrow(/Invalid evidence step label/);
   });
 

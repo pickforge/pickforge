@@ -102,11 +102,13 @@ export interface AnalyzeAccessibilityOptions {
 }
 
 const BOUNDS_RE = /^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$/;
-const CONTROL_OR_BIDI_RE =
-  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const CONTROL_OR_BIDI_PATTERN =
+  "[\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069]";
+const CONTROL_OR_BIDI_TEST_RE = new RegExp(CONTROL_OR_BIDI_PATTERN);
+const CONTROL_OR_BIDI_REPLACE_RE = new RegExp(CONTROL_OR_BIDI_PATTERN, "g");
 
 function sanitizeSingleLine(value: string, maxChars: number): string {
-  const cleaned = value.replace(CONTROL_OR_BIDI_RE, " ").replace(/\s+/g, " ").trim();
+  const cleaned = value.replace(CONTROL_OR_BIDI_REPLACE_RE, " ").replace(/\s+/g, " ").trim();
   if (cleaned.length <= maxChars) return cleaned;
   return `${cleaned.slice(0, Math.max(0, maxChars - 1))}…`;
 }
@@ -460,7 +462,7 @@ export function toAndroidAccessibilityEvidenceChecks(
     if (
       step.length === 0 ||
       step.length > MAX_EVIDENCE_STEP_CHARS ||
-      CONTROL_OR_BIDI_RE.test(step)
+      CONTROL_OR_BIDI_TEST_RE.test(step)
     ) {
       throw new Error(
         `Invalid evidence step label: must be nonempty, single-line, control-free, and at most ${MAX_EVIDENCE_STEP_CHARS} characters`,
