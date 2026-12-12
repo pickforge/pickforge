@@ -105,8 +105,9 @@ export function viewerWindowClass(launchId: string): string {
 /**
  * Traffic-reducing switches, a subset of the browser lab's Chrome arguments
  * in packages/browser/src/args.ts. The viewer only talks to loopback.
- * `--gaia-url` is left out: Chromium shows an "unsupported command-line
- * flag" bar for it, which would cover the thumbnail.
+ * `--gaia-config-contents` sinks Gaia sign-in polling without triggering the
+ * "unsupported command-line flag" infobar that `--gaia-url` shows over the
+ * thumbnail (#381).
  */
 const CHROMIUM_QUIET_ARGS = [
   "--disable-background-networking",
@@ -114,6 +115,7 @@ const CHROMIUM_QUIET_ARGS = [
   "--disable-domain-reliability",
   "--disable-client-side-phishing-detection",
   "--disable-notifications",
+  `--gaia-config-contents=${JSON.stringify({ urls: { gaia_url: { url: "https://127.0.0.1:0" } } })}`,
   "--gcm-checkin-url=https://127.0.0.1:0",
   "--gcm-registration-url=https://127.0.0.1:0",
   "--gcm-mcs-endpoint=https://127.0.0.1:0",
