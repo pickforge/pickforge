@@ -135,6 +135,32 @@ describe.skipIf(!available)("native viewer host", () => {
     expect(await readHumanLease(sessionId, env)).toBeUndefined();
   }, 20_000);
 
+  it("leaves a stale lease in place when beforeStaleRelease fails during CLI control startup (#369)", async () => {
+    await startHumanTakeover(sessionId, { transport: "viewer", registryEnv: env, env });
+    const stale = {
+      ...await readHumanLease(sessionId, env),
+      ownerPid: 999_999,
+      ownerStartTicks: undefined,
+      expiresAt: new Date(0).toISOString(),
+    };
+    fs.writeFileSync(path.join(sessionDataDir(sessionId, env), "human.lease.json"), JSON.stringify(stale));
+    const binary = fakes.installViewer({ version: nativeViewerVersion });
+    await expect(
+      startNativeViewerHost({
+        sessionId,
+        cliEntry,
+        binary,
+        version: nativeViewerVersion,
+        env,
+        control: true,
+        beforeStaleRelease: async () => {
+          throw new Error("cdp restore unavailable");
+        },
+      }),
+    ).rejects.toThrow("cdp restore unavailable");
+    expect(await readHumanLease(sessionId, env)).toMatchObject({ leaseId: stale.leaseId });
+  }, 20_000);
+
   it("refuses control while a live lease is held and keeps the open viewer", async () => {
     const previous = await start();
     const takeover = await startHumanTakeover(sessionId, { transport: "viewer", registryEnv: env, env });

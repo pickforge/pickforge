@@ -21,7 +21,6 @@ import {
   readHumanLeaseRaw,
   recordTakeoverEvidence,
   sessionDataDir,
-  stopPid,
   stopProcessGroupVerified,
   updateSession,
   withAgentPermit,
@@ -60,6 +59,7 @@ import {
   VncStartError,
   detectVncBinary,
   startVnc,
+  type VncGateTarget,
   type VncHandle,
   type VncPartialStart,
 } from "./vnc.js";
@@ -109,6 +109,8 @@ export interface DesktopSessionStatus {
 export interface EnsureSessionVncOptions {
   registryEnv?: EnvLike;
   env?: EnvLike;
+  /** Runs after verified stale transport shutdown and before clearing a stale lease (#369). */
+  beforeRelease?: (sessionId: string) => Promise<void>;
 }
 
 export interface EnsuredSessionVnc {
@@ -143,6 +145,8 @@ export interface StartSessionVncOptions {
   port?: number;
   env?: EnvLike;
   viewOnly: boolean;
+  /** Runs with the pipe-gated launcher identity before x11vnc is exec'd (#369). */
+  beforeExec?: (gate: VncGateTarget) => Promise<void>;
 }
 
 /**
@@ -153,6 +157,21 @@ export interface StartSessionVncOptions {
  * addresses. The layout is derived from the session directory, never read back
  * from the record.
  */
+async function assertHumanVncAuthority(
+  id: string,
+  registryEnv: EnvLike,
+  humanLeaseId: string,
+  viewOnly: boolean,
+): Promise<void> {
+  const lease = viewOnly
+    ? await readHumanLease(id, registryEnv)
+    : await checkHumanLeaseBusy(id, registryEnv);
+  const staleWritable = !viewOnly && lease !== undefined && isHumanLeaseStale(lease);
+  if (lease?.leaseId !== humanLeaseId || lease.ownerPid !== process.pid || staleWritable) {
+    throw new Error(`Human lease authority lost for session ${id}`);
+  }
+}
+
 export async function startSessionVnc(
   id: string,
   registryEnv: EnvLike,
@@ -178,15 +197,11 @@ export async function startSessionVnc(
       viewOnly: opts.viewOnly,
       runtime,
       homePolicy: "private",
+      beforeExec: opts.beforeExec,
     });
   };
   if (opts.humanLeaseId !== undefined) {
-    const lease = opts.viewOnly
-      ? await readHumanLease(id, registryEnv)
-      : await checkHumanLeaseBusy(id, registryEnv);
-    if (lease?.leaseId !== opts.humanLeaseId || lease.ownerPid !== process.pid) {
-      throw new Error(`Human lease authority lost for session ${id}`);
-    }
+    await assertHumanVncAuthority(id, registryEnv, opts.humanLeaseId, opts.viewOnly);
     return start();
   }
   // Creation holds its startup permit through VNC ownership publication.
@@ -524,31 +539,52 @@ export interface SessionTeardownOptions extends SessionVncLockOptions {
   inputDrainTimeoutMs?: number;
 }
 
-export async function stopOwnedSessionVnc(
+async function stopSingleOwnedVnc(
   id: string,
-  desktop: DesktopSessionInfo | undefined,
+  pid: number,
+  startTicks: number | undefined,
 ): Promise<void> {
-  const pid = desktop?.vncPid;
-  if (pid === undefined) return;
-  const startTicks = desktop?.vncStartTimeTicks;
   if (startTicks === undefined) {
-    if (isPidAlive(pid)) {
+    if (isPidAlive(pid) || isProcessGroupAlive(pid)) {
       throw new Error(
         `Refusing to stop x11vnc (pid ${pid}) for ${id}: process identity is unavailable`,
       );
     }
     return;
   }
-  if (!processIdentityMatches({ pid, startTicks })) {
-    if (isPidAlive(pid)) {
+  const result = await stopProcessGroupVerified({ pid, startTicks });
+  if (result.outcome === "terminated" || result.outcome === "already-dead") return;
+  if (result.outcome === "reused") {
+    if (!isPidAlive(pid)) {
       throw new Error(
-        `Refusing to stop x11vnc (pid ${pid}) for ${id}: process identity does not match`,
+        `Cannot confirm x11vnc process group (pid ${pid}) for ${id} stopped: group members still running`,
       );
     }
-    return;
+    throw new Error(
+      `Refusing to stop x11vnc (pid ${pid}) for ${id}: process identity does not match`,
+    );
   }
-  if (!(await stopPid(pid))) {
-    throw new Error(`x11vnc (pid ${pid}) survived SIGTERM and SIGKILL`);
+  throw new Error(
+    `x11vnc process group (pid ${pid}) for ${id} could not be confirmed stopped (${result.outcome})`,
+  );
+}
+
+export async function stopOwnedSessionVnc(
+  id: string,
+  desktop: Partial<DesktopSessionInfo> | undefined,
+  registryEnv?: EnvLike,
+): Promise<void> {
+  if (desktop?.vncPid !== undefined) {
+    await stopSingleOwnedVnc(id, desktop.vncPid, desktop.vncStartTimeTicks);
+  }
+  if (registryEnv === undefined) return;
+  const lease = await readHumanLease(id, registryEnv).catch(() => undefined);
+  if (lease?.vncPid === undefined) return;
+  const sameAsDesktop =
+    lease.vncPid === desktop?.vncPid &&
+    lease.vncStartTimeTicks === desktop?.vncStartTimeTicks;
+  if (!sameAsDesktop) {
+    await stopSingleOwnedVnc(id, lease.vncPid, lease.vncStartTimeTicks);
   }
 }
 
@@ -564,6 +600,29 @@ async function stopRecordedViewer(lease: HumanLease): Promise<boolean> {
   }
   if (processIdentityMatches(identity)) throw new Error("Cannot recover viewer takeover: recorded viewer survived");
   return true;
+}
+
+async function stopStaleVncTarget(
+  id: string,
+  desktop: DesktopSessionInfo,
+  pid: number | undefined,
+  startTicks: number | undefined,
+): Promise<void> {
+  if (pid === undefined) return;
+  if (startTicks === undefined) {
+    await stopOwnedSessionVnc(id, { ...desktop, vncPid: pid, vncStartTimeTicks: undefined });
+    return;
+  }
+  // Use the zombie-aware group verifier: a zombie leader with matching startTicks
+  // is signaled as a group until every member exits; only a live process with a
+  // mismatched identity (genuine PID reuse, which Linux permits only after the
+  // old process group is empty) is skipped untouched (#369).
+  const result = await stopProcessGroupVerified({ pid, startTicks });
+  if (result.outcome === "terminated" || result.outcome === "already-dead") return;
+  if (result.outcome === "reused" && isPidAlive(pid)) return;
+  throw new Error(
+    `Cannot confirm stale x11vnc process group (pid ${pid}) for ${id} stopped (${result.outcome})`,
+  );
 }
 
 async function stopStaleViewerOwner(lease: HumanLease): Promise<void> {
@@ -588,6 +647,19 @@ async function stopStaleViewerOwner(lease: HumanLease): Promise<void> {
  * already depends on this file's VNC primitives). Assumes the caller already
  * holds the session's VNC lock (`withSessionVncLock`).
  */
+export interface UnstoppedVncIdentity {
+  vncPid: number;
+  vncStartTimeTicks?: number;
+  vncPort: number;
+}
+
+export interface RecoverStaleTakeoverOptions {
+  /** Runs after verified transport shutdown and before clearing the stale lease (#369). */
+  beforeRelease?: (sessionId: string) => Promise<void>;
+  /** Verified writable VNC identity carried by the armed watchdog when lease persistence failed (#369). */
+  unstoppedVnc?: UnstoppedVncIdentity;
+}
+
 function leaseOwnsDesktopVnc(desktop: DesktopSessionInfo, lease: HumanLease | undefined): boolean {
   if (lease?.vncPid === undefined || desktop.vncPid === undefined) return false;
   if (lease.vncPid !== desktop.vncPid) return false;
@@ -596,17 +668,6 @@ function leaseOwnsDesktopVnc(desktop: DesktopSessionInfo, lease: HumanLease | un
     desktop.vncStartTimeTicks === undefined ||
     lease.vncStartTimeTicks === desktop.vncStartTimeTicks
   );
-}
-
-async function stopStaleVncRecord(
-  id: string,
-  desktop: DesktopSessionInfo,
-  pid: number,
-  startTicks: number | undefined,
-): Promise<void> {
-  if (startTicks === undefined || identityIsAlive(pid, startTicks)) {
-    await stopOwnedSessionVnc(id, { ...desktop, vncPid: pid, vncStartTimeTicks: startTicks });
-  }
 }
 
 function isLegacyViewerOwnerAlive(lease: HumanLease): boolean {
@@ -637,48 +698,85 @@ async function clearDesktopVncFields(
   ).catch(() => {});
 }
 
-async function cleanupStaleVncTransport(
+async function stopUnstoppedVncFallback(
+  id: string,
+  desktop: DesktopSessionInfo,
+  unstoppedVnc: UnstoppedVncIdentity | undefined,
+  registryEnv: EnvLike,
+): Promise<boolean> {
+  if (unstoppedVnc === undefined) return false;
+  await stopStaleVncTarget(id, desktop, unstoppedVnc.vncPid, unstoppedVnc.vncStartTimeTicks);
+  if (desktop.vncPid === unstoppedVnc.vncPid && desktop.vncViewOnly !== true) {
+    await clearDesktopVncFields(id, desktop, registryEnv);
+    return true;
+  }
+  return false;
+}
+
+async function cleanupWritableDesktopVnc(
   id: string,
   record: SessionRecord,
   desktop: DesktopSessionInfo,
   lease: HumanLease | undefined,
   registryEnv: EnvLike,
 ): Promise<void> {
-  if (desktop.vncPid !== undefined && desktop.vncViewOnly !== true) {
-    if (leaseOwnsDesktopVnc(desktop, lease)) {
-      await stopStaleVncRecord(id, desktop, desktop.vncPid, desktop.vncStartTimeTicks);
-      await clearDesktopVncFields(id, desktop, registryEnv);
-      return;
-    }
-    if (lease?.vncPid !== undefined) {
-      await stopStaleVncRecord(id, desktop, lease.vncPid, lease.vncStartTimeTicks);
-      return;
-    }
-    // Coordinated leases always record `vncPid` in the lease before updating
-    // `desktop`, and `desktop.vncControl === true` explicitly marks `--vnc-control`.
-    if (lease?.coordinatedRenewal === true || desktop.vncControl === true) {
-      return;
-    }
-    if (!hasLiveWritableVnc(desktop)) {
-      await clearDesktopVncFields(id, desktop, registryEnv);
-      return;
-    }
-    // Legacy takeover crashed between `updateSession` and `renewHumanLease` (#371):
-    // stop the orphan when the session is known not to be `--vnc-control`; fail
-    // closed when ownership of a pre-existing desktop VNC server is ambiguous.
-    if (record.type === "browser" || desktop.vncControl === false) {
-      await stopStaleVncRecord(id, desktop, desktop.vncPid, desktop.vncStartTimeTicks);
-      await clearDesktopVncFields(id, desktop, registryEnv);
-      return;
-    }
-    throw new Error(
-      `Cannot recover stale takeover for ${id}: writable x11vnc (pid ${desktop.vncPid}) ownership is ambiguous`,
-    );
+  if (leaseOwnsDesktopVnc(desktop, lease)) {
+    await stopStaleVncTarget(id, desktop, desktop.vncPid, desktop.vncStartTimeTicks);
+    await clearDesktopVncFields(id, desktop, registryEnv);
+    return;
   }
   if (lease?.vncPid !== undefined) {
+    await stopStaleVncTarget(id, desktop, lease.vncPid, lease.vncStartTimeTicks);
+    return;
+  }
+  // Coordinated leases always record `vncPid` in the lease before updating
+  // `desktop`, and `desktop.vncControl === true` explicitly marks `--vnc-control`.
+  if (lease?.coordinatedRenewal === true || desktop.vncControl === true) {
+    return;
+  }
+  if (!hasLiveWritableVnc(desktop)) {
+    await clearDesktopVncFields(id, desktop, registryEnv);
+    return;
+  }
+  // Legacy takeover crashed between `updateSession` and `renewHumanLease` (#371):
+  // stop the orphan when the session is known not to be `--vnc-control`; fail
+  // closed when ownership of a pre-existing desktop VNC server is ambiguous.
+  if (record.type === "browser" || desktop.vncControl === false) {
+    await stopStaleVncTarget(id, desktop, desktop.vncPid, desktop.vncStartTimeTicks);
+    await clearDesktopVncFields(id, desktop, registryEnv);
+    return;
+  }
+  throw new Error(
+    `Cannot recover stale takeover for ${id}: writable x11vnc (pid ${desktop.vncPid}) ownership is ambiguous`,
+  );
+}
+
+async function cleanupStaleVncTransport(
+  id: string,
+  record: SessionRecord,
+  desktop: DesktopSessionInfo,
+  lease: HumanLease | undefined,
+  registryEnv: EnvLike,
+  unstoppedVnc?: UnstoppedVncIdentity,
+): Promise<void> {
+  const clearedDesktop = await stopUnstoppedVncFallback(id, desktop, unstoppedVnc, registryEnv);
+  if (!clearedDesktop && desktop.vncPid !== undefined && desktop.vncViewOnly !== true) {
+    await cleanupWritableDesktopVnc(id, record, desktop, lease, registryEnv);
+  } else if (lease?.vncPid !== undefined) {
     // Crash occurred after recording vncPid in the lease but before updating
     // the desktop record; stop the takeover's VNC without touching unrelated records (#371).
-    await stopStaleVncRecord(id, desktop, lease.vncPid, lease.vncStartTimeTicks);
+    const alreadyStopped =
+      unstoppedVnc !== undefined &&
+      unstoppedVnc.vncPid === lease.vncPid &&
+      unstoppedVnc.vncStartTimeTicks === lease.vncStartTimeTicks;
+    if (!alreadyStopped) {
+      await stopStaleVncTarget(id, desktop, lease.vncPid, lease.vncStartTimeTicks);
+    }
+  }
+  if (lease?.vncPending === true && lease.vncPid === undefined && unstoppedVnc === undefined) {
+    throw new Error(
+      `Cannot recover stale takeover for ${id}: writable x11vnc startup was not confirmed on disk`,
+    );
   }
 }
 
@@ -687,6 +785,7 @@ async function cleanupStaleLeaseTransport(
   record: SessionRecord,
   lease: HumanLease | undefined,
   registryEnv: EnvLike,
+  unstoppedVnc?: UnstoppedVncIdentity,
 ): Promise<boolean> {
   const desktop = record.desktop;
   if (lease?.inputTransport === "viewer") {
@@ -706,7 +805,7 @@ async function cleanupStaleLeaseTransport(
     return true;
   }
   if (desktop === undefined) return true;
-  await cleanupStaleVncTransport(id, record, desktop, lease, registryEnv);
+  await cleanupStaleVncTransport(id, record, desktop, lease, registryEnv, unstoppedVnc);
   return true;
 }
 
@@ -750,6 +849,7 @@ export async function recoverStaleTakeoverLocked(
   id: string,
   record: SessionRecord,
   registryEnv: EnvLike,
+  opts: RecoverStaleTakeoverOptions = {},
 ): Promise<{ recovered: boolean }> {
   const initial = await readHumanLease(id, registryEnv);
   if (initial !== undefined && !isHumanLeaseStale(initial)) {
@@ -781,8 +881,15 @@ export async function recoverStaleTakeoverLocked(
       return { recovered: cleared };
     }
 
-    const cleaned = await cleanupStaleLeaseTransport(id, record, snapshot.lease, registryEnv);
+    const cleaned = await cleanupStaleLeaseTransport(id, record, snapshot.lease, registryEnv, opts.unstoppedVnc);
     if (!cleaned) return { recovered: false };
+
+    if (opts.beforeRelease !== undefined) {
+      // Restore external session state (such as Chrome DevTools) after verified
+      // VNC/viewer shutdown and before releasing the lease. Propagate errors so
+      // the lease stays available for watchdog retry (#369).
+      await opts.beforeRelease(id);
+    }
 
     await recordTakeoverEvidence(record.projectDir, id, "takeover_recovered", {
       env: registryEnv,
@@ -800,6 +907,7 @@ export async function ensureSessionVnc(
   opts: EnsureSessionVncOptions = {},
 ): Promise<EnsuredSessionVnc> {
   const registryEnv = opts.registryEnv ?? process.env;
+  const recoverOpts = opts.beforeRelease === undefined ? undefined : { beforeRelease: opts.beforeRelease };
   if ((await getSession(id, registryEnv)) === undefined) {
     throw new Error(`Session not found: ${id}`);
   }
@@ -837,7 +945,7 @@ export async function ensureSessionVnc(
         // whose heartbeat lapsed is recoverable: revert it to read-only and
         // fall through to the normal ensure flow below. A *live* human lease
         // is never touched — `recovered: false` keeps the original refusal.
-        const { recovered } = await recoverStaleTakeoverLocked(id, record, registryEnv);
+        const { recovered } = await recoverStaleTakeoverLocked(id, record, registryEnv, recoverOpts);
         if (!recovered) {
           throw new Error(
             `Session ${id} has an active writable VNC server; watch requires server-enforced read-only VNC`,
@@ -925,14 +1033,15 @@ async function stopSessionContainment(
   }
 }
 
-/** Stop the session's VNC server; true when it is confirmed gone. */
+/** Stop the session's VNC server (and any replacement recorded in its lease); true when confirmed gone. */
 async function stopSessionVnc(
   id: string,
   desktop: DesktopSessionInfo | undefined,
+  registryEnv: EnvLike,
   failures: Error[],
 ): Promise<boolean> {
   try {
-    await stopOwnedSessionVnc(id, desktop);
+    await stopOwnedSessionVnc(id, desktop, registryEnv);
     return true;
   } catch (error) {
     failures.push(asError(error));
@@ -1085,7 +1194,7 @@ export async function teardownDesktopSession(
       // from under them would leave the escape this cleanup exists to catch.
       const containedGone = await stopSessionContainment(desktop, failures);
       failures.push(...await stopSessionViewer(id, desktop, registryEnv));
-      const vncGone = await stopSessionVnc(id, desktop, failures);
+      const vncGone = await stopSessionVnc(id, desktop, registryEnv, failures);
       const xvfbGone = await stopSessionXvfb(desktop, failures);
       await removeSessionRuntime(
         id,

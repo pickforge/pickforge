@@ -14,6 +14,7 @@ import {
   isProfileConfined,
   processIdentityMatches,
   reapDeadRunningSessions,
+  readHumanLease,
   readProcessIdentity,
   readPickforgeEnv,
   sessionDataDir,
@@ -839,16 +840,20 @@ export async function getBrowserSessionStatus(
 async function stopBrowserVnc(
   record: SessionRecord,
   browserGone: boolean,
+  registryEnv: EnvLike,
   failures: Error[],
 ): Promise<void> {
   const desktop = record.desktop;
-  if (desktop?.vncPid === undefined) return;
+  if (desktop === undefined) return;
   if (!browserGone) {
-    failures.push(new Error(`Refusing to stop x11vnc for ${record.id}: Chrome process group is not confirmed gone`));
+    const leaseVncPid = (await readHumanLease(record.id, registryEnv).catch(() => undefined))?.vncPid;
+    if (desktop.vncPid !== undefined || leaseVncPid !== undefined) {
+      failures.push(new Error(`Refusing to stop x11vnc for ${record.id}: Chrome process group is not confirmed gone`));
+    }
     return;
   }
   try {
-    await stopOwnedSessionVnc(record.id, desktop);
+    await stopOwnedSessionVnc(record.id, desktop, registryEnv);
   } catch (error) {
     failures.push(asError(error));
   }
@@ -952,7 +957,7 @@ export async function teardownBrowserSession(
       }
 
       failures.push(...await stopSessionViewer(id, record.desktop, registryEnv));
-      await stopBrowserVnc(record, gone, failures);
+      await stopBrowserVnc(record, gone, registryEnv, failures);
       await stopBrowserDisplay(record, gone, failures);
 
       failures.push(...await removeStoppedBrowserRuntime(record, registryEnv, gone));

@@ -37,7 +37,9 @@ export {
 export {
   buildVncViewerArgs,
   detectVncViewer,
+  missingVncViewerGuidance,
   openVncViewer,
+  SUPPORTED_VNC_CLIENTS,
   type DetectedVncViewer,
   type OpenVncViewerOptions,
   type OpenVncViewerResult,
@@ -162,9 +164,11 @@ export {
   type DesktopSessionStatus,
   type EnsureSessionVncOptions,
   type EnsuredSessionVnc,
+  type RecoverStaleTakeoverOptions,
   type SessionVncLockOptions,
   type SessionTeardownOptions,
   type StartSessionVncOptions,
+  type UnstoppedVncIdentity,
 } from "./session.js";
 
 export { findOnPath } from "./util.js";
@@ -178,8 +182,10 @@ export {
   type EndHumanTakeoverOptions,
   type EndHumanTakeoverResult,
   type HumanTakeoverHandle,
+  type RollbackFailureRef,
   type StartHumanTakeoverOptions,
   type TakeoverEndReason,
+  type TakeoverVncState,
 } from "./takeover.js";
 
 export {

@@ -417,8 +417,12 @@ describe.skipIf(!hasXvfb)("destroyBrowserSession (fake binaries)", () => {
     const vnc = spawn(
       process.execPath,
       ["-e", "require('node:net').createServer().listen(0)"],
-      { stdio: "ignore" },
+      { detached: true, stdio: "ignore" },
     );
+    await new Promise<void>((resolve, reject) => {
+      vnc.once("spawn", () => resolve());
+      vnc.once("error", reject);
+    });
     const vncPid = vnc.pid;
     if (vncPid === undefined) throw new Error("VNC helper has no pid");
     const vncIdentity = readProcessIdentity(vncPid);
@@ -479,8 +483,12 @@ describe.skipIf(!hasXvfb)("destroyBrowserSession (fake binaries)", () => {
     const vnc = spawn(
       process.execPath,
       ["-e", "require('node:net').createServer().listen(0)"],
-      { stdio: "ignore" },
+      { detached: true, stdio: "ignore" },
     );
+    await new Promise<void>((resolve, reject) => {
+      vnc.once("spawn", () => resolve());
+      vnc.once("error", reject);
+    });
     const vncPid = vnc.pid;
     if (vncPid === undefined) throw new Error("VNC helper has no pid");
     const record = await getSession(session.id, registryEnv);

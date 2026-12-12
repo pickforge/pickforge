@@ -35,7 +35,7 @@ beforeEach(() => {
   const sessions = path.join(env.PICKFORGE_HOME as string, "sessions");
   fs.mkdirSync(sessions, { recursive: true });
   // Coordination writes now require a live registry record.
-  for (const id of ["desk-06a28cdb", "desk-08c87df1", "desk-09ea5ef3", "desk-0d065af2", "desk-0ef40916", "desk-11d6d2af", "desk-1eecaf4d", "desk-21829c99", "desk-34247649", "desk-34247649b2c3", "desk-7a9f5b8d", "desk-7ad2088a", "desk-8cb30b00", "desk-91bceeee", "desk-9213f980", "desk-930edda2", "desk-93d7ed9b", "desk-c4823b42", "desk-c492fdc4", "desk-cd747efb", "desk-d787225d", "desk-e259da98", "desk-e25c3d12", "desk-f2ad1c67", "desk-f2ad1c67b"]) {
+  for (const id of ["desk-06a28cdb", "desk-08c87df1", "desk-09ea5ef3", "desk-0d065af2", "desk-0ef40916", "desk-11d6d2af", "desk-1eecaf4d", "desk-21829c99", "desk-34247649", "desk-34247649b2c3", "desk-7a9f5b8d", "desk-7ad2088a", "desk-8cb30b00", "desk-91bceeee", "desk-9213f980", "desk-930edda2", "desk-93d7ed9b", "desk-c4823b42", "desk-c492fdc4", "desk-c492fdc5", "desk-c492fdc6", "desk-cd747efb", "desk-d787225d", "desk-e259da98", "desk-e25c3d12", "desk-f2ad1c67", "desk-f2ad1c67b"]) {
     fs.writeFileSync(path.join(sessions, `${id}.json`), JSON.stringify({ id, type: "desktop", status: "running", projectDir: tmpRoot, createdAt: new Date().toISOString() }));
   }
 });
@@ -326,6 +326,35 @@ describe("withAgentPermit", () => {
     await writeRawLease("desk-c492fdc4", stale);
     const result = await withAgentPermit("desk-c492fdc4", env, async () => "ran");
     expect(result).toBe("ran");
+  });
+
+  it("keeps agent input blocked for stale leases with unresolved writable VNC (#369)", async () => {
+    const staleWithVnc: HumanLease = {
+      leaseId: "stale-vnc-1",
+      sessionId: "desk-c492fdc5",
+      ownerPid: DEAD_PID,
+      createdAt: new Date(Date.now() - 60_000).toISOString(),
+      expiresAt: new Date(Date.now() - 1_000).toISOString(),
+      ttlMs: 30_000,
+      heartbeatMs: 5_000,
+      vncPid: 424242,
+      vncPort: 5999,
+    };
+    await writeRawLease("desk-c492fdc5", staleWithVnc);
+    await expect(withAgentPermit("desk-c492fdc5", env, async () => "ran")).rejects.toThrow(HumanControlActiveError);
+
+    const stalePending: HumanLease = {
+      leaseId: "stale-vnc-2",
+      sessionId: "desk-c492fdc6",
+      ownerPid: DEAD_PID,
+      createdAt: new Date(Date.now() - 60_000).toISOString(),
+      expiresAt: new Date(Date.now() - 1_000).toISOString(),
+      ttlMs: 30_000,
+      heartbeatMs: 5_000,
+      vncPending: true,
+    };
+    await writeRawLease("desk-c492fdc6", stalePending);
+    await expect(withAgentPermit("desk-c492fdc6", env, async () => "ran")).rejects.toThrow(HumanControlActiveError);
   });
 });
 

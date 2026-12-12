@@ -61,16 +61,24 @@ async function dispatchHost(rest: readonly string[]): Promise<number | undefined
 }
 
 async function dispatchWatchdog(rest: readonly string[]): Promise<number | undefined> {
-  const opts = parseFixedFlags(rest, ["--session", "--lease", "--interval"]);
+  const opts = parseFixedFlags(rest, [
+    "--session", "--lease", "--interval", "--vnc-pid", "--vnc-start-ticks", "--vnc-port",
+  ]);
   const session = opts?.["--session"];
   const lease = opts?.["--lease"];
   if (typeof session !== "string" || typeof lease !== "string") return undefined;
   const { runTakeoverWatchdog } = await import("./commands/takeover.js");
   const interval = opts?.["--interval"];
+  const vncPid = opts?.["--vnc-pid"];
+  const vncStartTicks = opts?.["--vnc-start-ticks"];
+  const vncPort = opts?.["--vnc-port"];
   return runTakeoverWatchdog({
     session,
     lease,
     ...(typeof interval === "string" ? { interval } : {}),
+    ...(typeof vncPid === "string" ? { vncPid } : {}),
+    ...(typeof vncStartTicks === "string" ? { vncStartTicks } : {}),
+    ...(typeof vncPort === "string" ? { vncPort } : {}),
   });
 }
 

@@ -75,7 +75,7 @@ describe("browser handoff (#380)", () => {
     expect(returned).toHaveBeenCalledWith("returned");
   });
 
-  it("reports a failed restore and still ends the takeover", async () => {
+  it("reports a failed restore and keeps the lease and watchdog alive for retry", async () => {
     const order: string[] = [];
     hooked(order);
     vi.mocked(enterPlainBrowser).mockResolvedValue(true);
@@ -86,10 +86,11 @@ describe("browser handoff (#380)", () => {
     await control.take();
     control.viewerExited();
     await control.end("lease-lost");
-    expect(order).toEqual(["acquire", "release"]);
+    expect(order).toEqual(["acquire"]);
     expect(error).toHaveBeenCalledWith(expect.stringContaining("relaunch failed"));
     expect(returned).toHaveBeenCalledWith("lease-lost");
-    expect(held.stop).toHaveBeenCalled();
+    expect(held.stopRenewing).toHaveBeenCalled();
+    expect(held.stop).not.toHaveBeenCalled();
     error.mockRestore();
   });
 

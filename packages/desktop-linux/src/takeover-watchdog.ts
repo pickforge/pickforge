@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { isHumanLeaseStale, readHumanLease, type EnvLike } from "@pickforge/lab-core";
 import { recoverStaleHumanLease } from "./takeover.js";
+import type { RecoverStaleTakeoverOptions, UnstoppedVncIdentity } from "./session.js";
 
 /** Default interval between staleness checks (pickforge/pickforge#21 P0-A). */
 export const DEFAULT_TAKEOVER_WATCHDOG_POLL_MS = 5_000;
@@ -10,6 +11,10 @@ export interface RunTakeoverWatchdogLoopOptions {
   leaseId: string;
   registryEnv?: EnvLike;
   pollIntervalMs?: number;
+  /** Runs after verified transport shutdown and before clearing a stale lease (#369). */
+  beforeRelease?: (sessionId: string) => Promise<void>;
+  /** Verified writable VNC identity carried by the watchdog when lease persistence failed (#369). */
+  unstoppedVnc?: UnstoppedVncIdentity;
   /**
    * @internal Test hook, checked once per iteration right before sleeping.
    * Returning true stops the loop even though the lease it is watching is
@@ -51,11 +56,22 @@ export interface RunTakeoverWatchdogLoopOptions {
  * the backstop if that termination itself is lost (e.g. the controlling
  * process crashes before it can send the signal).
  */
+function buildWatchdogRecoverOptions(
+  opts: RunTakeoverWatchdogLoopOptions,
+): RecoverStaleTakeoverOptions | undefined {
+  if (opts.beforeRelease === undefined && opts.unstoppedVnc === undefined) return undefined;
+  return {
+    ...(opts.beforeRelease === undefined ? {} : { beforeRelease: opts.beforeRelease }),
+    ...(opts.unstoppedVnc === undefined ? {} : { unstoppedVnc: opts.unstoppedVnc }),
+  };
+}
+
 export async function runTakeoverWatchdogLoop(
   opts: RunTakeoverWatchdogLoopOptions,
 ): Promise<void> {
   const registryEnv = opts.registryEnv ?? process.env;
   const pollIntervalMs = opts.pollIntervalMs ?? DEFAULT_TAKEOVER_WATCHDOG_POLL_MS;
+  const recoverOpts = buildWatchdogRecoverOptions(opts);
   for (;;) {
     const lease = await readHumanLease(opts.sessionId, registryEnv);
     if (lease === undefined || lease.leaseId !== opts.leaseId) {
@@ -63,7 +79,7 @@ export async function runTakeoverWatchdogLoop(
     }
     if (isHumanLeaseStale(lease)) {
       // Keep retrying when verified owner cleanup is temporarily unavailable.
-      const recovered = await recoverStaleHumanLease(opts.sessionId, registryEnv).catch(() => undefined);
+      const recovered = await recoverStaleHumanLease(opts.sessionId, registryEnv, recoverOpts).catch(() => undefined);
       if (recovered?.recovered === true) return;
     }
     if (opts._shouldStop?.() === true) return;

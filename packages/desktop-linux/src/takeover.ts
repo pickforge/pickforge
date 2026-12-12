@@ -11,9 +11,11 @@ import {
   desktopHomePolicy,
   loadConfig,
   recordTakeoverEvidence,
+  recordHumanLeaseVnc,
   readHumanLease,
   releaseHumanLease,
   renewHumanLease,
+  setHumanLeaseVncPending,
   updateSession,
   StaleHumanLeaseError,
   type DesktopSessionInfo,
@@ -25,11 +27,13 @@ import { releaseStuckInput } from "./stuck-input.js";
 import { screenshot } from "./screenshot.js";
 import {
   recoverStaleTakeoverLocked,
+  type RecoverStaleTakeoverOptions,
+  type UnstoppedVncIdentity,
   startSessionVnc,
   stopOwnedSessionVnc,
   withSessionVncLock,
 } from "./session.js";
-import type { VncHandle } from "./vnc.js";
+import { VncStartError, type VncHandle } from "./vnc.js";
 
 /**
  * Human takeover orchestration for viewer input or leased writable VNC.
@@ -55,6 +59,8 @@ interface VncTakeoverHandle extends TakeoverHandle {
   vncPid: number;
   vncPort: number;
   vncStartTimeTicks: number;
+  /** True when a read-only VNC server was already recorded before takeover started. */
+  hadReadOnlyVnc?: boolean;
 }
 
 interface ViewerTakeoverHandle extends TakeoverHandle {
@@ -72,6 +78,12 @@ export interface HeldLeaseRef {
   leaseId: string;
 }
 
+/** Lease and optional unrecorded VNC identity handed to watchdog recovery on rollback failure (#369). */
+export interface RollbackFailureRef extends HeldLeaseRef {
+  heartbeatMs: number;
+  unstoppedVnc?: UnstoppedVncIdentity;
+}
+
 export interface StartHumanTakeoverOptions {
   transport?: "x11vnc" | "viewer";
   viewerPid?: number;
@@ -82,10 +94,29 @@ export interface StartHumanTakeoverOptions {
   heartbeatMs?: number;
   drainTimeoutMs?: number;
   /**
+   * Called immediately after the takeover lease is acquired, before `afterLease`
+   * or writable VNC startup, so callers can arm an independent crash-recovery
+   * watchdog across the entire startup window (#369).
+   */
+  onLeaseAcquired?: (lease: HeldLeaseRef & { heartbeatMs: number }) => void;
+  /**
    * Runs after the lease is acquired and before the person gets input. A
    * throw releases the lease and is rethrown.
    */
   afterLease?(lease: HeldLeaseRef): Promise<unknown>;
+  /**
+   * Runs after verified shutdown of a stale lease being reclaimed before
+   * starting this takeover, and before clearing that stale lease (#369).
+   */
+  beforeStaleRelease?: (sessionId: string) => Promise<void>;
+  /**
+   * Runs during startup rollback if VNC setup fails after `afterLease` ran.
+   * When it succeeds, the lease is released; when it throws, the lease stays
+   * on disk and `onRollbackFailed` is called so watchdog recovery can retry (#369).
+   */
+  rollbackAfterLease?: (lease: HeldLeaseRef) => Promise<unknown>;
+  /** Called when rollback cannot cleanly release the lease so the caller can arm watchdog recovery (#369). */
+  onRollbackFailed?: (lease: RollbackFailureRef) => void;
 }
 
 async function requireRunningDesktopSession(
@@ -127,17 +158,19 @@ async function evidenceEnabledForProject(
 export async function recoverStaleHumanLease(
   id: string,
   registryEnv: EnvLike = process.env,
+  opts?: RecoverStaleTakeoverOptions,
 ): Promise<{ recovered: boolean }> {
   return withSessionVncLock(id, registryEnv, async () => {
     const record = await getSession(id, registryEnv);
     if (record === undefined) return { recovered: false };
-    return recoverStaleTakeoverLocked(id, record, registryEnv);
+    return recoverStaleTakeoverLocked(id, record, registryEnv, opts);
   });
 }
 
 async function runAfterLease(
   hook: (lease: HeldLeaseRef) => Promise<unknown>,
   held: HeldLeaseRef & { heartbeatMs: number },
+  opts: StartHumanTakeoverOptions,
   registryEnv: EnvLike,
 ): Promise<void> {
   // The heartbeat starts only after the takeover starts, so renew while the hook runs.
@@ -150,23 +183,30 @@ async function runAfterLease(
     .then(() => undefined, (error: unknown) => ({ error }))
     .finally(() => clearInterval(renewal));
   if (failure === undefined) return;
-  await releaseHumanLease(held.sessionId, held.leaseId, registryEnv).catch(() => {});
+  await rollbackStartedTakeoverLease(held.sessionId, held, opts, registryEnv);
   throw failure.error;
 }
 
-async function renewHeldLease(handle: HeldLeaseRef, registryEnv: EnvLike): Promise<HumanLease> {
+async function renewHeldLease(
+  handle: HeldLeaseRef & { heartbeatMs: number },
+  opts: StartHumanTakeoverOptions,
+  registryEnv: EnvLike,
+): Promise<HumanLease> {
   const renewed = await renewHumanLease(handle.sessionId, handle.leaseId, registryEnv).catch(() => undefined);
   if (renewed !== undefined) return renewed;
-  await releaseHumanLease(handle.sessionId, handle.leaseId, registryEnv).catch(() => {});
+  await rollbackStartedTakeoverLease(handle.sessionId, handle, opts, registryEnv);
   throw new Error(`Human lease ${handle.leaseId} for session ${handle.sessionId} went stale before input could start`);
 }
 
-async function startViewerInput(handle: ViewerTakeoverHandle, afterLease: StartHumanTakeoverOptions["afterLease"],
-  registryEnv: EnvLike): Promise<ViewerTakeoverHandle> {
-  if (afterLease !== undefined) {
-    await runAfterLease(afterLease, handle, registryEnv);
+async function startViewerInput(
+  handle: ViewerTakeoverHandle,
+  opts: StartHumanTakeoverOptions,
+  registryEnv: EnvLike,
+): Promise<ViewerTakeoverHandle> {
+  if (opts.afterLease !== undefined) {
+    await runAfterLease(opts.afterLease, handle, opts, registryEnv);
     // The hook may outlast part of the TTL before the heartbeat starts.
-    handle.expiresAt = (await renewHeldLease(handle, registryEnv)).expiresAt;
+    handle.expiresAt = (await renewHeldLease(handle, opts, registryEnv)).expiresAt;
   }
   await recordTakeoverEvidence(handle.projectDir, handle.sessionId, "takeover_start", { env: registryEnv });
   return handle;
@@ -180,20 +220,27 @@ function viewerHandle(sessionId: string, display: string, projectDir: string, le
   };
 }
 
+function hasLiveReadOnlyVnc(desktop: DesktopSessionInfo): boolean {
+  return (
+    desktop.vncPid !== undefined &&
+    desktop.vncViewOnly === true &&
+    desktop.vncStartTimeTicks !== undefined &&
+    processIdentityMatches({ pid: desktop.vncPid, startTicks: desktop.vncStartTimeTicks })
+  );
+}
+
 /**
  * Acquire human control of a desktop-capable session: acquire the lease
  * (self-healing a stale predecessor once), select viewer or writable VNC
  * input, and record the transition. Throws `HumanLeaseHeldError` if
  * another live human lease already holds the session.
  */
-export function startHumanTakeover(id: string, opts: StartHumanTakeoverOptions & { transport: "viewer" }): Promise<ViewerTakeoverHandle>;
-export function startHumanTakeover(id: string, opts?: StartHumanTakeoverOptions & { transport?: "x11vnc" }): Promise<VncTakeoverHandle>;
-export function startHumanTakeover(id: string, opts: StartHumanTakeoverOptions): Promise<HumanTakeoverHandle>;
-export async function startHumanTakeover(
+async function acquireTakeoverLease(
   id: string,
-  opts: StartHumanTakeoverOptions = {},
-): Promise<HumanTakeoverHandle> {
-  const registryEnv = opts.registryEnv ?? process.env;
+  record: SessionRecord,
+  registryEnv: EnvLike,
+  opts: StartHumanTakeoverOptions,
+): Promise<HumanLease> {
   const leaseOptions = {
     ttlMs: opts.ttlMs,
     heartbeatMs: opts.heartbeatMs,
@@ -202,27 +249,188 @@ export async function startHumanTakeover(
     viewerPid: opts.viewerPid,
     viewerStartTicks: opts.viewerStartTicks,
   };
+  const recoverOpts = opts.beforeStaleRelease === undefined
+    ? undefined
+    : { beforeRelease: opts.beforeStaleRelease };
+  try {
+    return await acquireHumanLease(id, registryEnv, leaseOptions);
+  } catch (error) {
+    if (!(error instanceof StaleHumanLeaseError)) throw error;
+    if (opts.transport === "viewer") await recoverStaleHumanLease(id, registryEnv, recoverOpts);
+    else await recoverStaleTakeoverLocked(id, record, registryEnv, recoverOpts);
+    return acquireHumanLease(id, registryEnv, leaseOptions);
+  }
+}
+
+async function rollbackStartedTakeoverLease(
+  id: string,
+  lease: Pick<HumanLease, "leaseId" | "heartbeatMs">,
+  opts: StartHumanTakeoverOptions,
+  registryEnv: EnvLike,
+): Promise<void> {
+  if (opts.rollbackAfterLease !== undefined) {
+    try {
+      await opts.rollbackAfterLease({ sessionId: id, leaseId: lease.leaseId });
+    } catch {
+      opts.onRollbackFailed?.({ sessionId: id, leaseId: lease.leaseId, heartbeatMs: lease.heartbeatMs });
+      return;
+    }
+  }
+  await releaseHumanLease(id, lease.leaseId, registryEnv).catch(() => {});
+}
+
+async function persistUnstoppedWritableVnc(
+  id: string,
+  lease: Pick<HumanLease, "leaseId" | "heartbeatMs">,
+  vnc: UnstoppedVncIdentity,
+  opts: StartHumanTakeoverOptions,
+  registryEnv: EnvLike,
+  alreadyRecorded: boolean,
+): Promise<void> {
+  const recorded = alreadyRecorded
+    ? true
+    : (await recordHumanLeaseVnc(id, lease.leaseId, vnc, registryEnv).catch(() => undefined)) !== undefined;
+  if (!recorded) {
+    // Only mark vncPending after an unconfirmed partial shutdown whose PID could
+    // not be recorded on disk, so unrelated processes will not clear the lease
+    // before the armed watchdog finishes stopping `unstoppedVnc` (#369).
+    await setHumanLeaseVncPending(id, lease.leaseId, true, registryEnv).catch(() => undefined);
+  }
+  opts.onRollbackFailed?.({
+    sessionId: id,
+    leaseId: lease.leaseId,
+    heartbeatMs: lease.heartbeatMs,
+    ...(recorded ? {} : { unstoppedVnc: vnc }),
+  });
+}
+
+interface WritableVncStartupContext {
+  id: string;
+  desktop: DesktopSessionInfo;
+  lease: HumanLease;
+  opts: StartHumanTakeoverOptions;
+  registryEnv: EnvLike;
+  leaseRecordedVnc: boolean;
+}
+
+async function rollbackPartialVncStart(
+  ctx: WritableVncStartupContext,
+  error: unknown,
+): Promise<void> {
+  const { id, desktop, lease, opts, registryEnv, leaseRecordedVnc } = ctx;
+  if (error instanceof VncStartError && error.partial !== undefined && !error.partial.cleanupConfirmed) {
+    const partial = error.partial;
+    try {
+      await stopOwnedSessionVnc(id, {
+        ...desktop,
+        vncPid: partial.pid,
+        vncStartTimeTicks: partial.startTimeTicks,
+      });
+    } catch {
+      await persistUnstoppedWritableVnc(
+        id,
+        lease,
+        { vncPid: partial.pid, vncStartTimeTicks: partial.startTimeTicks, vncPort: partial.port },
+        opts,
+        registryEnv,
+        leaseRecordedVnc,
+      );
+      return;
+    }
+  }
+  await rollbackStartedTakeoverLease(id, lease, opts, registryEnv);
+}
+
+async function persistStartedWritableVnc(
+  ctx: WritableVncStartupContext,
+  vnc: VncHandle,
+): Promise<void> {
+  const { id, desktop, lease, opts, registryEnv } = ctx;
+  let leaseRecordedVnc = ctx.leaseRecordedVnc;
+  try {
+    // Renew the lease (and confirm the writable VNC identity) BEFORE updating
+    // the session record so a crash in between still lets recovery identify and
+    // stop the takeover's VNC server without mistaking it for `--vnc-control` (#371, #369).
+    const patched = await renewHumanLease(id, lease.leaseId, registryEnv, {
+      vncPid: vnc.pid,
+      vncStartTimeTicks: vnc.startTimeTicks,
+      vncPort: vnc.port,
+    });
+    if (patched === undefined) {
+      throw new Error(
+        `Human lease ${lease.leaseId} for session ${id} went stale before its writable VNC could be recorded`,
+      );
+    }
+    leaseRecordedVnc = true;
+    lease.expiresAt = patched.expiresAt;
+    await updateSession(
+      id,
+      {
+        desktop: {
+          ...desktop,
+          vncPid: vnc.pid,
+          vncStartTimeTicks: vnc.startTimeTicks,
+          vncPort: vnc.port,
+          vncViewOnly: false,
+        },
+      },
+      registryEnv,
+    );
+  } catch (error) {
+    let vncStopped = false;
+    try {
+      await stopOwnedSessionVnc(id, {
+        ...desktop,
+        vncPid: vnc.pid,
+        vncStartTimeTicks: vnc.startTimeTicks,
+      });
+      vncStopped = true;
+    } catch {
+      // Leave lease on disk and arm watchdog recovery when VNC stop is unconfirmed.
+    }
+    if (vncStopped) {
+      await rollbackStartedTakeoverLease(id, lease, opts, registryEnv);
+    } else {
+      await persistUnstoppedWritableVnc(
+        id,
+        lease,
+        { vncPid: vnc.pid, vncStartTimeTicks: vnc.startTimeTicks, vncPort: vnc.port },
+        opts,
+        registryEnv,
+        leaseRecordedVnc,
+      );
+    }
+    throw error;
+  }
+}
+
+export function startHumanTakeover(id: string, opts: StartHumanTakeoverOptions & { transport: "viewer" }): Promise<ViewerTakeoverHandle>;
+export function startHumanTakeover(id: string, opts?: StartHumanTakeoverOptions & { transport?: "x11vnc" }): Promise<VncTakeoverHandle>;
+export function startHumanTakeover(id: string, opts: StartHumanTakeoverOptions): Promise<HumanTakeoverHandle>;
+export async function startHumanTakeover(
+  id: string,
+  opts: StartHumanTakeoverOptions = {},
+): Promise<HumanTakeoverHandle> {
+  const registryEnv = opts.registryEnv ?? process.env;
   const start = async (): Promise<HumanTakeoverHandle> => {
     const { record, desktop } = await requireRunningDesktopSession(id, registryEnv);
-
-    let lease: HumanLease;
-    try {
-      lease = await acquireHumanLease(id, registryEnv, leaseOptions);
-    } catch (error) {
-      if (!(error instanceof StaleHumanLeaseError)) throw error;
-      if (opts.transport === "viewer") await recoverStaleHumanLease(id, registryEnv);
-      else await recoverStaleTakeoverLocked(id, record, registryEnv);
-      lease = await acquireHumanLease(id, registryEnv, leaseOptions);
-    }
+    const lease = await acquireTakeoverLease(id, record, registryEnv, opts);
+    opts.onLeaseAcquired?.({ sessionId: id, leaseId: lease.leaseId, heartbeatMs: lease.heartbeatMs });
 
     if (opts.transport === "viewer") {
-      return startViewerInput(viewerHandle(id, desktop.display, record.projectDir, lease), opts.afterLease, registryEnv);
+      return startViewerInput(viewerHandle(id, desktop.display, record.projectDir, lease), opts, registryEnv);
     }
 
     if (opts.afterLease !== undefined) {
-      await runAfterLease(opts.afterLease, { sessionId: id, leaseId: lease.leaseId, heartbeatMs: lease.heartbeatMs }, registryEnv);
+      await runAfterLease(opts.afterLease, { sessionId: id, leaseId: lease.leaseId, heartbeatMs: lease.heartbeatMs }, opts, registryEnv);
     }
 
+    // Writable VNC always launches behind the pipe-gated helper (`beforeExec`),
+    // so x11vnc cannot start until `vncPid` is durably written to `human.lease.json`.
+    // Leaving `vncPending` unset here ensures a SIGKILL before PID registration
+    // lets the watchdog recover DevTools and clear the lease cleanly (#369).
+    const hadReadOnlyVnc = hasLiveReadOnlyVnc(desktop);
+    let leaseRecordedVnc = false;
     let vnc: VncHandle;
     try {
       if (desktop.vncPid !== undefined && desktop.vncViewOnly === true) {
@@ -234,49 +442,27 @@ export async function startHumanTakeover(
         port: desktop.vncPort,
         env: opts.env,
         viewOnly: false,
+        beforeExec: async (gate) => {
+          const recorded = await recordHumanLeaseVnc(
+            id,
+            lease.leaseId,
+            { vncPid: gate.pid, vncStartTimeTicks: gate.startTimeTicks, vncPort: gate.port },
+            registryEnv,
+          );
+          if (recorded === undefined) {
+            throw new Error(
+              `Human lease ${lease.leaseId} for session ${id} could not record writable VNC before startup`,
+            );
+          }
+          leaseRecordedVnc = true;
+        },
       });
     } catch (error) {
-      await releaseHumanLease(id, lease.leaseId, registryEnv).catch(() => {});
+      await rollbackPartialVncStart({ id, desktop, lease, opts, registryEnv, leaseRecordedVnc }, error);
       throw error;
     }
 
-    try {
-      // Persist the writable VNC identity in the lease BEFORE updating the
-      // session record so a crash in between still lets recovery identify and
-      // stop the takeover's VNC server without mistaking it for `--vnc-control` (#371).
-      const patched = await renewHumanLease(id, lease.leaseId, registryEnv, {
-        vncPid: vnc.pid,
-        vncStartTimeTicks: vnc.startTimeTicks,
-        vncPort: vnc.port,
-      });
-      if (patched === undefined) {
-        throw new Error(
-          `Human lease ${lease.leaseId} for session ${id} went stale before its writable VNC could be recorded`,
-        );
-      }
-      lease.expiresAt = patched.expiresAt;
-      await updateSession(
-        id,
-        {
-          desktop: {
-            ...desktop,
-            vncPid: vnc.pid,
-            vncStartTimeTicks: vnc.startTimeTicks,
-            vncPort: vnc.port,
-            vncViewOnly: false,
-          },
-        },
-        registryEnv,
-      );
-    } catch (error) {
-      await stopOwnedSessionVnc(id, {
-        ...desktop,
-        vncPid: vnc.pid,
-        vncStartTimeTicks: vnc.startTimeTicks,
-      }).catch(() => {});
-      await releaseHumanLease(id, lease.leaseId, registryEnv).catch(() => {});
-      throw error;
-    }
+    await persistStartedWritableVnc({ id, desktop, lease, opts, registryEnv, leaseRecordedVnc }, vnc);
 
     await recordTakeoverEvidence(record.projectDir, id, "takeover_start", {
       env: registryEnv,
@@ -289,6 +475,7 @@ export async function startHumanTakeover(
       vncPid: vnc.pid,
       vncPort: vnc.port,
       vncStartTimeTicks: vnc.startTimeTicks,
+      hadReadOnlyVnc,
       ttlMs: lease.ttlMs,
       heartbeatMs: lease.heartbeatMs,
       expiresAt: lease.expiresAt,
@@ -326,16 +513,35 @@ export interface EndHumanTakeoverOptions {
   env?: EnvLike;
   reason: TakeoverEndReason;
   /**
+   * Whether to restart VNC in read-only mode after stopping writable VNC.
+   * Defaults to `true`. Set to `false` when control started VNC solely for a
+   * failed viewer launch and no read-only server existed before.
+   */
+  restoreReadOnlyVnc?: boolean;
+  /**
    * Runs on every end reason after input stops and before the lease is
    * released, while the lease is still this handle's. A throw still
-   * releases the lease and is rethrown afterwards.
+   * releases the lease and is rethrown afterwards unless
+   * `keepLeaseOnHookFailure` is true.
    */
   beforeRelease?(handle: HumanTakeoverHandle): Promise<unknown>;
+  /**
+   * When true and `beforeRelease` throws, keep the lease on disk instead of
+   * releasing it so the crash-recovery watchdog retries restoration once the
+   * lease expires (#369).
+   */
+  keepLeaseOnHookFailure?: boolean;
 }
+
+export type TakeoverVncState = "stopped" | "read-only";
 
 export interface EndHumanTakeoverResult {
   screenshotPath?: string;
   reason: TakeoverEndReason;
+  /** True when teardown stopped writable VNC without starting a read-only server. */
+  vncStopped?: boolean;
+  /** Actual post-teardown state of the session VNC server. */
+  vncState?: TakeoverVncState;
 }
 
 async function releaseViewerInput(handle: HumanTakeoverHandle, desktop: DesktopSessionInfo | undefined, env?: EnvLike): Promise<void> {
@@ -357,11 +563,139 @@ async function runBeforeRelease(handle: HumanTakeoverHandle, opts: EndHumanTakeo
   }
 }
 
-/** Release the lease, then surface a beforeRelease failure. */
-async function releaseLeaseAfterHook(handle: HumanTakeoverHandle, registryEnv: EnvLike,
-  hookFailure: { error: unknown } | undefined): Promise<void> {
+/** Release the lease (unless retained for watchdog retry), then surface a beforeRelease failure. */
+async function releaseLeaseAfterHook(
+  handle: HumanTakeoverHandle,
+  registryEnv: EnvLike,
+  hookFailure: { error: unknown } | undefined,
+  keepLeaseOnHookFailure: boolean | undefined,
+): Promise<void> {
+  if (hookFailure !== undefined && keepLeaseOnHookFailure === true) {
+    throw hookFailure.error;
+  }
   await releaseHumanLease(handle.sessionId, handle.leaseId, registryEnv).catch(() => {});
   if (hookFailure !== undefined) throw hookFailure.error;
+}
+
+async function stopWritableVncOnly(
+  handle: Extract<HumanTakeoverHandle, { transport?: "x11vnc" }>,
+  desktop: DesktopSessionInfo,
+  registryEnv: EnvLike,
+): Promise<{ vncStopped: boolean; vncState: TakeoverVncState }> {
+  // Let a stop failure propagate before the lease is released so recovery stays
+  // active until the writable VNC process is confirmed gone (#369).
+  await stopOwnedSessionVnc(handle.sessionId, desktop);
+  const nextDesktop: DesktopSessionInfo = { ...desktop };
+  delete nextDesktop.vncPid;
+  delete nextDesktop.vncPort;
+  delete nextDesktop.vncStartTimeTicks;
+  delete nextDesktop.vncViewOnly;
+  await updateSession(handle.sessionId, { desktop: nextDesktop }, registryEnv).catch(() => {});
+  return { vncStopped: true, vncState: "stopped" };
+}
+
+async function restoreOrStopTakeoverVnc(
+  handle: Extract<HumanTakeoverHandle, { transport?: "x11vnc" }>,
+  desktop: DesktopSessionInfo,
+  opts: EndHumanTakeoverOptions,
+  registryEnv: EnvLike,
+): Promise<{ vncStopped?: boolean; vncState: TakeoverVncState }> {
+  if (opts.restoreReadOnlyVnc === false) {
+    return stopWritableVncOnly(handle, desktop, registryEnv);
+  }
+  await stopOwnedSessionVnc(handle.sessionId, desktop);
+  let readOnly: VncHandle | undefined;
+  try {
+    readOnly = await startSessionVnc(handle.sessionId, registryEnv, {
+      humanLeaseId: handle.leaseId,
+      display: handle.display,
+      port: handle.vncPort,
+      env: opts.env,
+      viewOnly: true,
+    });
+    // Persist the replacement identity in the lease without extending its TTL
+    // before updating the session registry, so recovery can still locate it
+    // even if timeout teardown ran after the lease expired (#369).
+    const recorded = await recordHumanLeaseVnc(
+      handle.sessionId,
+      handle.leaseId,
+      {
+        vncPid: readOnly.pid,
+        vncStartTimeTicks: readOnly.startTimeTicks,
+        vncPort: readOnly.port,
+      },
+      registryEnv,
+    );
+    if (recorded === undefined) {
+      throw new Error("Could not persist replacement VNC identity in human lease");
+    }
+    await updateSession(
+      handle.sessionId,
+      {
+        desktop: {
+          ...desktop,
+          vncPid: readOnly.pid,
+          vncStartTimeTicks: readOnly.startTimeTicks,
+          vncPort: readOnly.port,
+          vncViewOnly: true,
+        },
+      },
+      registryEnv,
+    );
+    return { vncState: "read-only" };
+  } catch (error) {
+    if (readOnly !== undefined) {
+      // Surface a stop error if the newly started replacement could neither be
+      // recorded nor stopped, so the lease/watchdog stay active for recovery (#369).
+      await stopOwnedSessionVnc(handle.sessionId, {
+        ...desktop,
+        vncPid: readOnly.pid,
+        vncStartTimeTicks: readOnly.startTimeTicks,
+      });
+    } else if (
+      error instanceof VncStartError &&
+      error.partial !== undefined &&
+      !error.partial.cleanupConfirmed
+    ) {
+      // Failed read-only startup left an unconfirmed x11vnc process; record its
+      // identity for recovery and keep the lease/watchdog active (#369).
+      const recorded = await recordHumanLeaseVnc(
+        handle.sessionId,
+        handle.leaseId,
+        {
+          vncPid: error.partial.pid,
+          vncStartTimeTicks: error.partial.startTimeTicks,
+          vncPort: error.partial.port,
+        },
+        registryEnv,
+      ).catch(() => undefined);
+      if (recorded === undefined) {
+        await stopOwnedSessionVnc(handle.sessionId, {
+          ...desktop,
+          vncPid: error.partial.pid,
+          vncStartTimeTicks: error.partial.startTimeTicks,
+        }).catch(() => {});
+        throw new Error(
+          `Failed to record or confirm cleanup of partial VNC process (pid ${error.partial.pid}): ${error.message}`,
+          { cause: error },
+        );
+      }
+      throw error;
+    }
+    await updateSession(
+      handle.sessionId,
+      {
+        desktop: {
+          ...desktop,
+          vncPid: undefined,
+          vncStartTimeTicks: undefined,
+          vncViewOnly: undefined,
+        },
+      },
+      registryEnv,
+    ).catch(() => {});
+    return { vncState: "stopped" };
+  }
 }
 
 /**
@@ -379,48 +713,14 @@ export async function endHumanTakeover(
   const end = async (): Promise<EndHumanTakeoverResult> => {
     const record = await getSession(handle.sessionId, registryEnv);
     const desktop = record?.desktop;
+    let vncOutcome: { vncStopped?: boolean; vncState: TakeoverVncState } | undefined;
 
     if (handle.transport === "viewer") {
       const lease = await readHumanLease(handle.sessionId, registryEnv);
       if (lease?.leaseId !== handle.leaseId) return { reason: opts.reason };
       await releaseViewerInput(handle, desktop, opts.env);
     } else if (desktop !== undefined && desktop.vncPid === handle.vncPid) {
-      await stopOwnedSessionVnc(handle.sessionId, desktop).catch(() => {});
-      try {
-        const readOnly = await startSessionVnc(handle.sessionId, registryEnv, {
-          humanLeaseId: handle.leaseId,
-          display: handle.display,
-          port: handle.vncPort,
-          env: opts.env,
-          viewOnly: true,
-        });
-        await updateSession(
-          handle.sessionId,
-          {
-            desktop: {
-              ...desktop,
-              vncPid: readOnly.pid,
-              vncStartTimeTicks: readOnly.startTimeTicks,
-              vncPort: readOnly.port,
-              vncViewOnly: true,
-            },
-          },
-          registryEnv,
-        );
-      } catch {
-        await updateSession(
-          handle.sessionId,
-          {
-            desktop: {
-              ...desktop,
-              vncPid: undefined,
-              vncStartTimeTicks: undefined,
-              vncViewOnly: undefined,
-            },
-          },
-          registryEnv,
-        ).catch(() => {});
-      }
+      vncOutcome = await restoreOrStopTakeoverVnc(handle, desktop, opts, registryEnv);
     }
 
     const hookFailure = await runBeforeRelease(handle, opts, registryEnv);
@@ -470,9 +770,13 @@ export async function endHumanTakeover(
       }
     }
 
-    await releaseLeaseAfterHook(handle, registryEnv, hookFailure);
+    await releaseLeaseAfterHook(handle, registryEnv, hookFailure, opts.keepLeaseOnHookFailure);
 
-    return { screenshotPath, reason: opts.reason };
+    return {
+      screenshotPath,
+      reason: opts.reason,
+      ...vncOutcome,
+    };
   };
   // Viewer cleanup changes no VNC state. Teardown may hold the session lock
   // while waiting for this host to stop, so native cleanup must not retake it.

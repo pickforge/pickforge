@@ -315,6 +315,8 @@ export interface StartDaemonOptions {
   cwd?: string;
   env?: Record<string, string | undefined>;
   cleanEnv?: boolean;
+  /** Open a writable stdin pipe to the detached child instead of `"ignore"` (#369). */
+  stdinPipe?: boolean;
 }
 
 export interface DaemonHandle {
@@ -355,7 +357,7 @@ export async function startDaemon(
       env: resolveEnv(opts),
       shell: false,
       detached: true,
-      stdio: ["ignore", fd, fd],
+      stdio: [opts.stdinPipe === true ? "pipe" : "ignore", fd, fd],
     });
   } catch (error) {
     fs.closeSync(fd);

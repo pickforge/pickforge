@@ -44,6 +44,17 @@ function copySupervisorScript(): void {
   );
 }
 
+/**
+ * Ship the pipe-gated writable VNC launcher next to the bundled entry (#369).
+ * `resolveVncGateScript()` finds it as `dist/vnc-gate-main.js`.
+ */
+function copyVncGateScript(): void {
+  fs.copyFileSync(
+    path.join(packageDir, "..", "desktop-linux", "src", "vnc-gate-main.js"),
+    path.join(packageDir, "dist", "vnc-gate-main.js"),
+  );
+}
+
 export default defineConfig({
   entry: ["src/pickforge-lab.ts", "src/pickforge-mcp.ts"],
   format: ["esm"],
@@ -54,5 +65,6 @@ export default defineConfig({
   onSuccess: async () => {
     copyViewerAssets();
     copySupervisorScript();
+    copyVncGateScript();
   },
 });
