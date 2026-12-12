@@ -201,6 +201,7 @@ export {
   VIEWER_LAUNCH_ID_PATTERN,
   ViewerVncUnavailableError,
   connectSessionVncReadOnly,
+  hasLiveBrowserViewerLaunch,
   prepareViewerLaunch,
   readViewerLaunchRecord,
   removeViewerLaunch,

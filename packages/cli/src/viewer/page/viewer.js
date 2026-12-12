@@ -62,6 +62,7 @@ const state = {
   status: "connecting",
   mode: "thumbnail",
   hidden: false,
+  pageHidden: document.visibilityState === "hidden",
   connGen: 0,
   windowInFlight: false,
   windowDesiredMode: undefined,
@@ -193,11 +194,16 @@ function setStatus(status) {
   element("status-text").textContent = STATUS_TEXT[status];
 }
 
+function streamPaused() {
+  return state.hidden || state.pageHidden;
+}
+
 function stopConnection() {
   state.connGen += 1;
   clearTimeout(state.retryTimer);
   state.retryTimer = undefined;
   const rfb = state.rfb;
+  const socket = state.socket;
   state.rfb = null;
   state.socket = null;
   if (rfb !== null) {
@@ -205,6 +211,13 @@ function stopConnection() {
       rfb.disconnect();
     } catch {
       // Already disconnected.
+    }
+  }
+  if (socket !== null && (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN)) {
+    try {
+      socket.close(1000);
+    } catch {
+      // Already closing or closed.
     }
   }
 }
@@ -217,7 +230,7 @@ function finish(status) {
 }
 
 function scheduleRetry(delayMs, status) {
-  if (state.hidden || FINAL_STATES.has(state.status)) return;
+  if (streamPaused() || FINAL_STATES.has(state.status)) return;
   setStatus(status);
   clearTimeout(state.retryTimer);
   state.retryTimer = setTimeout(connect, delayMs);
@@ -233,7 +246,7 @@ function onSocketClose(socket, code) {
   if (state.socket !== socket) return;
   state.rfb = null;
   state.socket = null;
-  if (state.hidden || FINAL_STATES.has(state.status)) return;
+  if (streamPaused() || FINAL_STATES.has(state.status)) return;
   if (code === CLOSE_CODES.sessionEnded) {
     finish("ended");
   } else if (code === CLOSE_CODES.shuttingDown) {
@@ -256,7 +269,7 @@ function retryWithBackoff() {
  * restarted bridge has a new token and a new port, so ask before retrying.
  */
 async function probeThenRetry() {
-  if (state.hidden || FINAL_STATES.has(state.status)) return;
+  if (streamPaused() || FINAL_STATES.has(state.status)) return;
   const gen = state.connGen;
   setStatus(state.connectedOnce ? "reconnecting" : "connecting");
   let response;
@@ -269,7 +282,7 @@ async function probeThenRetry() {
   } catch {
     response = null;
   }
-  if (gen !== state.connGen || state.hidden || FINAL_STATES.has(state.status)) return;
+  if (gen !== state.connGen || streamPaused() || FINAL_STATES.has(state.status)) return;
   if (response === null) {
     state.probeFailures += 1;
     if (state.probeFailures >= MAX_PROBE_FAILURES) {
@@ -320,7 +333,7 @@ function configure(rfb) {
 
 function connect() {
   state.retryTimer = undefined;
-  if (state.hidden || FINAL_STATES.has(state.status)) return;
+  if (streamPaused() || FINAL_STATES.has(state.status)) return;
   if (state.socket !== null || state.rfb !== null) stopConnection();
   state.connGen += 1;
   const url = `ws://${location.host}/websockify?token=${encodeURIComponent(state.token)}`;
@@ -408,8 +421,31 @@ function setHidden(hidden) {
   delete document.body.dataset.hidden;
   element("restore").hidden = true;
   void requestWindow("thumbnail");
-  if (!FINAL_STATES.has(state.status) && state.token !== "") {
-    setStatus("connecting");
+  if (!streamPaused() && !FINAL_STATES.has(state.status) && state.token !== "") {
+    state.attempts = 0;
+    setStatus(state.connectedOnce ? "reconnecting" : "connecting");
+    connect();
+  }
+}
+
+/**
+ * Pause VNC streaming while the browser window is hidden (for example on a
+ * Hyprland special workspace or minimized) and reconnect immediately once it
+ * becomes visible again (#227). The title poll stays active when the page is
+ * not frozen, and the bridge also checks for live browser viewer launches so a
+ * frozen hidden page can reconnect when shown again.
+ */
+function onVisibilityChange() {
+  const hidden = document.visibilityState === "hidden";
+  if (state.pageHidden === hidden) return;
+  state.pageHidden = hidden;
+  if (hidden) {
+    stopConnection();
+    return;
+  }
+  if (!streamPaused() && !FINAL_STATES.has(state.status) && state.token !== "") {
+    state.attempts = 0;
+    setStatus(state.connectedOnce ? "reconnecting" : "connecting");
     connect();
   }
 }
@@ -460,6 +496,8 @@ function start() {
     shield.addEventListener(type, onShieldEvent, { capture: true, passive: false });
   }
   document.addEventListener("keydown", onKeyDown);
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  window.addEventListener("pagehide", stopConnection);
   element("collapse").addEventListener("click", () => setMode("thumbnail", true));
   element("hide").addEventListener("click", (event) => {
     event.stopPropagation();
@@ -474,7 +512,7 @@ function start() {
   setMode(restored, restored === "expanded");
   if (restored === "thumbnail" && readStored("hidden") === "1") {
     setHidden(true);
-  } else {
+  } else if (!streamPaused()) {
     setStatus("connecting");
     connect();
   }

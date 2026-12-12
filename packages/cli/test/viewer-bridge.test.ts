@@ -365,6 +365,75 @@ describe("bridge supervision", () => {
       expect(await closedPort(bridge.port)).toBe(true),
     );
   });
+  it("stays alive past idle time while a recorded browser viewer process is running, then closes when it exits", async () => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const bridge = await start({ idleMs: 80 });
+    const prepared = await desktop.prepareViewerLaunch(sessionId, registryEnv);
+    const child = spawn(
+      process.execPath,
+      ["-e", "setInterval(() => {}, 1000)"],
+      { stdio: "ignore" },
+    );
+    await once(child, "spawn");
+    const identity = readProcessIdentity(child.pid!)!;
+    owned.push(identity);
+    try {
+      await desktop.writeViewerLaunchRecord(
+        {
+          kind: "browser",
+          launchId: prepared.launchId,
+          sessionId,
+          createdAt: new Date(now).toISOString(),
+          browser: { kind: "chromium", binary: process.execPath },
+          profileDir: prepared.profileDir,
+          pid: identity.pid,
+          startTicks: identity.startTicks,
+          thumbnail: { width: 384, height: 240 },
+          expanded: { width: 1280, height: 800 },
+        },
+        registryEnv,
+      );
+      now += 200;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(await closedPort(bridge.port)).toBe(false);
+    } finally {
+      child.kill("SIGKILL");
+      await once(child, "exit").catch(() => undefined);
+    }
+    await vi.waitFor(async () =>
+      expect(await closedPort(bridge.port)).toBe(true),
+    );
+  });
+  it("rechecks idleness after the async launch scan when fresh activity arrives mid-scan", async () => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    let resolveScan!: (value: boolean) => void;
+    let scanStarted!: () => void;
+    const scanReady = new Promise<void>((resolve) => {
+      scanStarted = resolve;
+    });
+    const scanSpy = vi
+      .spyOn(desktop, "hasLiveBrowserViewerLaunch")
+      .mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveScan = resolve;
+            scanStarted();
+          }),
+      );
+    const bridge = await start({ idleMs: 80 });
+    now += 100;
+    await scanReady;
+    const response = await fetch(`http://127.0.0.1:${bridge.port}/api/status`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(response.status).toBe(204);
+    resolveScan(false);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(scanSpy).toHaveBeenCalledTimes(1);
+    expect(await closedPort(bridge.port)).toBe(false);
+  });
   it.each(["SIGTERM", "SIGINT"] as const)(
     "closes on %s without changing the host session",
     async (signal) => {
