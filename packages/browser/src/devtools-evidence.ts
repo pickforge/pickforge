@@ -414,6 +414,7 @@ function skipJsonString(
     if (budget.remaining < 0) return -1;
     const ch = text[i]!;
     if (ch === "\\") {
+      if (i + 1 >= text.length || text.charCodeAt(i + 1) < 0x20) return -1;
       i += 2;
       continue;
     }
