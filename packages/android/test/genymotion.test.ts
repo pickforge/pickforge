@@ -2,14 +2,24 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
-import { getSession, isPidAlive, type EnvLike } from "@pickforge/lab-core";
+import {
+  getSession,
+  isPidAlive,
+  readProcessStartTicks,
+  REAPER_CLEANUP_PENDING_META_KEY,
+  type EnvLike,
+} from "@pickforge/lab-core";
 import {
   ANDROID_BACKEND_META_KEY,
   createAndroidSession,
   destroyAndroidSession,
+  findGenymotionPlayer,
   findGenymotionPlayerPid,
+  genymotionReservationPath,
+  GenymotionStartError,
   parseAndroidBackend,
   parseGmtoolList,
+  reserveGenymotionDevice,
   resolveGmtool,
   selectAndroidBackend,
   startGenymotionDevice,
@@ -80,6 +90,7 @@ case "$1 $2" in
     echo "Started $3 api_key=start-secret-456"
     ;;
   "admin stop")
+    if [ "$FAKE_GM_STOP" = fail ]; then echo "stop failed" >&2; exit 3; fi
     [ -f "$state/player.pid" ] && kill "$(cat "$state/player.pid")" 2> /dev/null
     rewrite "$3" Off 0.0.0.0
     ;;
@@ -127,6 +138,7 @@ function makeFixture(
     FAKE_GM_STATE: state,
     FAKE_GM_SERIAL: "127.0.0.1:6555",
     FAKE_PLAYER: PLAYER,
+    BRONTES_GENYMOTION_PLAYER_BIN: PLAYER,
     ...extra,
   };
   const calls = (): string[][] => {
@@ -277,6 +289,51 @@ describe("selectAndroidBackend", () => {
   });
 });
 
+describe("Genymotion device reservation", () => {
+  it("lets one live process hold a device and breaks a dead owner's lock", () => {
+    const stateEnv: EnvLike = { PICKFORGE_HOME: path.join(tmpRoot, "home-reserve") };
+    const first = reserveGenymotionDevice("Alpha", stateEnv);
+    expect(first).toBeDefined();
+    expect(reserveGenymotionDevice("Alpha", stateEnv)).toBeUndefined();
+    first?.release();
+    const second = reserveGenymotionDevice("Alpha", stateEnv);
+    expect(second).toBeDefined();
+    second?.release();
+    second?.release();
+
+    const lockPath = genymotionReservationPath("Alpha", stateEnv);
+    const deadToken = "dead-owner";
+    const dead = JSON.stringify({ pid: 2 ** 22 + 1, token: deadToken });
+    fs.writeFileSync(`${lockPath}.${deadToken}`, dead);
+    fs.writeFileSync(lockPath, dead);
+    const third = reserveGenymotionDevice("Alpha", stateEnv);
+    expect(third).toBeDefined();
+    third?.release();
+    expect(fs.readdirSync(path.dirname(lockPath))).toEqual([]);
+  });
+
+  it("concurrent selections reserve different devices", async () => {
+    const fixture = makeFixture(["Alpha|u-a|Off|0.0.0.0", "Beta|u-b|Off|0.0.0.0"]);
+    const reservationEnv: EnvLike = { PICKFORGE_HOME: path.join(fixture.state, "home") };
+    const choices = await Promise.all([
+      selectAndroidBackend({ env: fixture.env, reservationEnv }),
+      selectAndroidBackend({ env: fixture.env, reservationEnv }),
+      selectAndroidBackend({ env: fixture.env, reservationEnv }),
+    ]);
+    const names = choices.map((choice) => (choice.backend === "genymotion" ? choice.deviceName : "avd"));
+    expect(names.sort()).toEqual(["Alpha", "Beta", "avd"]);
+    expect(choices.find((choice) => choice.backend === "avd")?.reason).toMatch(
+      /every stopped Genymotion device is reserved/,
+    );
+    await expect(
+      selectAndroidBackend({ env: fixture.env, reservationEnv, backend: "genymotion", genymotionDevice: "Alpha" }),
+    ).rejects.toThrow(/"Alpha" is reserved by another session/);
+    for (const choice of choices) {
+      if (choice.backend === "genymotion") choice.reservation?.release();
+    }
+  });
+});
+
 describe("Genymotion device lifecycle", () => {
   it("passes a hostile device name to gmtool as one argv entry", async () => {
     const name = "Pixel $(touch pwned); rm -rf x";
@@ -301,6 +358,8 @@ describe("Genymotion device lifecycle", () => {
       deviceName: name,
       serial: handle.serial,
       pid: handle.pid,
+      startTicks: handle.startTicks,
+      uuid: handle.uuid,
       env: fixture.env,
       sdk: fixture.sdk,
       timeoutMs: 5_000,
@@ -350,20 +409,83 @@ describe("Genymotion device lifecycle", () => {
     expect(fixture.calls()).toContainEqual(["admin", "stop", "Alpha"]);
   });
 
-  it("finds the player by name or uuid in a proc tree", () => {
+  it("finds the player by name or uuid in a proc tree, and only the Genymotion player", () => {
     const procRoot = path.join(tmpRoot, "proc");
-    const write = (pid: string, argv: string[]): void => {
+    const write = (pid: string, exe: string, argv: string[]): void => {
       fs.mkdirSync(path.join(procRoot, pid), { recursive: true });
       fs.writeFileSync(path.join(procRoot, pid, "cmdline"), `${argv.join("\0")}\0`);
+      fs.symlinkSync(exe, path.join(procRoot, pid, "exe"));
+      fs.writeFileSync(path.join(procRoot, pid, "stat"), `${pid} (x) S ${"1 ".repeat(18)}${Number(pid) * 100} 0 0\n`);
     };
-    write("10", ["/usr/bin/other", "--vm-name", "nope"]);
-    write("42", ["/opt/genymotion/player", "--vm-name", "u-1"]);
-    write("43", ["/opt/genymotion/player", "--vm-name=Alpha"]);
+    const matcher = { gmtool: "/opt/genymotion/gmtool", env: {} };
+    write("9", "/usr/bin/other", ["/usr/bin/other", "--vm-name", "u-1"]);
+    write("10", "/home/x/player", ["/opt/genymotion/player", "--vm-name", "u-1"]);
+    write("42", "/opt/genymotion/player", ["/opt/genymotion/player", "--vm-name", "u-1"]);
+    write("43", "/opt/genymotion/player", ["/opt/genymotion/player", "--vm-name=Alpha"]);
     fs.mkdirSync(path.join(procRoot, "self"), { recursive: true });
-    expect(findGenymotionPlayerPid({ name: "Beta", uuid: "u-1" }, procRoot)).toBe(42);
-    expect(findGenymotionPlayerPid({ name: "Alpha" }, procRoot)).toBe(43);
-    expect(findGenymotionPlayerPid({ name: "Gamma" }, procRoot)).toBeUndefined();
-    expect(findGenymotionPlayerPid({ name: "Gamma" }, path.join(tmpRoot, "missing"))).toBeUndefined();
+    expect(findGenymotionPlayer({ name: "Beta", uuid: "u-1" }, procRoot, matcher)).toEqual({ pid: 42, startTicks: 4200 });
+    expect(findGenymotionPlayerPid({ name: "Alpha" }, procRoot, matcher)).toBe(43);
+    expect(findGenymotionPlayerPid({ name: "Gamma" }, procRoot, matcher)).toBeUndefined();
+    expect(findGenymotionPlayerPid({ name: "Gamma" }, path.join(tmpRoot, "missing"), matcher)).toBeUndefined();
+  });
+
+  it("does not start a device after cancellation or once it is no longer stopped", async () => {
+    const fixture = makeFixture(["Alpha|u-a|Off|0.0.0.0", "Busy|u-b|On|127.0.0.1:6000"]);
+    const logPath = path.join(fixture.state, "genymotion.log");
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      startGenymotionDevice({ deviceName: "Alpha", env: fixture.env, logPath, signal: controller.signal }),
+    ).rejects.toThrow(/Cancelled before starting/);
+    await expect(
+      startGenymotionDevice({ deviceName: "Busy", env: fixture.env, logPath }),
+    ).rejects.toThrow(/no longer stopped/);
+    expect(fixture.calls().filter((call) => call[1] !== "list")).toEqual([]);
+  });
+
+  it("keeps ownership on the error when start inspection and rollback both fail", async () => {
+    const fixture = makeFixture(["Alpha|u-a|Off|0.0.0.0"], { FAKE_GM_START: "noplayer", FAKE_GM_STOP: "fail" });
+    const error = await startGenymotionDevice({
+      deviceName: "Alpha",
+      env: fixture.env,
+      sdk: fixture.sdk,
+      logPath: path.join(fixture.state, "genymotion.log"),
+      procRoot: path.join(fixture.state, "empty-proc"),
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(GenymotionStartError);
+    expect((error as GenymotionStartError).ownership).toEqual({
+      deviceName: "Alpha",
+      serial: "127.0.0.1:6555",
+      uuid: "u-a",
+    });
+  });
+
+  it("does not stop a device whose recorded player is dead or was replaced", async () => {
+    const fixture = makeFixture(["Alpha|u-a|Off|0.0.0.0"]);
+    const handle = await startGenymotionDevice({
+      deviceName: "Alpha",
+      env: fixture.env,
+      sdk: fixture.sdk,
+      logPath: path.join(fixture.state, "genymotion.log"),
+    });
+    trackPlayer(fixture.state);
+    expect(handle.startTicks).toBe(readProcessStartTicks(handle.pid));
+    const base = { deviceName: "Alpha", uuid: handle.uuid, serial: handle.serial, env: fixture.env, sdk: fixture.sdk, timeoutMs: 2_000 };
+
+    // A different start instance under the same pid is not ours.
+    expect(await stopGenymotionDevice({ ...base, pid: handle.pid, startTicks: (handle.startTicks ?? 0) + 1 })).toBe(true);
+    // A live process that is not the player for this device is not ours.
+    expect(await stopGenymotionDevice({ ...base, pid: process.pid })).toBe(true);
+    expect(isPidAlive(handle.pid)).toBe(true);
+    expect(fixture.calls()).not.toContainEqual(["admin", "stop", "Alpha"]);
+    expect(fs.existsSync(path.join(fixture.state, "adb-calls")) &&
+      fs.readFileSync(path.join(fixture.state, "adb-calls"), "utf8").includes("disconnect")).toBe(false);
+
+    // The recorded player died; the device now runs elsewhere and stays up.
+    process.kill(handle.pid, "SIGKILL");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await stopGenymotionDevice({ ...base, pid: handle.pid, startTicks: handle.startTicks })).toBe(true);
+    expect(fixture.calls()).not.toContainEqual(["admin", "stop", "Alpha"]);
   });
 });
 
@@ -397,11 +519,38 @@ describe("createAndroidSession with the Genymotion backend", () => {
     expect(record?.status).toBe("running");
     expect(record?.meta?.[ANDROID_BACKEND_META_KEY]).toBe("genymotion");
     expect(record?.android?.emulatorPid).toBe(handle.emulatorPid);
+    expect(record?.android?.emulatorStartTimeTicks).toBe(readProcessStartTicks(handle.emulatorPid));
+    expect(fs.existsSync(genymotionReservationPath("Alpha", registryEnv))).toBe(false);
 
     await destroyAndroidSession(handle.id, registryEnv, { env: fixture.env, sdk: fixture.sdk, timeoutMs: 5_000 });
     expect(isPidAlive(handle.emulatorPid)).toBe(false);
     expect(fixture.calls()).toContainEqual(["admin", "stop", "Alpha"]);
     expect(await getSession(handle.id, registryEnv)).toBeUndefined();
+  });
+
+  it("keeps a pending cleanup record when start and rollback fail, then stops by name", async () => {
+    const fixture = makeFixture(["Alpha|u-a|Off|0.0.0.0"], { FAKE_GM_START: "noplayer", FAKE_GM_STOP: "fail" });
+    const registryEnv: EnvLike = { ...process.env, PICKFORGE_HOME: path.join(fixture.state, "home") };
+    const projectDir = path.join(fixture.state, "project");
+    fs.mkdirSync(projectDir, { recursive: true });
+    const env = { ...fixture.env, BRONTES_GENYMOTION_PLAYER_BIN: path.join(fixture.state, "no-player") };
+    await expect(
+      createAndroidSession({ projectDir, registryEnv, env, sdk: fixture.sdk }),
+    ).rejects.toThrow(/Could not find the Genymotion player process/);
+    const sessionsDir = path.join(fixture.state, "home", "sessions");
+    const id = fs.readdirSync(sessionsDir).find((file) => file.endsWith(".json"))?.replace(/\.json$/, "") ?? "";
+    const record = await getSession(id, registryEnv);
+    expect(record?.status).toBe("error");
+    expect(record?.meta?.[REAPER_CLEANUP_PENDING_META_KEY]).toBe(true);
+    expect(record?.android).toMatchObject({ avdName: "Alpha", serial: "127.0.0.1:6555", consolePort: 6555 });
+    expect(fs.existsSync(genymotionReservationPath("Alpha", registryEnv))).toBe(false);
+
+    const stopCalls = (): number =>
+      fixture.calls().filter((call) => call.join(" ") === "admin stop Alpha").length;
+    const before = stopCalls();
+    await destroyAndroidSession(id, registryEnv, { env: { ...env, FAKE_GM_STOP: "" }, sdk: fixture.sdk, timeoutMs: 2_000 });
+    expect(stopCalls()).toBe(before + 1);
+    expect(await getSession(id, registryEnv)).toBeUndefined();
   });
 
   it("fails an explicit genymotion request without creating a session", async () => {

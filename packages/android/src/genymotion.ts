@@ -1,9 +1,14 @@
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  identityIsAlive,
   isExecutableFile,
   isPidAlive,
+  parseProcStat,
+  pickforgeHome,
   readPickforgeEnv,
+  readProcessStartTicks,
   redactSecrets,
   runCommand,
   stopPid,
@@ -75,21 +80,55 @@ export interface GenymotionHandle {
   serial: string;
   /** The Genymotion player process that runs the device. */
   pid: number;
+  /** The player's `/proc/<pid>/stat` start time, to detect PID reuse. */
+  startTicks?: number;
   uuid?: string;
 }
 
 export interface StopGenymotionOptions extends GenymotionToolOptions {
   deviceName?: string;
   serial?: string;
+  /**
+   * The player this session started. When set, the device is stopped only
+   * while this exact player still runs it.
+   */
   pid?: number;
+  startTicks?: number;
+  uuid?: string;
   sdk?: string | null;
   timeoutMs?: number;
+  /** Test seam: the /proc directory for player identity checks. */
+  procRoot?: string;
 }
 
 export class GenymotionError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "GenymotionError";
+  }
+}
+
+/** What a failed start still owns after its rollback also failed. */
+export interface GenymotionPartialOwnership {
+  deviceName: string;
+  serial?: string;
+  pid?: number;
+  startTicks?: number;
+  uuid?: string;
+}
+
+/**
+ * A start failure. `ownership` is set when this process started the device
+ * and could not stop it again, so a later cleanup must finish the stop.
+ */
+export class GenymotionStartError extends GenymotionError {
+  readonly ownership?: GenymotionPartialOwnership;
+
+  constructor(cause: unknown, ownership?: GenymotionPartialOwnership) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.name = "GenymotionStartError";
+    this.cause = cause;
+    if (ownership !== undefined) this.ownership = ownership;
   }
 }
 
@@ -269,6 +308,24 @@ function readCmdline(procRoot: string, pid: string): string[] {
   }
 }
 
+function readExe(procRoot: string, pid: string): string | undefined {
+  try {
+    return fs.readlinkSync(path.join(procRoot, pid, "exe")).replace(/ \(deleted\)$/, "");
+  } catch {
+    return undefined;
+  }
+}
+
+function readStartTicks(procRoot: string, pid: string): number | undefined {
+  if (procRoot === "/proc") return readProcessStartTicks(Number(pid));
+  try {
+    const stat = parseProcStat(fs.readFileSync(path.join(procRoot, pid, "stat"), "utf8"));
+    return stat === undefined || stat.state === "Z" ? undefined : stat.startTicks;
+  } catch {
+    return undefined;
+  }
+}
+
 function vmNameAt(argv: readonly string[], index: number): string | undefined {
   const arg = argv[index];
   if (arg === "--vm-name") return argv[index + 1];
@@ -279,15 +336,56 @@ function namesVm(argv: readonly string[], keys: ReadonlySet<string>): boolean {
   return argv.some((_, index) => keys.has(vmNameAt(argv, index) ?? ""));
 }
 
+function realDir(file: string): string {
+  try {
+    return path.dirname(fs.realpathSync(file));
+  } catch {
+    return path.dirname(path.resolve(file));
+  }
+}
+
+/**
+ * Which executables count as the Genymotion player. By default it is the
+ * `player` binary next to gmtool. BRONTES_GENYMOTION_PLAYER_BIN names a custom
+ * player, such as a script, for unusual installs and tests.
+ */
+export interface GenymotionPlayerMatcher {
+  gmtool?: string | null;
+  env?: EnvLike;
+}
+
+function isPlayerProcess(exe: string | undefined, argv: readonly string[], matcher: GenymotionPlayerMatcher): boolean {
+  const configured = readPickforgeEnv(matcher.env ?? process.env, "GENYMOTION_PLAYER_BIN");
+  if (configured !== undefined && configured !== "") {
+    const player = path.resolve(configured);
+    return exe === player || (exe !== undefined && argv[1] === player);
+  }
+  if (exe === undefined || path.basename(exe) !== "player") return false;
+  const gmtool = matcher.gmtool ?? resolveGmtool(matcher.env ?? process.env);
+  return gmtool === null || path.dirname(exe) === realDir(gmtool);
+}
+
+function deviceKeys(device: Pick<GenymotionDevice, "name" | "uuid">): Set<string> {
+  return new Set([device.name, ...(device.uuid === undefined ? [] : [device.uuid])]);
+}
+
+export interface GenymotionPlayerProcess {
+  pid: number;
+  startTicks?: number;
+}
+
 /**
  * Finds the Genymotion player process (`player --vm-name <name|uuid>`). The
- * session records its pid so liveness checks and the reaper can track it.
+ * executable must be the Genymotion player, so an unrelated process with a
+ * `--vm-name` argument never matches. The session records the pid and start
+ * time so liveness checks and teardown can detect PID reuse.
  */
-export function findGenymotionPlayerPid(
+export function findGenymotionPlayer(
   device: Pick<GenymotionDevice, "name" | "uuid">,
   procRoot = "/proc",
-): number | undefined {
-  const keys = new Set([device.name, ...(device.uuid === undefined ? [] : [device.uuid])]);
+  matcher: GenymotionPlayerMatcher = {},
+): GenymotionPlayerProcess | undefined {
+  const keys = deviceKeys(device);
   let entries: string[];
   try {
     entries = fs.readdirSync(procRoot);
@@ -297,8 +395,144 @@ export function findGenymotionPlayerPid(
   const pids = entries
     .filter((entry) => /^\d+$/.test(entry) && Number(entry) !== process.pid)
     .sort((a, b) => Number(a) - Number(b));
-  const match = pids.find((pid) => namesVm(readCmdline(procRoot, pid), keys));
-  return match === undefined ? undefined : Number(match);
+  for (const pid of pids) {
+    const argv = readCmdline(procRoot, pid);
+    if (!namesVm(argv, keys) || !isPlayerProcess(readExe(procRoot, pid), argv, matcher)) continue;
+    const startTicks = readStartTicks(procRoot, pid);
+    return startTicks === undefined ? { pid: Number(pid) } : { pid: Number(pid), startTicks };
+  }
+  return undefined;
+}
+
+/** The pid of {@link findGenymotionPlayer}. */
+export function findGenymotionPlayerPid(
+  device: Pick<GenymotionDevice, "name" | "uuid">,
+  procRoot = "/proc",
+  matcher: GenymotionPlayerMatcher = {},
+): number | undefined {
+  return findGenymotionPlayer(device, procRoot, matcher)?.pid;
+}
+
+/**
+ * Whether the recorded player still runs the device: same pid, same start
+ * time, the Genymotion player executable, and a matching `--vm-name`.
+ */
+export function genymotionPlayerMatches(
+  owner: { deviceName: string; uuid?: string; pid: number; startTicks?: number },
+  procRoot = "/proc",
+  matcher: GenymotionPlayerMatcher = {},
+): boolean {
+  const pid = String(owner.pid);
+  if (owner.startTicks === undefined) {
+    if (procRoot === "/proc" && !isPidAlive(owner.pid)) return false;
+  } else if (readStartTicks(procRoot, pid) !== owner.startTicks) {
+    return false;
+  }
+  const argv = readCmdline(procRoot, pid);
+  return (
+    namesVm(argv, deviceKeys({ name: owner.deviceName, uuid: owner.uuid })) &&
+    isPlayerProcess(readExe(procRoot, pid), argv, matcher)
+  );
+}
+
+interface ReservationOwner {
+  pid: number;
+  startTicks?: number;
+  token: string;
+}
+
+function errorCode(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
+function readReservationOwner(lockPath: string): ReservationOwner | null {
+  try {
+    const value: unknown = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    if (typeof value !== "object" || value === null) return null;
+    const { pid, startTicks, token } = value as Record<string, unknown>;
+    if (typeof pid !== "number" || !Number.isInteger(pid) || typeof token !== "string") return null;
+    return typeof startTicks === "number" ? { pid, startTicks, token } : { pid, token };
+  } catch {
+    return null;
+  }
+}
+
+/** Removes a dead owner's lock. Only one breaker wins the sentinel unlink. */
+function breakStaleReservation(lockPath: string, owner: ReservationOwner): void {
+  try {
+    fs.unlinkSync(`${lockPath}.${owner.token}`);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return;
+    throw error;
+  }
+  if (readReservationOwner(lockPath)?.token !== owner.token) return;
+  try {
+    fs.unlinkSync(lockPath);
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") throw error;
+  }
+}
+
+export interface GenymotionReservation {
+  deviceName: string;
+  lockPath: string;
+  /** Idempotent. Removes the lock only while this reservation still owns it. */
+  release: () => void;
+}
+
+export function genymotionReservationPath(deviceName: string, stateEnv: EnvLike = process.env): string {
+  const key = createHash("sha256").update(deviceName).digest("hex").slice(0, 32);
+  return path.join(pickforgeHome(stateEnv), "genymotion", "reservations", `${key}.lock`);
+}
+
+/**
+ * Reserves a Genymotion device across processes while one session selects,
+ * starts and records it. The lock is created atomically by linking a fully
+ * written owner file. A lock whose owner process died is broken. Returns
+ * undefined, without waiting, when a live process holds the device.
+ */
+export function reserveGenymotionDevice(
+  deviceName: string,
+  stateEnv: EnvLike = process.env,
+): GenymotionReservation | undefined {
+  assertGenymotionDeviceName(deviceName);
+  const lockPath = genymotionReservationPath(deviceName, stateEnv);
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+  const startTicks = readProcessStartTicks(process.pid);
+  const owner: ReservationOwner = { pid: process.pid, token: randomUUID(), ...(startTicks === undefined ? {} : { startTicks }) };
+  const sentinel = `${lockPath}.${owner.token}`;
+  fs.writeFileSync(sentinel, JSON.stringify({ ...owner, deviceName }), { flag: "wx", mode: 0o600 });
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      fs.linkSync(sentinel, lockPath);
+    } catch (error) {
+      if (errorCode(error) !== "EEXIST") {
+        fs.rmSync(sentinel, { force: true });
+        throw error;
+      }
+      const current = readReservationOwner(lockPath);
+      if (current === null || identityIsAlive(current.pid, current.startTicks)) break;
+      breakStaleReservation(lockPath, current);
+      continue;
+    }
+    let released = false;
+    return {
+      deviceName,
+      lockPath,
+      release: () => {
+        if (released) return;
+        released = true;
+        if (readReservationOwner(lockPath)?.token === owner.token) {
+          fs.rmSync(lockPath, { force: true });
+        }
+        fs.rmSync(sentinel, { force: true });
+      },
+    };
+  }
+  fs.rmSync(sentinel, { force: true });
+  return undefined;
 }
 
 function appendLog(logPath: string, text: string): void {
@@ -335,10 +569,24 @@ async function findStartedDevice(
   return device;
 }
 
-async function startAndInspect(
-  gmtool: string,
-  opts: StartGenymotionOptions,
-): Promise<GenymotionDevice> {
+/** Fails without side effects unless the device exists and is stopped. */
+async function assertStillStopped(gmtool: string, opts: StartGenymotionOptions): Promise<void> {
+  const devices = await listGenymotionDevices({ ...opts, gmtool });
+  const device = devices.find((entry) => entry.name === opts.deviceName);
+  if (device?.state !== "off") {
+    throw new GenymotionStartError(
+      `Genymotion device "${opts.deviceName}" is missing or no longer stopped`,
+    );
+  }
+}
+
+function throwIfCancelled(opts: StartGenymotionOptions): void {
+  if (opts.signal?.aborted === true) {
+    throw new GenymotionStartError(`Cancelled before starting Genymotion device "${opts.deviceName}"`);
+  }
+}
+
+async function issueStart(gmtool: string, opts: StartGenymotionOptions): Promise<void> {
   const args = ["admin", "start", opts.deviceName];
   try {
     const result = await runGmtool(gmtool, args, {
@@ -350,36 +598,58 @@ async function startAndInspect(
     appendLog(opts.logPath, `$ gmtool ${args.join(" ")}\n${String(error)}\n`);
     throw error;
   }
-  return findStartedDevice(gmtool, opts);
+}
+
+/** Stops a device this call started. Keeps ownership on the error if that fails. */
+async function rollBack(
+  gmtool: string,
+  opts: StartGenymotionOptions,
+  owned: GenymotionPartialOwnership,
+  error: unknown,
+): Promise<never> {
+  const stopped = await stopGenymotionDevice({ ...opts, ...owned, gmtool, signal: undefined }).catch(() => false);
+  throw new GenymotionStartError(error, stopped ? undefined : owned);
 }
 
 /**
  * Starts one existing Genymotion device, resolves its ADB serial and player
- * pid, and connects adb. On failure after start, it stops the device again.
- * Boot readiness stays with the caller (`waitForBoot`).
+ * process, and connects adb. The caller holds the device reservation
+ * ({@link reserveGenymotionDevice}). The device must still be stopped, and
+ * nothing is started once `signal` aborts. Only a start this call issued is
+ * rolled back. A failed rollback leaves the ownership on the thrown
+ * {@link GenymotionStartError}. Boot readiness stays with the caller.
  */
 export async function startGenymotionDevice(
   opts: StartGenymotionOptions,
 ): Promise<GenymotionHandle> {
   assertGenymotionDeviceName(opts.deviceName);
   const gmtool = requireGmtool(opts);
-  const device = await startAndInspect(gmtool, opts).catch(async (error: unknown) => {
-    await stopGenymotionDevice({ ...opts, gmtool, signal: undefined }).catch(() => false);
-    throw error;
-  });
-  const serial = device.serial as string;
+  throwIfCancelled(opts);
+  await assertStillStopped(gmtool, opts);
+  throwIfCancelled(opts);
+  const owned: GenymotionPartialOwnership = { deviceName: opts.deviceName };
+  let device: GenymotionDevice;
   try {
-    const pid = findGenymotionPlayerPid(device, opts.procRoot);
-    if (pid === undefined) {
+    await issueStart(gmtool, opts);
+    device = await findStartedDevice(gmtool, opts);
+  } catch (error) {
+    return rollBack(gmtool, opts, owned, error);
+  }
+  owned.serial = device.serial;
+  if (device.uuid !== undefined) owned.uuid = device.uuid;
+  try {
+    const player = findGenymotionPlayer(device, opts.procRoot, { gmtool, env: opts.env });
+    if (player === undefined) {
       throw new GenymotionError(
         `Could not find the Genymotion player process for "${opts.deviceName}"`,
       );
     }
-    await connectAdb(serial, opts);
-    return { deviceName: opts.deviceName, serial, pid, ...(device.uuid === undefined ? {} : { uuid: device.uuid }) };
+    owned.pid = player.pid;
+    if (player.startTicks !== undefined) owned.startTicks = player.startTicks;
+    await connectAdb(device.serial as string, opts);
+    return { ...owned, serial: device.serial as string, pid: player.pid };
   } catch (error) {
-    await stopGenymotionDevice({ ...opts, gmtool, serial, signal: undefined }).catch(() => false);
-    throw error;
+    return rollBack(gmtool, opts, owned, error);
   }
 }
 
@@ -420,12 +690,29 @@ async function requestStop(opts: StopGenymotionOptions): Promise<boolean> {
 /**
  * Stops a Genymotion device with `gmtool admin stop`, then waits for the
  * player to exit and signals it if it does not. Returns whether it is gone.
+ * With a recorded `pid`, it first checks that this exact player still runs
+ * the device. A dead or replaced player means the device is no longer ours:
+ * nothing is stopped or disconnected, and the result is true.
  */
 export async function stopGenymotionDevice(opts: StopGenymotionOptions): Promise<boolean> {
   const timeoutMs = opts.timeoutMs ?? GMTOOL_STOP_TIMEOUT_MS;
+  if (opts.pid !== undefined) {
+    if (opts.deviceName === undefined) return !isPidAlive(opts.pid);
+    const owner = {
+      deviceName: opts.deviceName,
+      pid: opts.pid,
+      ...(opts.uuid === undefined ? {} : { uuid: opts.uuid }),
+      ...(opts.startTicks === undefined ? {} : { startTicks: opts.startTicks }),
+    };
+    if (!genymotionPlayerMatches(owner, opts.procRoot, { gmtool: opts.gmtool, env: opts.env })) {
+      return true;
+    }
+  }
   const stopped = await requestStop(opts);
   await disconnectAdb(opts);
   if (opts.pid === undefined) return stopped;
   if (stopped && (await waitForExit(opts.pid, timeoutMs))) return true;
-  return isPidAlive(opts.pid) ? stopPid(opts.pid) : true;
+  if (!isPidAlive(opts.pid)) return true;
+  // Signal the player only while it is still the recorded process.
+  return identityIsAlive(opts.pid, opts.startTicks) ? stopPid(opts.pid) : true;
 }

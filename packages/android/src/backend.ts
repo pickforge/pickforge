@@ -3,6 +3,8 @@ import {
   assertGenymotionDeviceName,
   detectGenymotion,
   GenymotionError,
+  reserveGenymotionDevice,
+  type GenymotionReservation,
   type GenymotionStatus,
 } from "./genymotion.js";
 
@@ -19,8 +21,18 @@ export const ANDROID_BACKEND_SELECTIONS: readonly AndroidBackendSelection[] = [
 export const ANDROID_BACKEND_META_KEY = "androidBackend";
 
 export interface SelectAndroidBackendOptions {
-  /** Explicit selection; otherwise BRONTES_ANDROID_BACKEND, then `auto`. */
+  /**
+   * Explicit selection, such as a flag. Otherwise BRONTES_ANDROID_BACKEND,
+   * then `configBackend`, then `auto`.
+   */
   backend?: AndroidBackendSelection;
+  /** The project config `android.backend` value, validated here. */
+  configBackend?: unknown;
+  /**
+   * When set, a Genymotion choice holds a cross-process reservation of its
+   * device under this env's state root. The caller must release it.
+   */
+  reservationEnv?: EnvLike;
   /** Genymotion device; otherwise BRONTES_ANDROID_GENYMOTION_DEVICE. */
   genymotionDevice?: string;
   /** AVD-only options (`port`, `readOnly`) make `auto` pick the AVD. */
@@ -38,6 +50,8 @@ export type AndroidBackendChoice =
       reason: string;
       deviceName: string;
       gmtool: string;
+      /** Present when `reservationEnv` was given. */
+      reservation?: GenymotionReservation;
     };
 
 export function parseAndroidBackend(value: string, source: string): AndroidBackendSelection {
@@ -56,8 +70,17 @@ function requestedBackend(opts: SelectAndroidBackendOptions, env: EnvLike): Andr
     return parseAndroidBackend(opts.backend, "the backend option");
   }
   const fromEnv = readPickforgeEnv(env, "ANDROID_BACKEND");
-  if (fromEnv === undefined || fromEnv.trim() === "") return "auto";
-  return parseAndroidBackend(fromEnv, "BRONTES_ANDROID_BACKEND");
+  if (fromEnv !== undefined && fromEnv.trim() !== "") {
+    return parseAndroidBackend(fromEnv, "BRONTES_ANDROID_BACKEND");
+  }
+  if (opts.configBackend === undefined) return "auto";
+  if (typeof opts.configBackend !== "string") {
+    throw new Error(
+      `Invalid Android backend in config android.backend: ` +
+        `expected one of ${ANDROID_BACKEND_SELECTIONS.join(", ")}`,
+    );
+  }
+  return parseAndroidBackend(opts.configBackend, "config android.backend");
 }
 
 function requestedDevice(opts: SelectAndroidBackendOptions, env: EnvLike): string | undefined {
@@ -67,11 +90,26 @@ function requestedDevice(opts: SelectAndroidBackendOptions, env: EnvLike): strin
   return name;
 }
 
+type Verdict = { deviceName: string; reservation?: GenymotionReservation } | { problem: string };
+
+/** The first candidate this process can reserve, or why none is free. */
+function reserveFirst(candidates: readonly string[], env: EnvLike | undefined): Verdict {
+  if (env === undefined) return { deviceName: candidates[0] };
+  for (const deviceName of candidates) {
+    const reservation = reserveGenymotionDevice(deviceName, env);
+    if (reservation !== undefined) return { deviceName, reservation };
+  }
+  return candidates.length === 1
+    ? { problem: `Genymotion device "${candidates[0]}" is reserved by another session` }
+    : { problem: "every stopped Genymotion device is reserved by another session" };
+}
+
 /** Why Genymotion cannot serve a session, or the device it should start. */
 function genymotionVerdict(
   status: GenymotionStatus,
   device: string | undefined,
-): { deviceName: string } | { problem: string } {
+  reservationEnv: EnvLike | undefined,
+): Verdict {
   if (status.gmtool === null) {
     return { problem: "gmtool not found (install Genymotion Desktop or set BRONTES_GMTOOL_BIN)" };
   }
@@ -80,13 +118,12 @@ function genymotionVerdict(
   }
   if (device !== undefined) {
     return status.usableDevices.includes(device)
-      ? { deviceName: device }
+      ? reserveFirst([device], reservationEnv)
       : { problem: `Genymotion device "${device}" is missing or already running` };
   }
-  const first = status.usableDevices[0];
-  return first === undefined
+  return status.usableDevices.length === 0
     ? { problem: "no stopped Genymotion device; create one in Genymotion Desktop" }
-    : { deviceName: first };
+    : reserveFirst(status.usableDevices, reservationEnv);
 }
 
 /**
@@ -110,7 +147,7 @@ export async function selectAndroidBackend(
   }
   const device = requestedDevice(opts, env);
   const status = await detectGenymotion({ env, gmtool: opts.gmtool, signal: opts.signal });
-  const verdict = genymotionVerdict(status, device);
+  const verdict = genymotionVerdict(status, device, opts.reservationEnv);
   if ("deviceName" in verdict) {
     return {
       backend: "genymotion",
@@ -118,6 +155,7 @@ export async function selectAndroidBackend(
       reason: `Genymotion device "${verdict.deviceName}" is available`,
       deviceName: verdict.deviceName,
       gmtool: status.gmtool as string,
+      ...(verdict.reservation === undefined ? {} : { reservation: verdict.reservation }),
     };
   }
   if (requested === "genymotion") {
