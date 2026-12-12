@@ -169,8 +169,12 @@ impl MultilineJsonTracker {
             Some((p, _, b)) => (*p, *b),
             None => ("", line),
         };
+        let prefix_secret = !prefix.is_empty() && assigns_secret(prefix, &QuoteTracker::default());
         if let Some(mut state) = self.streams.remove(&line_stream) {
             let result = redact_active_multiline(line, prefix, body, lighthouse, &mut state);
+            if prefix_secret {
+                state.mark_secret();
+            }
             self.put_stream(line_stream.clone(), state);
             if let Some(redacted) = result {
                 return redacted;
@@ -182,7 +186,7 @@ impl MultilineJsonTracker {
         }
         let mut fresh_state = MultilineJsonState::default();
         let out = redact_fresh_line(line, false, lighthouse, &mut fresh_state);
-        if !prefix.is_empty() && assigns_secret(prefix, &QuoteTracker::default()) {
+        if prefix_secret {
             fresh_state.mark_secret();
         }
         if !fresh_state.is_active() && standalone_secret_key(body.trim_end_matches(['\r', '\n'])) {
@@ -911,7 +915,12 @@ fn continue_json_frames(
     if chunk.hit_error {
         if prefix_secret || inherited_secret(&state.frames, false) {
             let tail_out = redact_secret_tail(body, chunk.used, content.len(), lighthouse, state);
-            return Some(format!("{prefix}{}{tail_out}", chunk.stored));
+            let out = format!("{prefix}{}{tail_out}", chunk.stored);
+            return Some(if prefix_secret {
+                redact_secrets(&out)
+            } else {
+                out
+            });
         }
         state.clear();
         return Some(format!(
@@ -3002,7 +3011,10 @@ mod tests {
             stored.contains("D/App: \"cache\" startup failed\n"),
             "{stored}"
         );
+    }
 
+    #[test]
+    fn redacts_secret_named_logcat_tag_multiline_arrays() {
         // Secret-named logcat tags (such as D/Cookie:) still redact multiline JSON array values.
         let cookie_tag = "D/Cookie: [\nD/Cookie: \"COOKIE_VAL_1\"\nD/Cookie: ]\n";
         let stored = redact_text_artifact(cookie_tag, ArtifactOrigin::AndroidLogcat);
@@ -3013,6 +3025,13 @@ mod tests {
         let cookie_unprefixed = "D/Cookie: items [\n  \"COOKIE_VAL_3\"\n]\n";
         let stored = redact_text_artifact(cookie_unprefixed, ArtifactOrigin::AndroidLogcat);
         assert!(!stored.contains("COOKIE_VAL_3"), "{stored}");
+        let cookie_reopen = "D/Cookie: items [\nD/Cookie: ] items [\n  \"COOKIE_VAL_4\"\n]\n";
+        let stored = redact_text_artifact(cookie_reopen, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("COOKIE_VAL_4"), "{stored}");
+        let cookie_error_reopen =
+            "D/Cookie: items [\nD/Cookie: broken ] items [\n  \"COOKIE_VAL_5\"\n]\n";
+        let stored = redact_text_artifact(cookie_error_reopen, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("COOKIE_VAL_5"), "{stored}");
     }
 
     #[test]
