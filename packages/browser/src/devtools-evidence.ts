@@ -626,10 +626,34 @@ function escapedQuoteLen(text: string, pos: number): number {
   return 0;
 }
 
-function countPrecedingBackslashes(text: string, pos: number): number {
+function countPrecedingBackslashes(
+  text: string,
+  pos: number,
+  budget: ScanBudget,
+): number {
   let count = 0;
-  while (pos - 1 - count >= 0 && text[pos - 1 - count] === "\\") count += 1;
+  while (pos - 1 - count >= 0 && text[pos - 1 - count] === "\\") {
+    if (--budget.remaining < 0) return -1;
+    count += 1;
+  }
   return count;
+}
+
+function escapedStringCloseAt(
+  text: string,
+  pos: number,
+  budget: ScanBudget,
+): number | undefined {
+  if (text[pos] === '"') {
+    const slashes = countPrecedingBackslashes(text, pos, budget);
+    if (slashes < 0) return -1;
+    if (slashes % 2 === 0) return pos;
+    return slashes % 4 === 1 ? pos + 1 : undefined;
+  }
+  if (text.slice(pos, pos + 6).toLowerCase() !== "\\u0022") return undefined;
+  const slashes = countPrecedingBackslashes(text, pos, budget);
+  if (slashes < 0) return -1;
+  return slashes % 2 === 0 ? pos + 6 : undefined;
 }
 
 function skipEscapedJsonString(
@@ -638,29 +662,35 @@ function skipEscapedJsonString(
   openLen: number,
   budget: ScanBudget,
 ): number {
-  let i = start + openLen;
-  while (i < text.length) {
+  for (let i = start + openLen; i < text.length; i += 1) {
     if (--budget.remaining < 0) return -1;
-    const ch = text[i]!;
-    if (ch === '"') {
-      const slashes = countPrecedingBackslashes(text, i);
-      if (slashes % 2 === 0) return i;
-      if (slashes % 4 === 1) return i + 1;
-    } else if (
-      text.slice(i, i + 6).toLowerCase() === "\\u0022" &&
-      countPrecedingBackslashes(text, i) % 2 === 0
-    ) {
-      return i + 6;
-    }
-    i += 1;
+    const closed = escapedStringCloseAt(text, i, budget);
+    if (closed !== undefined) return closed;
   }
   return text.length;
 }
 
-function unescapedQuoteTokenLen(text: string, pos: number): number {
-  return countPrecedingBackslashes(text, pos) % 2 === 0
-    ? escapedQuoteLen(text, pos)
-    : 0;
+function unescapedQuoteTokenLen(
+  text: string,
+  pos: number,
+  budget: ScanBudget,
+): number {
+  const len = escapedQuoteLen(text, pos);
+  if (len === 0) return 0;
+  const slashes = countPrecedingBackslashes(text, pos, budget);
+  if (slashes < 0) return -1;
+  return slashes % 2 === 0 ? len : 0;
+}
+
+function skipEscapedContainerString(
+  text: string,
+  pos: number,
+  budget: ScanBudget,
+): number | undefined {
+  const qLen = unescapedQuoteTokenLen(text, pos, budget);
+  if (qLen < 0) return -1;
+  if (qLen === 0) return undefined;
+  return skipEscapedJsonString(text, pos, qLen, budget);
 }
 
 function scanEscapedContainerEnd(
@@ -671,11 +701,10 @@ function scanEscapedContainerEnd(
   const stack: string[] = [];
   for (let i = start; i < text.length; i += 1) {
     if (--budget.remaining < 0) return -1;
-    const qLen = unescapedQuoteTokenLen(text, i);
-    if (qLen > 0) {
-      const end = skipEscapedJsonString(text, i, qLen, budget);
-      if (end < 0) return -1;
-      i = end - 1;
+    const skipped = skipEscapedContainerString(text, i, budget);
+    if (skipped !== undefined) {
+      if (skipped < 0) return -1;
+      i = skipped - 1;
       continue;
     }
     if (text[i] === '"') return i;
@@ -700,13 +729,19 @@ function scanEscapedJsonValueEnd(
   return scanPrimitiveEnd(text, start, true);
 }
 
+function decodeEscapedJsonKey(raw: string): string | undefined {
+  const outer = decodeJsonKey(`"${raw}"`);
+  if (outer === undefined) return undefined;
+  return decodeJsonKey(`"${outer}"`) ?? outer;
+}
+
 function matchEscapedJsonKey(
   value: string,
   pos: number,
   budget: ScanBudget,
 ): { key: string; keyEnd: number } | undefined {
-  const openLen = unescapedQuoteTokenLen(value, pos);
-  if (openLen === 0) return undefined;
+  const openLen = unescapedQuoteTokenLen(value, pos, budget);
+  if (openLen <= 0) return undefined;
   const end = skipEscapedJsonString(value, pos, openLen, budget);
   if (end < 0 || end <= pos + openLen) return undefined;
   const closeLen = value.endsWith('\\"', end)
@@ -715,7 +750,7 @@ function matchEscapedJsonKey(
       ? 6
       : 0;
   if (closeLen === 0) return undefined;
-  const key = decodeJsonKey(`"${value.slice(pos + openLen, end - closeLen)}"`);
+  const key = decodeEscapedJsonKey(value.slice(pos + openLen, end - closeLen));
   return key === undefined ? undefined : { key, keyEnd: end };
 }
 
