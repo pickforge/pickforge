@@ -147,10 +147,10 @@ assert_portrait_phone() {
   printf '%s' "$json" | node -e '
     const d = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
     const s = d.state ?? d;
-    const ds = String(s.deviceState ?? "").toLowerCase();
-    const unfolded = ds.includes("open") || ds.includes("unfold");
+    const ds = String(s.deviceState ?? "").trim().toLowerCase();
+    const badPosture = ds !== "" && ds !== "closed" && ds !== "folded";
     const wrongPreset = s.displayPreset && s.displayPreset !== "phone";
-    if (s.rotation !== 0 || !(s.width > 0 && s.height > 0 && s.width < s.height) || unfolded || wrongPreset) {
+    if (s.rotation !== 0 || !(s.width > 0 && s.height > 0 && s.width < s.height) || badPosture || wrongPreset) {
       console.error("error: expected portrait phone baseline, observed:", JSON.stringify(s));
       process.exit(1);
     }
@@ -181,10 +181,14 @@ adb -s "$SERIAL" shell am force-stop "$PKG"
 adb -s "$SERIAL" shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 >/dev/null
 # ... run journey, capture screenshot + UI tree + logcat ...
 
-# Case 2: Unfolded foldable (or --display-preset unfolded on a Resizable AVD)
+# Case 2: Unfolded foldable (or Resizable AVD `--display-preset unfolded`).
 # Arm --reset only after a device-state mutation succeeds and records its baseline.
-pickforge-lab android device-state --session "$SESSION" --fold unfolded
-CHANGED_DEVICE_STATE=1
+if pickforge-lab android device-state --session "$SESSION" --fold unfolded 2>/dev/null; then
+  CHANGED_DEVICE_STATE=1
+else
+  pickforge-lab android device-state --session "$SESSION" --display-preset unfolded
+  CHANGED_DEVICE_STATE=1
+fi
 pickforge-lab android device-state --session "$SESSION" --json
 # ... run journey, capture screenshot + UI tree + logcat ...
 
@@ -334,10 +338,10 @@ assert_portrait_phone() {
   printf '%s' "$json" | node -e '
     const d = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
     const s = d.state ?? d;
-    const ds = String(s.deviceState ?? "").toLowerCase();
-    const unfolded = ds.includes("open") || ds.includes("unfold");
+    const ds = String(s.deviceState ?? "").trim().toLowerCase();
+    const badPosture = ds !== "" && ds !== "closed" && ds !== "folded";
     const wrongPreset = s.displayPreset && s.displayPreset !== "phone";
-    if (s.rotation !== 0 || !(s.width > 0 && s.height > 0 && s.width < s.height) || unfolded || wrongPreset) {
+    if (s.rotation !== 0 || !(s.width > 0 && s.height > 0 && s.width < s.height) || badPosture || wrongPreset) {
       console.error("error: expected portrait phone baseline, observed:", JSON.stringify(s));
       process.exit(1);
     }
@@ -367,10 +371,14 @@ adb -s "$SERIAL" shell settings put global debug.force_rtl 0
 adb -s "$SERIAL" shell am force-stop "$PKG"
 maestro --device "$SERIAL" test "$FLOW"
 
-# 2. Unfolded foldable
+# 2. Unfolded foldable (or Resizable AVD `--display-preset unfolded`).
 # Arm --reset only after a device-state mutation succeeds and records its baseline.
-pickforge-lab android device-state --session "$SESSION" --fold unfolded
-CHANGED_DEVICE_STATE=1
+if pickforge-lab android device-state --session "$SESSION" --fold unfolded 2>/dev/null; then
+  CHANGED_DEVICE_STATE=1
+else
+  pickforge-lab android device-state --session "$SESSION" --display-preset unfolded
+  CHANGED_DEVICE_STATE=1
+fi
 maestro --device "$SERIAL" test "$FLOW"
 
 # 3. Stress phone (return to portrait phone geometry, then apply 200% font,
