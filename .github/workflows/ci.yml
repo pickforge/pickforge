@@ -43,6 +43,44 @@ jobs:
             ghcr.io/gitleaks/gitleaks:v8.30.1 \
             git --redact --no-banner --log-opts="$GITLEAKS_LOG_OPTS" /repo
 
+  pickcheck-tests:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      PICKCHECK_VERSION: "0.6.0"
+      PICKCHECK_SHA256: "0cae97737a29f4cbdd16e973422c162ea590d5ccb1e4727eb4ac82e74c566f6f"
+      PICKCHECK_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install PickCheck
+        run: |
+          archive="pickcheck-x86_64-unknown-linux-gnu.tar.xz"
+          url="https://github.com/pickforge/pickcheck/releases/download/v${PICKCHECK_VERSION}/${archive}"
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          curl -fsSL "$url" -o "$tmpdir/$archive"
+          echo "${PICKCHECK_SHA256}  $tmpdir/$archive" | sha256sum -c -
+          tar -xJf "$tmpdir/$archive" -C "$tmpdir"
+          bin="$(find "$tmpdir" -type f -name pickcheck | head -n 1)"
+          test -x "$bin"
+          install -m 0755 "$bin" "$RUNNER_TEMP/pickcheck"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Check test-to-source ratio budget
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$PR_BASE_SHA" ]; then
+            pickcheck tests --base "$PR_BASE_SHA" --fail-on new,worsened
+          else
+            pickcheck tests
+          fi
+
   # Independent of the Bun job: the experimental `pickforge` Rust binary has no
   # shared toolchain or artifacts with the TypeScript packages.
   rust:

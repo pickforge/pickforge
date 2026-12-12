@@ -1,4 +1,4 @@
-Linux-only desktop, Android and browser automation. Keep coverage thresholds intact.
+Linux-only desktop, Android and browser automation. Keep coverage thresholds and the test-to-source ratio ceiling in `.pickcheck.json` intact; never raise `tests.budget.max_ratio` to get green.
 
 Desktop and browser tests need Xvfb, xdotool, ImageMagick, x11vnc, xterm and Chrome or Chromium on PATH. Missing dependencies can silently skip browser tests; set `PICKFORGE_REQUIRE_BROWSER=1` when validating browser support. `PICKFORGE_CHROME_NO_SANDBOX=1` is a CI-only concession, not a local default. Live Android tests need a real emulator. The Rust CLI live Flutter test requires Flutter and Dart: `PICKFORGE_LIVE_FLUTTER=1 cargo test -p pickforge-brontes --test live_flutter -- --nocapture`; it skips without the opt-in flag or tools.
 
