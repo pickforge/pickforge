@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import https from "node:https";
@@ -8,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runUpdate } from "../src/commands/update.js";
 import { buildProgram, withoutNotice } from "../src/program.js";
-import { update, type UpdateDeps } from "../src/update/install.js";
+import { findInstall, runPackageManager, update, type UpdateDeps } from "../src/update/install.js";
 import { afterCommand, updateStatus, type NoticeDeps } from "../src/update/notice.js";
 import {
   downloadUrl,
@@ -528,7 +530,7 @@ describe("pickforge-lab update", () => {
     fs.mkdirSync(checkout, { recursive: true });
 
     await expect(update({ ...deps, packageRoot: checkout }, true)).rejects.toThrow(
-      "not a global npm or bun install",
+      "not a standalone bundle or a global npm or bun install",
     );
   });
 
@@ -551,6 +553,268 @@ describe("pickforge-lab update", () => {
     expect(log).toHaveBeenLastCalledWith("pickforge 9.9.9 is up to date");
     expect(updateStatus(env, "9.9.9", true)).toBe("up to date at the last check");
     expect(updateStatus(env, "9.9.9", false)).toBe("checks are off (this is not a global install)");
+  });
+});
+
+/** A minisign key pair, and the prehashed signature that `minisign -S -H` makes. */
+function minisignKey() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  const id = crypto.randomBytes(8);
+  const raw = publicKey.export({ format: "der", type: "spki" }).subarray(12);
+  const sign = (message: Buffer): Buffer => {
+    const digest = crypto.createHash("blake2b512").update(message).digest();
+    const signed = crypto.sign(null, digest, privateKey);
+    const comment = "timestamp:1 file:update.json hashed";
+    const global = crypto.sign(null, Buffer.concat([signed, Buffer.from(comment)]), privateKey);
+    return Buffer.from(
+      [
+        "untrusted comment: test",
+        Buffer.concat([Buffer.from("ED"), id, signed]).toString("base64"),
+        `trusted comment: ${comment}`,
+        global.toString("base64"),
+        "",
+      ].join("\n"),
+    );
+  };
+  return { publicKey: Buffer.concat([Buffer.from("Ed"), id, raw]).toString("base64"), sign };
+}
+
+const BUNDLE = "brontes-bundle-linux-x86_64.tar.gz";
+
+/**
+ * A bundle folder named `brontes` in `parent`, as build-standalone-bundle.mjs
+ * lays it out. Its commands are shell scripts that print `version`.
+ */
+function bundleTree(parent: string, version: string, lab = version): string {
+  const root = path.join(parent, "brontes");
+  const bin = path.join(root, "bin");
+  fs.mkdirSync(path.join(root, "app", "dist"), { recursive: true });
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(root, "app", "package.json"), JSON.stringify({ version }));
+  fs.writeFileSync(
+    path.join(root, "brontes-bundle.json"),
+    JSON.stringify({ format: 1, name: "brontes-bundle", version, target: "linux-x86_64" }),
+  );
+  script(path.join(bin, "brontes"), `pickforge ${version}`);
+  script(path.join(bin, "brontes-viewer"), `pickforge-viewer ${version}`);
+  script(path.join(bin, "brontes-lab"), lab);
+  script(path.join(bin, "brontes-mcp"), version);
+  for (const [alias, name] of [
+    ["pickforge", "brontes"],
+    ["pickforge-viewer", "brontes-viewer"],
+    ["pickforge-lab", "brontes-lab"],
+    ["pickforge-mcp", "brontes-mcp"],
+  ]) {
+    fs.symlinkSync(name, path.join(bin, alias));
+  }
+  return root;
+}
+
+/** A standalone install of 0.7.1 in `<dir>/prefix`, as install.sh leaves it. */
+function bundleInstall() {
+  const root = path.join(dir, "prefix");
+  const binDir = path.join(root, "bin");
+  fs.mkdirSync(path.join(root, "lib"), { recursive: true });
+  fs.mkdirSync(binDir);
+  const bundleRoot = bundleTree(path.join(root, "lib"), "0.7.1");
+  for (const name of ["brontes", "brontes-viewer", "brontes-lab", "brontes-mcp", "pickforge-lab"]) {
+    fs.symlinkSync(path.join("..", "lib", "brontes", "bin", name), path.join(binDir, name));
+  }
+  return { root, binDir, bundleRoot, packageRoot: path.join(bundleRoot, "app") };
+}
+
+/** A signed release 9.9.9 whose manifest names `archive`, unless `archive` is undefined. */
+function bundleRelease(archive: Buffer | undefined, listed: Buffer | undefined = archive) {
+  const key = minisignKey();
+  const assets =
+    listed === undefined
+      ? {}
+      : { [BUNDLE]: { size: listed.length, sha256: crypto.createHash("sha256").update(listed).digest("hex") } };
+  const manifest = Buffer.from(JSON.stringify({ version: "9.9.9", assets }, null, 2));
+  const files: Record<string, Buffer> = {
+    [MANIFEST_URL]: manifest,
+    [downloadUrl("9.9.9", "update.json.minisig")]: key.sign(manifest),
+  };
+  if (archive !== undefined) {
+    files[downloadUrl("9.9.9", BUNDLE)] = archive;
+  }
+  const fetch: Fetch = async (url, limit) => {
+    const body = files[url];
+    if (body === undefined || body.length > limit) {
+      throw new Error(`${url} is missing or larger than ${limit} bytes`);
+    }
+    return body;
+  };
+  return { fetch, publicKey: key.publicKey };
+}
+
+/** The archive of a 9.9.9 bundle, made with the tar of this host. */
+function bundleArchive(lab = "9.9.9"): Buffer {
+  const work = fs.mkdtempSync(path.join(dir, "archive-"));
+  bundleTree(work, "9.9.9", lab);
+  const file = path.join(work, BUNDLE);
+  const result = spawnSync("tar", ["-czf", file, "-C", work, "brontes"]);
+  expect(result.status).toBe(0);
+  return fs.readFileSync(file);
+}
+
+describe("standalone bundle update", () => {
+  function bundleDeps(fetch: Fetch, publicKey: string, packageRoot: string): UpdateDeps {
+    return {
+      fetch,
+      publicKey,
+      current: "0.7.1",
+      packageRoot,
+      platform: "linux",
+      arch: "x64",
+      run: runPackageManager,
+      env: process.env,
+    };
+  }
+  const marker = (bundleRoot: string): string =>
+    (JSON.parse(read(path.join(bundleRoot, "brontes-bundle.json"))) as { version: string }).version;
+  const leftovers = (root: string): string[] =>
+    fs.readdirSync(path.join(root, "lib")).filter((name) => name.startsWith(".brontes-update-"));
+
+  it("finds a bundle only when its bin folder runs it", () => {
+    const { root, binDir, bundleRoot, packageRoot } = bundleInstall();
+    expect(findInstall(packageRoot)).toEqual({
+      manager: "bundle",
+      root,
+      binDir,
+      bundleRoot,
+      packageRoot,
+      target: "linux-x86_64",
+    });
+    for (const name of ["brontes-lab", "pickforge-lab"]) {
+      fs.rmSync(path.join(binDir, name));
+    }
+    expect(findInstall(packageRoot)).toBeUndefined();
+  });
+
+  it("swaps in the signed bundle, keeps the old one, and links new commands", async () => {
+    const { root, binDir, bundleRoot, packageRoot } = bundleInstall();
+    const { fetch, publicKey } = bundleRelease(bundleArchive());
+    const deps = bundleDeps(fetch, publicKey, packageRoot);
+
+    expect(await update(deps, true)).toEqual({ status: "available", current: "0.7.1", latest: "9.9.9" });
+    expect(marker(bundleRoot)).toBe("0.7.1");
+
+    expect(await update(deps, false)).toEqual({
+      status: "updated",
+      from: "0.7.1",
+      to: "9.9.9",
+      kept: [`${bundleRoot}.prev`],
+      skipped: [],
+    });
+    expect(marker(bundleRoot)).toBe("9.9.9");
+    expect(marker(`${bundleRoot}.prev`)).toBe("0.7.1");
+    expect(spawnSync(path.join(binDir, "brontes-lab"), ["--version"], { encoding: "utf8" }).stdout.trim()).toBe(
+      "9.9.9",
+    );
+    expect(fs.readlinkSync(path.join(binDir, "pickforge-mcp"))).toBe(path.join("..", "lib", "brontes", "bin", "pickforge-mcp"));
+    expect(leftovers(root)).toEqual([]);
+    expect(fs.existsSync(path.join(binDir, ".pickforge-update.lock"))).toBe(false);
+
+    // The bundle on disk is the release now, so a second run has nothing to do.
+    expect(await update({ ...deps, current: "9.9.9" }, false)).toEqual({ status: "current", version: "9.9.9" });
+  });
+
+  it.each([
+    [
+      "the archive does not match update.json",
+      () => {
+        const archive = bundleArchive();
+        const listed = Buffer.from(archive);
+        listed[listed.length - 1] ^= 1;
+        return bundleRelease(archive, listed);
+      },
+      "does not match update.json",
+    ],
+    ["update.json has no bundle", () => bundleRelease(undefined), `update.json of 9.9.9 has no ${BUNDLE}`],
+    ["the new brontes-lab does not start", () => bundleRelease(bundleArchive("broken")), 'the new brontes-lab reported "broken"'],
+  ])("leaves the install as it was when %s", async (_case, makeRelease, error) => {
+    const { root, binDir, bundleRoot, packageRoot } = bundleInstall();
+    const { fetch, publicKey } = makeRelease();
+
+    await expect(update(bundleDeps(fetch, publicKey, packageRoot), false)).rejects.toThrow(error);
+
+    expect(marker(bundleRoot)).toBe("0.7.1");
+    expect(fs.existsSync(`${bundleRoot}.prev`)).toBe(false);
+    expect(fs.existsSync(path.join(binDir, "pickforge-mcp"))).toBe(false);
+    expect(leftovers(root)).toEqual([]);
+  });
+
+  it("puts the old bundle back when the new one does not start from bin", async () => {
+    const { binDir, bundleRoot, packageRoot } = bundleInstall();
+    // `pickforge-lab` still finds the bundle, but `brontes-lab` is a file of its own.
+    fs.rmSync(path.join(binDir, "brontes-lab"));
+    script(path.join(binDir, "brontes-lab"), "0.7.1");
+    const { fetch, publicKey } = bundleRelease(bundleArchive());
+
+    await expect(update(bundleDeps(fetch, publicKey, packageRoot), false)).rejects.toThrow(
+      'brontes-lab reported "0.7.1"; expected "9.9.9". 0.7.1 was put back',
+    );
+    expect(marker(bundleRoot)).toBe("0.7.1");
+  });
+
+  it("puts the old bundle and commands back when a link cannot be added", async () => {
+    const { root, binDir, bundleRoot, packageRoot } = bundleInstall();
+    const before = fs.readdirSync(binDir).sort();
+    const { fetch, publicKey } = bundleRelease(bundleArchive());
+    const deps = bundleDeps(fetch, publicKey, packageRoot);
+    const symlink = fs.symlinkSync.bind(fs);
+    const failing = path.join(binDir, "pickforge-viewer");
+    let failed = false;
+    const spy = vi.spyOn(fs, "symlinkSync").mockImplementation((target, link) => {
+      if (link === failing) {
+        failed = true;
+        throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+      }
+      symlink(target, link);
+    });
+    try {
+      await expect(update(deps, false)).rejects.toThrow("ENOSPC: no space left on device. 0.7.1 was put back");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(failed).toBe(true);
+    expect(marker(bundleRoot)).toBe("0.7.1");
+    expect(fs.existsSync(`${bundleRoot}.prev`)).toBe(false);
+    expect(fs.readdirSync(binDir).sort()).toEqual(before);
+    expect(leftovers(root)).toEqual([]);
+
+    // The install is still 0.7.1, so a retry updates it.
+    expect(await update(deps, false)).toMatchObject({ status: "updated", from: "0.7.1", to: "9.9.9" });
+    expect(fs.readlinkSync(path.join(binDir, "pickforge-mcp"))).toBe(path.join("..", "lib", "brontes", "bin", "pickforge-mcp"));
+  });
+
+  it("stops before the swap when a command in bin is a directory", async () => {
+    const { binDir, bundleRoot, packageRoot } = bundleInstall();
+    fs.mkdirSync(path.join(binDir, "pickforge-mcp"));
+    const { fetch, publicKey } = bundleRelease(bundleArchive());
+
+    await expect(update(bundleDeps(fetch, publicKey, packageRoot), false)).rejects.toThrow(
+      `${path.join(binDir, "pickforge-mcp")} is a directory`,
+    );
+    expect(marker(bundleRoot)).toBe("0.7.1");
+    expect(fs.existsSync(`${bundleRoot}.prev`)).toBe(false);
+    expect(fs.existsSync(path.join(binDir, "pickforge"))).toBe(false);
+  });
+
+  it("refuses a bundle release whose signature is from another key", async () => {
+    const { bundleRoot, packageRoot } = bundleInstall();
+    const { fetch } = bundleRelease(bundleArchive());
+
+    await expect(update(bundleDeps(fetch, minisignKey().publicKey, packageRoot), false)).rejects.toThrow(
+      "from another key",
+    );
+    expect(marker(bundleRoot)).toBe("0.7.1");
+  });
+
+  it("is what install.sh trusts: both embed the same update key", () => {
+    const installer = read(fileURLToPath(new URL("../../../scripts/install.sh", import.meta.url)));
+    expect(installer).toContain(`UPDATE_PUBLIC_KEY="${UPDATE_PUBLIC_KEY}"`);
   });
 });
 

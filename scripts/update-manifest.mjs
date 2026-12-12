@@ -1,9 +1,13 @@
 #!/usr/bin/env node
 // Writes <dir>/update.json: the version of a release, and the size and SHA-256
-// of each Rust binary in <dir>. The release workflow signs this file, and
-// `pickforge-lab update` trusts nothing else.
+// of each Rust binary and of the standalone bundle in <dir>. The release
+// workflow signs this file, and `pickforge-lab update` and install.sh trust
+// nothing else.
 //
-//   node scripts/update-manifest.mjs <dir> <version>
+//   node scripts/update-manifest.mjs <dir> <version> [--require-bundle]
+//
+// The bundle goes in when it is there. Releases and candidates pass
+// --require-bundle, so a missing bundle stops them.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -19,19 +23,29 @@ const BINARIES = [
   "pickforge-macos-arm64",
   "pickforge-viewer-linux-x86_64",
 ];
+// The standalone Linux bundle, which install.sh and bundle installs download.
+const BUNDLE = "brontes-bundle-linux-x86_64.tar.gz";
 
 function fail(message) {
   console.error(`error: ${message}`);
   process.exit(1);
 }
 
-const [dir, version] = process.argv.slice(2);
-if (dir === undefined || !/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version ?? "")) {
-  fail("usage: update-manifest.mjs <dir> <version>");
+const [dir, version, ...flags] = process.argv.slice(2);
+if (
+  dir === undefined ||
+  !/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version ?? "") ||
+  flags.some((flag) => flag !== "--require-bundle")
+) {
+  fail("usage: update-manifest.mjs <dir> <version> [--require-bundle]");
+}
+const files = [...BINARIES];
+if (flags.includes("--require-bundle") || fs.existsSync(path.join(dir, BUNDLE))) {
+  files.push(BUNDLE);
 }
 
 const assets = {};
-for (const name of BINARIES) {
+for (const name of files) {
   const file = path.join(dir, name);
   if (!fs.existsSync(file)) {
     fail(`${file} is missing`);

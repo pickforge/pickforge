@@ -317,6 +317,8 @@ Require all of these final facts:
 - `npm view @pickforge/brontes@$VERSION version` matches `$VERSION`, and `latest` moved
   only for a stable release.
 - Both Rust targets and both checksum files are public.
+- `brontes-bundle-linux-x86_64.tar.gz` and its checksum file are public, and
+  the signed `update.json` lists the bundle.
 - `https://pickforge.dev/install.sh` serves the canonical installer.
 
 When the publish run's Sentry step uploaded sourcemaps, send one opted-in fatal

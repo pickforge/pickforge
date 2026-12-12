@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { z } from "zod";
 import { lock, LockBusy } from "./lock.js";
 import {
   downloadUrl,
@@ -37,16 +38,96 @@ export interface Install {
 }
 
 /**
- * The global npm or bun install that `packageRoot` is, by its place on disk:
+ * A standalone bundle that `install.sh` put in `<root>/lib/brontes`, with its
+ * commands linked from `<root>/bin`. It needs no Node.js on the host.
+ */
+export interface BundleInstall {
+  manager: "bundle";
+  /** The install folder, `~/.local` by default. */
+  root: string;
+  binDir: string;
+  /** `<root>/lib/brontes`. */
+  bundleRoot: string;
+  /** `<bundleRoot>/app`, the npm package that runs. */
+  packageRoot: string;
+  /** The release target of the bundle, such as `linux-x86_64`. */
+  target: string;
+}
+
+/** The marker file of a bundle, which also names its version. */
+const BUNDLE_MARKER = "brontes-bundle.json";
+const bundleSchema = z.object({
+  format: z.literal(1),
+  version: z.string(),
+  target: z.string().regex(/^[a-z0-9_-]+$/),
+  commands: z.array(z.string().regex(/^[a-z][a-z0-9-]*$/)).optional(),
+});
+type BundleMarker = z.infer<typeof bundleSchema>;
+/** The commands that `<root>/bin` links into the bundle, when its marker names none. */
+const BUNDLE_COMMANDS = [
+  "brontes",
+  "brontes-viewer",
+  "brontes-lab",
+  "brontes-mcp",
+  "pickforge",
+  "pickforge-viewer",
+  "pickforge-lab",
+  "pickforge-mcp",
+];
+
+function readBundleMarker(bundleRoot: string): BundleMarker | undefined {
+  try {
+    return bundleSchema.parse(JSON.parse(fs.readFileSync(path.join(bundleRoot, BUNDLE_MARKER), "utf8")));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The bundle that `real` is the `app` folder of, when `<root>/bin` runs it.
+ * The layout is `<root>/lib/brontes/app`.
+ */
+function findBundle(real: string): BundleInstall | undefined {
+  const bundleRoot = path.dirname(real);
+  const lib = path.dirname(bundleRoot);
+  if (path.basename(real) !== "app" || path.basename(bundleRoot) !== "brontes" || path.basename(lib) !== "lib") {
+    return undefined;
+  }
+  const marker = readBundleMarker(bundleRoot);
+  if (marker === undefined) {
+    return undefined;
+  }
+  const root = path.dirname(lib);
+  const binDir = path.join(root, "bin");
+  const runsThis = LAB_BINS.some((name) => {
+    try {
+      return fs.realpathSync(path.join(binDir, name)) === fs.realpathSync(path.join(bundleRoot, "bin", name));
+    } catch {
+      return false;
+    }
+  });
+  if (!runsThis) {
+    return undefined;
+  }
+  return { manager: "bundle", root, binDir, bundleRoot, packageRoot: real, target: marker.target };
+}
+
+/**
+ * The standalone bundle that `packageRoot` belongs to (see `BundleInstall`),
+ * or else the global npm or bun install that it is, by its place on disk:
  * `<prefix>/lib/node_modules/<package>` or
  * `<bun>/install/global/node_modules/<package>`, where the package is
  * `@pickforge/brontes` or the legacy `pickforge`. `undefined` for anything
  * else, such as a source checkout or a `node_modules` of a project, and when
  * neither `bin/brontes-lab` nor `bin/pickforge-lab` runs this package.
  */
-export function findInstall(packageRoot: string): Install | undefined {
+export function findInstall(packageRoot: string): Install | BundleInstall | undefined {
   try {
     const real = fs.realpathSync(packageRoot);
+    const bundle = findBundle(real);
+    if (bundle !== undefined) {
+      return bundle;
+    }
     let packageName: string;
     let modules: string;
     if (path.basename(real) === "brontes" && path.basename(path.dirname(real)) === "@pickforge") {
@@ -637,11 +718,14 @@ export async function update(
   const install = findInstall(deps.packageRoot);
   if (install === undefined) {
     throw new Error(
-      "this pickforge-lab is not a global npm or bun install, so it cannot " +
-        `update itself. Install the latest release with: ${INSTALLER}`,
+      "this pickforge-lab is not a standalone bundle or a global npm or bun " +
+        `install, so it cannot update itself. Install the latest release with: ${INSTALLER}`,
     );
   }
   const release = await latestRelease(deps.fetch, deps.publicKey, LOOKUP_TIMEOUT_MS);
+  if (install.manager === "bundle") {
+    return updateBundle(deps, install, release, checkOnly);
+  }
   const newer = isNewer(release.version, deps.current);
   if (checkOnly && newer) {
     return { status: "available", current: deps.current, latest: release.version };
@@ -673,4 +757,136 @@ export async function update(
   } finally {
     unlock();
   }
+}
+
+/**
+ * Brings a standalone bundle to `release`. The new bundle is downloaded,
+ * checked against the signed manifest, unpacked and run next to the live one.
+ * Only then does `<root>/lib/brontes` move to `brontes.prev` and the new one
+ * take its place. When the new `brontes-lab` does not start from `<root>/bin`,
+ * the old bundle goes back.
+ */
+async function updateBundle(
+  deps: UpdateDeps,
+  install: BundleInstall,
+  release: Release,
+  checkOnly: boolean,
+): Promise<UpdateResult> {
+  if (!isNewer(release.version, deps.current)) {
+    return { status: "current", version: deps.current };
+  }
+  if (checkOnly) {
+    return { status: "available", current: deps.current, latest: release.version };
+  }
+  const unlock = lockInstall(install.binDir);
+  try {
+    // Another update can have finished since this process started.
+    const onDisk = readBundleMarker(install.bundleRoot)?.version ?? deps.current;
+    if (!isNewer(release.version, onDisk)) {
+      return { status: "current", version: onDisk };
+    }
+    return await installBundle(deps, install, release, onDisk);
+  } finally {
+    unlock();
+  }
+}
+
+async function installBundle(
+  deps: UpdateDeps,
+  install: BundleInstall,
+  release: Release,
+  from: string,
+): Promise<UpdateResult> {
+  const asset = `brontes-bundle-${install.target}.tar.gz`;
+  const entry = release.assets[asset];
+  if (entry === undefined) {
+    throw new Error(`update.json of ${release.version} has no ${asset}`);
+  }
+  const staging = fs.mkdtempSync(path.join(path.dirname(install.bundleRoot), ".brontes-update-"));
+  try {
+    const data = await deps.fetch(downloadUrl(release.version, asset), entry.size, DOWNLOAD_TIMEOUT_MS);
+    const sha256 = crypto.createHash("sha256").update(data).digest("hex");
+    if (data.length !== entry.size || sha256 !== entry.sha256) {
+      throw new Error(`${asset} does not match update.json`);
+    }
+    const archive = path.join(staging, asset);
+    fs.writeFileSync(archive, data);
+    const code = await deps.run("tar", ["-xzf", archive, "-C", staging, "--no-same-owner"], deps.env);
+    if (code !== 0) {
+      throw new Error(`tar could not unpack ${asset}: exit code ${code}`);
+    }
+    const next = path.join(staging, "brontes");
+    const marker = readBundleMarker(next);
+    if (marker?.version !== release.version || marker.target !== install.target) {
+      throw new Error(`${asset} is not the ${install.target} bundle of ${release.version}`);
+    }
+    await probeBundle(next, release.version);
+
+    const links = missingCommandLinks(install, marker.commands ?? BUNDLE_COMMANDS);
+
+    // The new bundle runs. Only now does anything of the install change.
+    // The swap, the new links and the live check succeed together, or all go back.
+    const previous = `${install.bundleRoot}.prev`;
+    fs.rmSync(previous, { recursive: true, force: true });
+    fs.renameSync(install.bundleRoot, previous);
+    const linked: string[] = [];
+    try {
+      fs.renameSync(next, install.bundleRoot);
+      for (const { link, target } of links) {
+        fs.symlinkSync(target, link);
+        linked.push(link);
+      }
+      const live = await versionOf(path.join(install.binDir, "brontes-lab"));
+      if (live !== release.version) {
+        throw new Error(`after the update, brontes-lab reported "${live}"; expected "${release.version}"`);
+      }
+    } catch (error) {
+      for (const link of linked) {
+        fs.rmSync(link, { force: true });
+      }
+      if (fs.lstatSync(install.bundleRoot, { throwIfNoEntry: false }) !== undefined) {
+        fs.renameSync(install.bundleRoot, path.join(staging, "failed"));
+      }
+      fs.renameSync(previous, install.bundleRoot);
+      throw new Error(`${message(error)}. ${from} was put back`);
+    }
+    return { status: "updated", from, to: release.version, kept: [previous], skipped: [] };
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+/** Runs the commands of an unpacked bundle and compares their versions with `version`. */
+async function probeBundle(bundleRoot: string, version: string): Promise<void> {
+  const bin = path.join(bundleRoot, "bin");
+  const checks: Array<[string, string[]]> = [
+    ["brontes", [`brontes ${version}`, `pickforge ${version}`]],
+    ["brontes-viewer", [`brontes-viewer ${version}`, `pickforge-viewer ${version}`]],
+    ["brontes-lab", [version]],
+  ];
+  for (const [name, accepted] of checks) {
+    const reported = await versionOf(path.join(bin, name));
+    if (!accepted.includes(reported)) {
+      throw new Error(`the new ${name} reported "${reported}"; expected "${accepted[0]}"`);
+    }
+  }
+}
+
+/**
+ * The links to add in `<root>/bin` for the commands of the bundle that are not
+ * there yet. It throws, before anything changes, when a command is a folder.
+ */
+function missingCommandLinks(install: BundleInstall, commands: string[]): Array<{ link: string; target: string }> {
+  const links: Array<{ link: string; target: string }> = [];
+  for (const name of commands) {
+    const link = path.join(install.binDir, name);
+    const stat = fs.lstatSync(link, { throwIfNoEntry: false });
+    if (stat?.isDirectory() === true) {
+      throw new Error(`${link} is a directory, so the ${name} command cannot go there`);
+    }
+    if (stat === undefined) {
+      links.push({ link, target: path.join("..", "lib", "brontes", "bin", name) });
+    }
+  }
+  return links;
 }

@@ -15,6 +15,7 @@ import {
   listSessions,
   processIdentityMatches,
   redactSecrets,
+  runtimeExecArgs,
   sanitizeErrorText,
   type EnvLike,
   type SessionRecord,
@@ -584,6 +585,7 @@ function spawnDevtoolsRelayChild(opts: RunDevtoolsMcpRelayOptions): RelayChild {
   const child = (opts.spawnProcess ?? spawn)(
     process.execPath,
     [
+      ...runtimeExecArgs(),
       "--input-type=module",
       "-e",
       DEVTOOLS_MCP_BOOTSTRAP,

@@ -28,13 +28,13 @@ The stable npm package installs the TypeScript lab commands without the Rust CLI
 npm install -g pickforge
 ```
 
-Use the installer above for the Rust CLI as well. It installs the stable
-`pickforge` release and downloads the matching Rust release.
-
-The installer adds three commands side by side: `pickforge` (Rust),
-`pickforge-lab` (TypeScript lab CLI), and `pickforge-mcp` (MCP stdio server).
-It verifies the Rust binary's SHA-256 checksum and never uses sudo. The lab is
-Linux-only; the Rust CLI also ships for Apple silicon macOS.
+Use the installer above for the Rust CLI as well. It needs no Node.js, npm or
+bun. On Linux x86_64 it installs the standalone bundle into `~/.local`, with
+its own runtime: `brontes` (Rust), `brontes-lab` (TypeScript lab CLI),
+`brontes-mcp` (MCP stdio server) and `brontes-viewer`, each also under its
+`pickforge` name. It checks every download against the signed `update.json`
+and never uses sudo. The lab is Linux-only; on Apple silicon macOS the
+installer adds the Rust CLI only.
 
 The Chrome DevTools relay requires Node.js `^20.19.0`, `^22.12.0`, or `>=23.0.0`.
 

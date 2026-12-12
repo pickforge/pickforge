@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { runtimeExecArgs } from "@pickforge/lab-core";
 
 export interface SupervisedBrowserCommand {
   command: string;
@@ -43,6 +44,6 @@ export function buildSupervisedBrowserCommand(
   }
   return {
     command: nodePath,
-    args: [scriptPath, cdp.endpointFile, cdp.socketPath, binaryPath, ...browserArgs],
+    args: [...runtimeExecArgs(), scriptPath, cdp.endpointFile, cdp.socketPath, binaryPath, ...browserArgs],
   };
 }

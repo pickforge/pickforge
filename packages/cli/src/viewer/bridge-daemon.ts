@@ -10,6 +10,7 @@ import {
   stopOwnedDaemonGroup,
   processIdentityMatches,
   readProcessIdentity,
+  runtimeExecArgs,
   stopProcessGroupVerified,
   type DesktopSessionInfo,
   type DirHandle,
@@ -239,7 +240,7 @@ async function startBridge(
     startup;
   const daemon = await startDaemon(
     process.execPath,
-    [cliEntry, "internal", "viewer-bridge", "--session", sessionId],
+    [...runtimeExecArgs(), cliEntry, "internal", "viewer-bridge", "--session", sessionId],
     {
       logDir: sessionDataDir(sessionId, registryEnv),
       name: "viewer-bridge",
