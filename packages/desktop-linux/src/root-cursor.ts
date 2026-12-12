@@ -1,8 +1,9 @@
 import { performance } from "node:perf_hooks";
 import { request, X11Wire } from "./x11-wire.js";
 
-const SIZE = 32;
-const HOT = 5;
+const SIZE = 48;
+// Move the bitmap and its hotspot together to pad the shadow on every side.
+const HOT = 12;
 
 // Same rounded kite as the native viewer, in logical pixels.
 function distance(x: number, y: number): number {
@@ -68,6 +69,10 @@ function upload(wire: X11Wire, root: number, pixmap: number, msb: boolean): void
   gc.writeUInt32LE(pixmap + 1, 4);
   gc.writeUInt32LE(pixmap, 8);
   wire.send(gc);
+  wire.send(cursorImage(pixmap, msb));
+}
+
+export function cursorImage(pixmap: number, msb: boolean): Buffer {
   const image = request(72, 24 + SIZE * SIZE * 4, 2); // PutImage, ZPixmap
   image.writeUInt32LE(pixmap, 4);
   image.writeUInt32LE(pixmap + 1, 8);
@@ -79,7 +84,7 @@ function upload(wire: X11Wire, root: number, pixmap: number, msb: boolean): void
     if (msb) image.writeUInt32BE(pixel, 24 + i * 4);
     else image.writeUInt32LE(pixel, 24 + i * 4);
   }
-  wire.send(image);
+  return image;
 }
 
 /** Only called after Xvfb claims its reserved socket. No DISPLAY lookup,

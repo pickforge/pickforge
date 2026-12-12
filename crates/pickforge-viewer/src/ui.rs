@@ -801,7 +801,7 @@ impl Nameplate {
         })
     }
 
-    fn draw(&self, canvas: &mut Canvas, text: &mut Text, m: Metrics, remaining: Option<u64>) {
+    fn draw(&self, canvas: &mut Canvas, text: &mut Text, m: Metrics, elapsed: Option<u64>) {
         let r = self.rect;
         canvas.float(r, r.h as f32 / 2.0, palette::SURFACE_2);
         let size = m.round(if self.human { 24.0 } else { 32.0 });
@@ -821,7 +821,7 @@ impl Nameplate {
                 palette::TEXT,
             )
         });
-        let time = remaining.map(|s| format!("{:02}:{:02}", s / 60, s % 60));
+        let time = elapsed.map(|s| format!("{:02}:{:02}", s / 60, s % 60));
         let detail = time.as_deref().unwrap_or(&self.detail);
         text.with_face(text.mono, |t| {
             t.draw(
@@ -850,6 +850,9 @@ fn fit_face(
     })
 }
 
+/// Logical height of the 48 px nameplate and its two 10 px margins.
+pub const CONTROL_GUTTER: u32 = 68;
+
 impl Bar {
     pub fn layout(
         area: Rect,
@@ -874,7 +877,7 @@ impl Bar {
             BarKind::Watch { take: false } | BarKind::Attention { thumbnail: false } => {
                 (&[], &[Close, Collapse, Fullscreen])
             }
-            BarKind::Control => (&[ReturnControl, Paste], &[Fullscreen]),
+            BarKind::Control => (&[ReturnControl, Paste, Fullscreen], &[]),
         };
         let mut row = |items: &[Button], y: i32| {
             let mut right = area.right() - margin;
@@ -928,10 +931,10 @@ impl Bar {
         text: &mut Text,
         hover: Option<Button>,
         pressed: Option<Button>,
-        remaining: Option<u64>,
+        elapsed: Option<u64>,
     ) {
         if let Some(plate) = &self.plate {
-            plate.draw(canvas, text, m, remaining);
+            plate.draw(canvas, text, m, elapsed);
         }
         for &(button, r) in &self.buttons {
             draw_button(
@@ -1747,6 +1750,10 @@ mod tests {
                 );
                 for (i, (_, r)) in bar.buttons.iter().enumerate() {
                     assert_eq!(r.intersect(&area), *r);
+                    if kind == BarKind::Control {
+                        let top = area.bottom() - m.round(CONTROL_GUTTER as f64) as i32;
+                        assert!(r.y >= top && plate.rect.y >= top);
+                    }
                     assert!(r.intersect(&plate.rect).is_empty());
                     assert!(bar.buttons[..i]
                         .iter()

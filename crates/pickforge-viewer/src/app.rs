@@ -498,7 +498,12 @@ impl App {
                 let size = m.size().to_logical::<f64>(m.scale_factor());
                 ((size.width * 0.9) as u32, (size.height * 0.9) as u32)
             });
-        geometry::expanded_size(self.session.0, self.session.1, 0, limit)
+        let gutter = if self.controller.controlling() {
+            ui::CONTROL_GUTTER
+        } else {
+            0
+        };
+        geometry::expanded_size(self.session.0, self.session.1, gutter, limit)
     }
 
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
@@ -801,6 +806,22 @@ impl App {
         });
     }
 
+    /// The guest image ends above this strip. Clip all viewer controls,
+    /// their shadows and frame rounding to the same bounds.
+    fn control_gutter(&self) -> Option<Rect> {
+        if !self.controller.forwarding(self.mode) {
+            return None;
+        }
+        // Status pills sit just above the buttons while a message is visible.
+        let extra = if self.status_text().is_some() { 30 } else { 0 };
+        let height = self
+            .metrics
+            .round((ui::CONTROL_GUTTER + extra) as f64)
+            .min(self.size.height);
+        let top = self.size.height - height;
+        Some(Rect::new(0, top as i32, self.size.width, height))
+    }
+
     fn relayout(&mut self) {
         let (w, h) = (self.size.width, self.size.height);
         self.update_pause();
@@ -813,7 +834,9 @@ impl App {
         self.canvas.resize((w * h) as usize, palette::SURFACE);
         let content = Rect::new(0, 0, w, h);
         self.layout_overlays(content);
-        let area = if self.banner.is_some() {
+        let area = if let Some(gutter) = self.control_gutter() {
+            Rect::new(0, 0, w, gutter.y as u32)
+        } else if self.banner.is_some() {
             Rect::new(
                 (w / 50) as i32,
                 (h / 50) as i32,
@@ -913,7 +936,7 @@ impl App {
     fn set_status(&mut self, status: Option<StatusCode>) {
         if self.status != status {
             self.status = status;
-            self.damage_all();
+            self.relayout();
         }
     }
 
@@ -1278,7 +1301,7 @@ impl App {
 
     fn show_note(&mut self, note: Note) {
         self.controller.show(note, Instant::now());
-        self.damage_all();
+        self.relayout();
     }
 
     /// Gives up a clipboard read that did not answer in time. Returns when
@@ -1395,13 +1418,6 @@ impl App {
             return None;
         }
         let (x, y) = self.pointer?;
-        if self
-            .bar
-            .as_ref()
-            .is_some_and(|bar| bar.on_plate(x, y) || bar.hit(x, y).is_some())
-        {
-            return None;
-        }
         let (sx, sy) = geometry::session_point(self.image, self.session.0, self.session.1, x, y)?;
         Some((sx as i32, sy as i32))
     }
@@ -1825,7 +1841,8 @@ impl App {
         };
         let hover_t = self.hover_anim.value;
         let m = self.metrics;
-        let countdown = self.controller.countdown(now);
+        let gutter = self.control_gutter();
+        let hold = gutter.and_then(|_| self.controller.hold_display(now));
         let mut canvas = Canvas::new(&mut self.canvas, w, h, clip);
         canvas.fill(
             clip,
@@ -1857,7 +1874,7 @@ impl App {
                     age,
                 );
             }
-            canvas.clip = clip;
+            canvas.clip = gutter.map_or(clip, |area| clip.intersect(&area));
             if let Some(banner) = &self.banner {
                 canvas.round_frame(self.image, m.px(22.0));
                 canvas.blend_fill(clip, palette::SURFACE, 207);
@@ -1877,7 +1894,7 @@ impl App {
                     &mut self.text,
                     self.hover,
                     self.pressed,
-                    countdown.map(|c| c.0),
+                    hold.map(|c| c.0),
                 );
             }
             if let Some(label) = status {
@@ -1898,11 +1915,15 @@ impl App {
         if self.mode == Mode::Thumbnail {
             ui::draw_thumbnail_border(&mut canvas, frame, m, border_status, hover_t);
         }
-        canvas.round_frame(frame, m.px(22.0));
-        if let Some((_, fraction)) = countdown {
+        if let Some((_, fraction)) = hold {
             let width = (fraction * w as f32).round() as u32;
-            canvas.fill(Rect::new(0, h as i32 - 2, width, 2), palette::EMBER);
+            let height = m.round(2.0).max(2);
+            canvas.fill(
+                Rect::new(0, h as i32 - height as i32, width, height),
+                palette::EMBER,
+            );
         }
+        canvas.round_frame(frame, m.px(22.0));
     }
 }
 

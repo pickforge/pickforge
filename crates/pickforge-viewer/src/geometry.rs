@@ -90,9 +90,19 @@ pub fn session_point(
     if image.is_empty() || !image.contains(px, py) {
         return None;
     }
-    let sx = ((px - image.x as f64) * session_w as f64 / image.w as f64).floor() as u32;
-    let sy = ((py - image.y as f64) * session_h as f64 / image.h as f64).floor() as u32;
-    Some((sx.min(session_w - 1), sy.min(session_h - 1)))
+    // With a downscaled image, integer pointer coordinates would otherwise
+    // stop short of the last row and column (including edge scrollbars).
+    let map = |p: f64, size: u32, source: u32| {
+        if size > 1 && p >= (size - 1) as f64 {
+            source - 1
+        } else {
+            (p * source as f64 / size as f64).floor() as u32
+        }
+    };
+    Some((
+        map(px - image.x as f64, image.w, session_w),
+        map(py - image.y as f64, image.h, session_h),
+    ))
 }
 
 /// Maps a session position to the window, the inverse of

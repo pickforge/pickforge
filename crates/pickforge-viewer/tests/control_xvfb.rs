@@ -74,7 +74,7 @@ impl Rig {
         let mut rig = Rig::start(class, "self");
         rig.grant("L1", 10_000);
         assert_eq!(rig.viewer.expect("mode")["mode"], "expanded");
-        rig.window = rig.screen.wait_size(class, 640, 480);
+        rig.window = rig.screen.wait_size(class, 640, 548);
         rig.screen.focus(rig.window);
         rig
     }
@@ -258,8 +258,9 @@ fn return_control_releases_before_asking() {
     // The button release goes to the session; Shift stays held.
     rig.screen.button(1, false);
     assert!(wait_until(WAIT, || rig.listener.buttons_down() == 0));
-    // Return control floats at the lower right.
-    rig.screen.click(rig.window.x + 580, rig.window.y + 446);
+    // Return control sits at the right of the gutter.
+    rig.screen
+        .click(rig.window.x + 580, rig.window.y + rig.window.h as i32 - 34);
     assert_eq!(rig.viewer.expect("returnRequested")["reason"], "button");
     rig.assert_released();
     rig.screen.key(SHIFT_L, false);
@@ -320,7 +321,7 @@ fn thumbnail_and_letterbox_never_forward() {
         .collect();
     assert!(presses.is_empty(), "thumbnail forwarded {presses:?}");
 
-    // Wider than the session: 80 px of letterbox on each side.
+    // A 68 px gutter leaves a 549 × 412 image centered horizontally.
     rig.viewer
         .send(r#"{"cmd":"setMode","mode":"expanded","width":800,"height":480}"#);
     assert_eq!(rig.viewer.expect("mode")["mode"], "expanded");
@@ -340,15 +341,26 @@ fn thumbnail_and_letterbox_never_forward() {
         "letterbox or nameplate forwarded {presses:?}"
     );
 
-    // The image maps through the scale and the letterbox.
-    rig.screen.click(rig.window.x + 80 + 100, rig.window.y + 50);
-    assert!(wait_until(WAIT, || {
-        rig.listener.poll();
-        rig.listener
-            .events
-            .iter()
-            .any(|e| matches!(e, Event::ButtonPress(b) if (b.root_x, b.root_y) == (100, 50)))
-    }));
+    // Every corner and an interior point map through the scale and letterbox.
+    for (x, y, guest) in [
+        (125, 0, (0, 0)),
+        (673, 0, (639, 0)),
+        (125, 411, (0, 479)),
+        (673, 411, (639, 479)),
+        (225, 50, (116, 58)),
+    ] {
+        rig.screen.click(rig.window.x + x, rig.window.y + y);
+        assert!(
+            wait_until(WAIT, || {
+                rig.listener.poll();
+                rig.listener
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, Event::ButtonPress(b) if (b.root_x, b.root_y) == guest))
+            }),
+            "click at {x},{y} missed {guest:?}"
+        );
+    }
     rig.assert_types(KEY_A, "a");
 }
 
@@ -502,18 +514,63 @@ fn check_grant(rig: &mut Rig, window: Placed) {
         "human cursor"
     );
 
-    assert!(
-        wait_until(WAIT, || {
-            let shot = rig.screen.shot();
-            near(at(&shot, window, 40, window.h - 1), EMBER, 12)
-                && !near(at(&shot, window, 600, window.h - 1), EMBER, 12)
-        }),
-        "lease shortens without a session repaint"
-    );
+    for x in [45, 593] {
+        assert_near(&shot, window, x, 0, BLUE, "top corner");
+        assert_near(&shot, window, x, 411, YELLOW, "bottom corner");
+    }
+    for x in [0, window.w - 1] {
+        assert!(
+            !near(at(&shot, window, x, window.h - 1), EMBER, 12),
+            "rounded fuse"
+        );
+    }
     save(&rig.screen.shot(), window, "control-bar.png");
     rig.revoke("L1", "lease-lost");
     thread::sleep(Duration::from_millis(300));
     save(&rig.screen.shot(), window, "status-ended.png");
+}
+
+#[test]
+fn renewal_keeps_the_clock_running_and_only_a_late_heartbeat_burns_the_fuse() {
+    if !xvfb_ready("control_renewal") {
+        return;
+    }
+    let class = "pickforge-viewer-renewal";
+    let mut rig = Rig::start(class, "self");
+    rig.viewer.send(r#"{"cmd":"setMode","mode":"expanded"}"#);
+    rig.viewer.expect("mode");
+    let window = rig.screen.wait_size(class, 640, 480);
+    let clock = |shot: &pickforge_viewer::capture::Frame| {
+        let mut pixels = Vec::new();
+        for y in window.h - 32..window.h - 18 {
+            pixels.extend((48..85).map(|x| at(shot, window, x, y)));
+        }
+        pixels
+    };
+    rig.grant("L1", 4000);
+    let mut shot = rig.screen.wait_color(window, 610, window.h - 1, EMBER);
+    let zero = clock(&shot);
+    for _ in 0..2 {
+        let previous = clock(&shot);
+        assert!(
+            wait_until(WAIT, || {
+                shot = rig.screen.shot();
+                assert_near(&shot, window, 610, window.h - 1, EMBER, "full fuse");
+                clock(&shot) != previous
+            }),
+            "elapsed seconds did not advance"
+        );
+        assert_ne!(clock(&shot), zero, "renewal reset elapsed seconds");
+        rig.grant("L1", 4000);
+    }
+    assert!(
+        wait_until(WAIT, || {
+            let shot = rig.screen.shot();
+            near(at(&shot, window, 160, window.h - 1), EMBER, 12)
+                && !near(at(&shot, window, 320, window.h - 1), EMBER, 12)
+        }),
+        "the fuse must burn down after a missed heartbeat"
+    );
 }
 
 #[test]

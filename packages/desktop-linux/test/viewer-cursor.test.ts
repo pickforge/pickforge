@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { expect, it, vi } from "vitest";
 import { stopProcessGroupVerified } from "@pickforge/lab-core";
 import { buildVncArgs, startVnc, type VncHandle } from "../src/vnc.js";
+import { cursorImage } from "../src/root-cursor.js";
 import { findOnPath } from "../src/util.js";
 import {
   allocateDisplay,
@@ -207,6 +208,18 @@ async function snapshotWithCursorAt(
   return pixels;
 }
 
+it("leaves every edge of the root cursor transparent", () => {
+  const image = cursorImage(1, false);
+  const size = image.readUInt16LE(12);
+  expect(size).toBe(48);
+  expect(image.readUInt16LE(14)).toBe(size);
+  const alpha = (x: number, y: number) => image[24 + 4 * (y * size + x) + 3];
+  for (let i = 0; i < size; i++) {
+    expect([alpha(i, 0), alpha(i, size - 1), alpha(0, i), alpha(size - 1, i)])
+      .toEqual([0, 0, 0, 0]);
+  }
+});
+
 async function checkRootCursor(display: string): Promise<ChildProcess> {
   // Read the cursor left on the root after the startup connection closed.
   const client = spawn(
@@ -252,7 +265,7 @@ xlib.XCloseDisplay(connection)
     { stdio: ["pipe", "pipe", "inherit"] },
   );
   const [ready] = await once(client.stdout!, "data");
-  expect(ready.toString().trim()).toBe("32 32 5 5 True True");
+  expect(ready.toString().trim()).toBe("48 48 12 12 True True");
   return client;
 }
 
