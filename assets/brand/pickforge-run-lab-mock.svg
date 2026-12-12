@@ -1,138 +1,138 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="720" viewBox="0 0 1200 720" fill="none" role="img" aria-label="Pickforge run lab mock">
   <title>PICKFORGE · RUN LAB</title>
   <defs>
-    <clipPath id="frame"><rect width="1200" height="720" rx="14"/></clipPath>
+    <clipPath id="frame"><rect width="1200" height="720" rx="22"/></clipPath>
   </defs>
 
-  <!-- window frame -->
-  <rect width="1200" height="720" rx="14" fill="#0A0A0B"/>
-  <rect x="0.5" y="0.5" width="1199" height="719" rx="13.5" stroke="#F2F2F3" stroke-opacity="0.14"/>
+  <!-- window frame (Pontilhado dark ground) -->
+  <rect width="1200" height="720" rx="22" fill="#0A0A0B"/>
+  <rect x="0.5" y="0.5" width="1199" height="719" rx="21.5" stroke="#FFFFFF" stroke-opacity="0.10"/>
 
   <g clip-path="url(#frame)">
-    <!-- chrome -->
-    <circle cx="28" cy="24" r="5" fill="#F2F2F3" fill-opacity="0.15"/>
-    <circle cx="46" cy="24" r="5" fill="#F2F2F3" fill-opacity="0.15"/>
-    <circle cx="64" cy="24" r="5" fill="#F2F2F3" fill-opacity="0.15"/>
-    <text x="92" y="28" font-family="Geist Mono, JetBrains Mono, monospace" font-size="11" letter-spacing="2" fill="#6E6E75">PICKFORGE · RUN LAB</text>
-    <g>
-      <rect x="1018" y="12" width="158" height="24" rx="12" fill="#FF7A1A" fill-opacity="0.05" stroke="#FF7A1A" stroke-opacity="0.3"/>
-      <circle cx="1034" cy="24" r="3" fill="#FF7A1A"/>
-      <text x="1044" y="28" font-family="Geist Mono, JetBrains Mono, monospace" font-size="10" letter-spacing="1.8" fill="#FF7A1A">SESSION LIVE</text>
+    <!-- top chrome: Brontes Eye mark + mono title + single ember status pill -->
+    <g transform="translate(24 14) scale(0.5)">
+      <mask id="mock-eye-chip">
+        <rect width="48" height="48" fill="#fff"/>
+        <circle cx="22.5" cy="22.5" r="4.6" fill="#000"/>
+        <circle cx="38" cy="31.5" r="10.2" fill="#000"/>
+      </mask>
+      <g fill="#E9E6DF" mask="url(#mock-eye-chip)">
+        <path d="M3.765 22.5A24 24 0 0 1 41.235 22.5A24 24 0 0 1 3.765 22.5Z"/>
+      </g>
+      <circle cx="38.5" cy="32" r="6.3" fill="#FF7A1A"/>
     </g>
-    <line x1="0" y1="48" x2="1200" y2="48" stroke="#F2F2F3" stroke-opacity="0.08"/>
+    <text x="60" y="30" font-family="'Geist Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11" font-weight="500" letter-spacing="0.12em" fill="#8B8B93">PICKFORGE · RUN LAB</text>
+    <g>
+      <rect x="1032" y="13" width="144" height="26" rx="13" fill="#17171A"/>
+      <circle cx="1049" cy="26" r="3.5" fill="#FF7A1A"/>
+      <text x="1061" y="30" font-family="'Geist Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10" font-weight="500" letter-spacing="0.12em" fill="#F2F2F3">SESSION LIVE</text>
+    </g>
 
     <!-- ===== desktop pane ===== -->
-    <rect x="24" y="72" width="520" height="360" rx="10" fill="#0F0F11" stroke="#F2F2F3" stroke-opacity="0.08"/>
-    <text x="44" y="100" font-family="Geist Mono, JetBrains Mono, monospace" font-size="10" letter-spacing="1.8" fill="#6E6E75">DESKTOP · XVFB :99</text>
-    <text x="524" y="100" text-anchor="end" font-family="Geist Mono, JetBrains Mono, monospace" font-size="10" letter-spacing="1.8" fill="#6E6E75" fill-opacity="0.7">1280×800 · VNC :5900</text>
+    <rect x="24" y="60" width="520" height="372" rx="22" fill="#0F0F11"/>
+    <text x="44" y="90" font-family="'Geist Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10" font-weight="500" letter-spacing="0.12em" fill="#8B8B93">DESKTOP · XVFB :99</text>
+    <text x="524" y="90" text-anchor="end" font-family="'Geist Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10" font-weight="400" letter-spacing="0.08em" fill="#8B8B93">1280×800 · VNC :5900</text>
     <!-- desktop surface -->
-    <rect x="44" y="114" width="480" height="294" rx="6" fill="#0A0A0B" stroke="#F2F2F3" stroke-opacity="0.08"/>
+    <rect x="44" y="106" width="480" height="304" rx="14" fill="#0A0A0B"/>
     <!-- app window inside the desktop -->
-    <rect x="84" y="142" width="320" height="226" rx="8" fill="#141417" stroke="#F2F2F3" stroke-opacity="0.14"/>
-    <circle cx="100" cy="158" r="3.5" fill="#F2F2F3" fill-opacity="0.15"/>
-    <circle cx="113" cy="158" r="3.5" fill="#F2F2F3" fill-opacity="0.15"/>
-    <circle cx="126" cy="158" r="3.5" fill="#F2F2F3" fill-opacity="0.15"/>
-    <text x="142" y="162" font-family="Geist Mono, JetBrains Mono, monospace" font-size="10" letter-spacing="1.4" fill="#6E6E75">EXAMPLE_APP</text>
-    <line x1="84" y1="172" x2="404" y2="172" stroke="#F2F2F3" stroke-opacity="0.08"/>
-    <rect x="104" y="192" width="184" height="12" rx="3" fill="#F2F2F3" fill-opacity="0.22"/>
-    <rect x="104" y="216" width="248" height="9" rx="3" fill="#F2F2F3" fill-opacity="0.10"/>
-    <rect x="104" y="234" width="216" height="9" rx="3" fill="#F2F2F3" fill-opacity="0.10"/>
-    <rect x="104" y="252" width="236" height="9" rx="3" fill="#F2F2F3" fill-opacity="0.10"/>
-    <rect x="104" y="288" width="104" height="30" rx="6" fill="#F2F2F3" fill-opacity="0.08" stroke="#F2F2F3" stroke-opacity="0.14"/>
-    <rect x="220" y="288" width="104" height="30" rx="6" fill="#F2F2F3" fill-opacity="0.04" stroke="#F2F2F3" stroke-opacity="0.08"/>
-    <!-- cursor arrow over the first button -->
-    <path d="M150 296 l0 14 4 -4 3 7 3 -1.5 -3 -6.5 5 0 z" fill="#F2F2F3" fill-opacity="0.85"/>
-    <text x="64" y="392" font-family="Geist Mono, JetBrains Mono, monospace" font-size="10" letter-spacing="1.4" fill="#6E6E75" fill-opacity="0.7">pickforge-lab desktop click 184 302</text>
+    <rect x="84" y="136" width="320" height="226" rx="16" fill="#17171A"/>
+    <text x="104" y="160" font-family="'Geist Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10" font-weight="500" letter-spacing="0.12em" fill="#8B8B93">EXAMPLE_APP</text>
+    <rect x="104" y="184" width="184" height="12" rx="6" fill="#E9E6DF" fill-opacity="0.28"/>
+    <rect x="104" y="210" width="248" height="8" rx="4" fill="#F2F2F3" fill-opacity="0.12"/>
+    <rect x="104" y="228" width="216" height="8" rx="4" fill="#F2F2F3" fill-opacity="0.10"/>
+    <rect x="104" y="246" width="236" height="8" rx="4" fill="#F2F2F3" fill-opacity="0.10"/>
+    <rect x="104" y="286" width="108" height="32" rx="16" fill="#E9E6DF"/>
+    <rect x="130" y="299" width="56" height="6" rx="3" fill="#0A0A0B" fill-opacity="0.7"/>
+    <rect x="224" y="286" width="108" height="32" rx="16" fill="#0F0F11"/>
+    <rect x="252" y="299" width="52" height="6" rx="3" fill="#8B8B93" fill-opacity="0.6"/>
+    <!-- cursor arrow over the primary marble pill -->
+    <path d="M154 296 l0 14 4 -4 3 7 3 -1.5 -3 -6.5 5 0 z" fill="#0A0A0B" stroke="#F2F2F3" stroke-width="1.2" stroke-linejoin="round"/>
+    <text x="64" y="394" font-family="'Geist Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10" letter-spacing="0.06em" fill="#8B8B93">pickforge-lab desktop click 184 302</text>
 
     <!-- ===== android pane ===== -->
-    <rect x="568" y="72" width="240" height="360" rx="10" fill="#0F0F11" stroke="#F2F2F3" stroke-opacity="0.08"/>
-    <text x="588" y="100" font-family="Geist Mono, JetBrains Mono, monospace" font-size="10" letter-spacing="1.8" fill="#6E6E75">ANDROID · PICKFORGE-AVD</text>
+    <rect x="564" y="60" width="244" height="372" rx="22" fill="#0F0F11"/>
+    <text x="584" y="90" font-family="'Geist Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10" font-weight="500" letter-spacing="0.12em" fill="#8B8B93">ANDROID · EMULATOR</text>
     <!-- phone -->
-    <rect x="618" y="114" width="140" height="276" rx="16" fill="#0A0A0B" stroke="#F2F2F3" stroke-opacity="0.2" stroke-width="1.5"/>
-    <rect x="630" y="130" width="116" height="244" rx="6" fill="#141417"/>
+    <rect x="616" y="106" width="140" height="278" rx="24" fill="#0A0A0B" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1.5"/>
+    <rect x="628" y="122" width="116" height="246" rx="14" fill="#17171A"/>
     <!-- status bar -->
-    <rect x="638" y="138" width="26" height="6" rx="2" fill="#F2F2F3" fill-opacity="0.18"/>
-    <rect x="718" y="138" width="20" height="6" rx="2" fill="#F2F2F3" fill-opacity="0.18"/>
+    <rect x="638" y="132" width="26" height="5" rx="2.5" fill="#F2F2F3" fill-opacity="0.22"/>
+    <rect x="716" y="132" width="20" height="5" rx="2.5" fill="#F2F2F3" fill-opacity="0.22"/>
     <!-- app content -->
-    <rect x="638" y="156" width="100" height="34" rx="4" fill="#F2F2F3" fill-opacity="0.07"/>
-    <rect x="638" y="198" width="100" height="22" rx="4" fill="#F2F2F3" fill-opacity="0.05"/>
-    <rect x="638" y="228" width="100" height="22" rx="4" fill="#F2F2F3" fill-opacity="0.05"/>
-    <rect x="638" y="258" width="100" height="22" rx="4" fill="#F2F2F3" fill-opacity="0.05"/>
-    <!-- ember tap point -->
-    <g stroke="#FF7A1A" stroke-opacity="0.7" stroke-width="1.5">
-      <line x1="688" y1="290" x2="688" y2="298"/>
-      <line x1="688" y1="320" x2="688" y2="328"/>
-      <line x1="669" y1="309" x2="677" y2="309"/>
-      <line x1="699" y1="309" x2="707" y2="309"/>
-    </g>
-    <circle cx="688" cy="309" r="5" fill="#FF7A1A"/>
+    <rect x="638" y="150" width="96" height="34" rx="10" fill="#F2F2F3" fill-opacity="0.08"/>
+    <rect x="638" y="194" width="96" height="22" rx="10" fill="#F2F2F3" fill-opacity="0.06"/>
+    <rect x="638" y="224" width="96" height="22" rx="10" fill="#F2F2F3" fill-opacity="0.06"/>
+    <rect x="638" y="254" width="96" height="22" rx="10" fill="#F2F2F3" fill-opacity="0.06"/>
+    <!-- active tap point (the ember focal point in the scene) -->
+    <circle cx="686" cy="309" r="14" stroke="#FF7A1A" stroke-opacity="0.35" stroke-width="1.5"/>
+    <circle cx="686" cy="309" r="5.5" fill="#FF7A1A"/>
     <!-- nav bar -->
-    <rect x="672" y="362" width="32" height="4" rx="2" fill="#F2F2F3" fill-opacity="0.2"/>
-    <text x="688" y="416" text-anchor="middle" font-family="Geist Mono, JetBrains Mono, monospace" font-size="10" letter-spacing="1.4" fill="#6E6E75" fill-opacity="0.7">tap 540 1180 · emulator-5554</text>
+    <rect x="670" y="356" width="32" height="4" rx="2" fill="#F2F2F3" fill-opacity="0.24"/>
+    <text x="686" y="410" text-anchor="middle" font-family="'Geist Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10" letter-spacing="0.06em" fill="#8B8B93">tap 540 1180 · emulator-5554</text>
 
     <!-- ===== agent terminal pane ===== -->
-    <rect x="832" y="72" width="344" height="360" rx="10" fill="#0F0F11" stroke="#F2F2F3" stroke-opacity="0.08"/>
-    <text x="852" y="100" font-family="Geist Mono, JetBrains Mono, monospace" font-size="10" letter-spacing="1.8" fill="#6E6E75">AGENT TERMINAL</text>
-    <rect x="852" y="114" width="304" height="294" rx="6" fill="#0A0A0B" fill-opacity="0.6" stroke="#F2F2F3" stroke-opacity="0.05"/>
-    <g font-family="Geist Mono, JetBrains Mono, monospace" font-size="12.5">
-      <text x="868" y="144" fill="#F2F2F3">$ pickforge-lab session create \</text>
-      <text x="898" y="162" fill="#F2F2F3" fill-opacity="0.85">--type desktop+android</text>
-      <text x="868" y="188" fill="#FF7A1A">✓ desktop :99 ready</text>
-      <text x="868" y="206" fill="#FF7A1A">✓ emulator-5554 booted</text>
-      <text x="868" y="232" fill="#F2F2F3">$ pickforge-lab android screenshot</text>
-      <text x="868" y="250" fill="#FF7A1A">✓ runs/0042/home.png</text>
-      <text x="868" y="276" fill="#F2F2F3">$ pickforge-lab android tap 540 1180</text>
-      <text x="868" y="294" fill="#FF7A1A">✓ tapped · ui settled</text>
-      <text x="868" y="320" fill="#F2F2F3" fill-opacity="0.7">● agent reading ui-tree…</text>
-      <text x="868" y="346" fill="#F2F2F3">▌</text>
+    <rect x="828" y="60" width="348" height="372" rx="22" fill="#0F0F11"/>
+    <text x="848" y="90" font-family="'Geist Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10" font-weight="500" letter-spacing="0.12em" fill="#8B8B93">AGENT TERMINAL</text>
+    <rect x="848" y="106" width="308" height="304" rx="14" fill="#0A0A0B"/>
+    <g font-family="'Geist Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12">
+      <text x="866" y="138" fill="#F2F2F3">$ pickforge-lab session create \</text>
+      <text x="896" y="156" fill="#F2F2F3" fill-opacity="0.82">--type desktop+android</text>
+      <text x="866" y="184" fill="#E9E6DF">ok desktop :99 ready</text>
+      <text x="866" y="202" fill="#E9E6DF">ok emulator-5554 booted</text>
+      <text x="866" y="232" fill="#F2F2F3">$ pickforge-lab android screenshot</text>
+      <text x="866" y="250" fill="#8B8B93">runs/0042/home.png</text>
+      <text x="866" y="280" fill="#F2F2F3">$ pickforge-lab android tap 540 1180</text>
+      <text x="866" y="298" fill="#E9E6DF">ok tapped · ui settled</text>
+      <text x="866" y="328" fill="#8B8B93">reading ui-tree...</text>
+      <rect x="866" y="346" width="7" height="14" rx="2" fill="#E9E6DF"/>
     </g>
 
     <!-- ===== screenshots pane ===== -->
-    <rect x="24" y="456" width="520" height="216" rx="10" fill="#0F0F11" stroke="#F2F2F3" stroke-opacity="0.08"/>
-    <text x="44" y="484" font-family="Geist Mono, JetBrains Mono, monospace" font-size="10" letter-spacing="1.8" fill="#6E6E75">LIVE SCREENSHOTS · RUNS/0042</text>
+    <rect x="24" y="452" width="520" height="244" rx="22" fill="#0F0F11"/>
+    <text x="44" y="482" font-family="'Geist Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10" font-weight="500" letter-spacing="0.12em" fill="#8B8B93">LIVE SCREENSHOTS · RUNS/0042</text>
     <g>
-      <rect x="44" y="500" width="110" height="118" rx="6" fill="#0A0A0B" stroke="#F2F2F3" stroke-opacity="0.14"/>
-      <rect x="56" y="512" width="86" height="10" rx="3" fill="#F2F2F3" fill-opacity="0.16"/>
-      <rect x="56" y="530" width="70" height="7" rx="2" fill="#F2F2F3" fill-opacity="0.08"/>
-      <rect x="56" y="543" width="78" height="7" rx="2" fill="#F2F2F3" fill-opacity="0.08"/>
-      <rect x="56" y="582" width="40" height="18" rx="4" fill="#F2F2F3" fill-opacity="0.08"/>
-      <text x="44" y="640" font-family="Geist Mono, JetBrains Mono, monospace" font-size="10" fill="#6E6E75">001-launch.png</text>
+      <rect x="44" y="500" width="110" height="140" rx="14" fill="#17171A"/>
+      <rect x="56" y="514" width="86" height="10" rx="5" fill="#E9E6DF" fill-opacity="0.22"/>
+      <rect x="56" y="534" width="70" height="7" rx="3.5" fill="#F2F2F3" fill-opacity="0.10"/>
+      <rect x="56" y="548" width="78" height="7" rx="3.5" fill="#F2F2F3" fill-opacity="0.10"/>
+      <rect x="56" y="606" width="44" height="20" rx="10" fill="#E9E6DF" fill-opacity="0.18"/>
+      <text x="44" y="666" font-family="'Geist Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10" fill="#8B8B93">001-launch.png</text>
     </g>
     <g>
-      <rect x="174" y="500" width="110" height="118" rx="6" fill="#0A0A0B" stroke="#F2F2F3" stroke-opacity="0.14"/>
-      <rect x="186" y="512" width="60" height="10" rx="3" fill="#F2F2F3" fill-opacity="0.16"/>
-      <rect x="186" y="530" width="86" height="7" rx="2" fill="#F2F2F3" fill-opacity="0.08"/>
-      <rect x="186" y="543" width="64" height="7" rx="2" fill="#F2F2F3" fill-opacity="0.08"/>
-      <rect x="186" y="556" width="74" height="7" rx="2" fill="#F2F2F3" fill-opacity="0.08"/>
-      <text x="174" y="640" font-family="Geist Mono, JetBrains Mono, monospace" font-size="10" fill="#6E6E75">002-home.png</text>
+      <rect x="174" y="500" width="110" height="140" rx="14" fill="#17171A"/>
+      <rect x="186" y="514" width="60" height="10" rx="5" fill="#E9E6DF" fill-opacity="0.22"/>
+      <rect x="186" y="534" width="86" height="7" rx="3.5" fill="#F2F2F3" fill-opacity="0.10"/>
+      <rect x="186" y="548" width="64" height="7" rx="3.5" fill="#F2F2F3" fill-opacity="0.10"/>
+      <rect x="186" y="562" width="74" height="7" rx="3.5" fill="#F2F2F3" fill-opacity="0.10"/>
+      <text x="174" y="666" font-family="'Geist Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10" fill="#8B8B93">002-home.png</text>
     </g>
     <g>
-      <rect x="304" y="500" width="110" height="118" rx="6" fill="#0A0A0B" stroke="#F2F2F3" stroke-opacity="0.14"/>
-      <rect x="316" y="512" width="78" height="10" rx="3" fill="#F2F2F3" fill-opacity="0.16"/>
-      <rect x="316" y="530" width="56" height="7" rx="2" fill="#F2F2F3" fill-opacity="0.08"/>
-      <rect x="316" y="582" width="54" height="18" rx="4" fill="#F2F2F3" fill-opacity="0.08"/>
-      <text x="304" y="640" font-family="Geist Mono, JetBrains Mono, monospace" font-size="10" fill="#6E6E75">003-tap.png</text>
+      <rect x="304" y="500" width="110" height="140" rx="14" fill="#17171A"/>
+      <rect x="316" y="514" width="78" height="10" rx="5" fill="#E9E6DF" fill-opacity="0.22"/>
+      <rect x="316" y="534" width="56" height="7" rx="3.5" fill="#F2F2F3" fill-opacity="0.10"/>
+      <rect x="316" y="606" width="54" height="20" rx="10" fill="#E9E6DF" fill-opacity="0.18"/>
+      <text x="304" y="666" font-family="'Geist Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10" fill="#8B8B93">003-tap.png</text>
     </g>
     <g>
-      <rect x="434" y="500" width="110" height="118" rx="6" fill="#0A0A0B" stroke="#F2F2F3" stroke-opacity="0.14"/>
-      <rect x="446" y="512" width="70" height="10" rx="3" fill="#F2F2F3" fill-opacity="0.16"/>
-      <rect x="446" y="530" width="84" height="7" rx="2" fill="#F2F2F3" fill-opacity="0.08"/>
-      <rect x="446" y="543" width="58" height="7" rx="2" fill="#F2F2F3" fill-opacity="0.08"/>
-      <rect x="446" y="556" width="76" height="7" rx="2" fill="#F2F2F3" fill-opacity="0.08"/>
-      <text x="434" y="640" font-family="Geist Mono, JetBrains Mono, monospace" font-size="10" fill="#6E6E75">004-settled.png</text>
+      <rect x="434" y="500" width="110" height="140" rx="14" fill="#17171A"/>
+      <rect x="446" y="514" width="70" height="10" rx="5" fill="#E9E6DF" fill-opacity="0.22"/>
+      <rect x="446" y="534" width="84" height="7" rx="3.5" fill="#F2F2F3" fill-opacity="0.10"/>
+      <rect x="446" y="548" width="58" height="7" rx="3.5" fill="#F2F2F3" fill-opacity="0.10"/>
+      <rect x="446" y="562" width="76" height="7" rx="3.5" fill="#F2F2F3" fill-opacity="0.10"/>
+      <text x="434" y="666" font-family="'Geist Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10" fill="#8B8B93">004-settled.png</text>
     </g>
 
     <!-- ===== logs pane ===== -->
-    <rect x="568" y="456" width="608" height="216" rx="10" fill="#0F0F11" stroke="#F2F2F3" stroke-opacity="0.08"/>
-    <text x="588" y="484" font-family="Geist Mono, JetBrains Mono, monospace" font-size="10" letter-spacing="1.8" fill="#6E6E75">LOGS · LOGCAT · SECRETS REDACTED</text>
-    <g font-family="Geist Mono, JetBrains Mono, monospace" font-size="12">
-      <text x="588" y="514" fill="#F2F2F3" fill-opacity="0.6">00:12:01.123 I ActivityManager  Displayed com.example.app/.MainActivity</text>
-      <text x="588" y="536" fill="#F2F2F3" fill-opacity="0.6">00:12:01.480 D OkHttp           Authorization: [REDACTED]</text>
-      <text x="588" y="558" fill="#F2F2F3" fill-opacity="0.6">00:12:02.044 I Choreographer    Skipped 0 frames</text>
-      <text x="588" y="580" fill="#F2F2F3" fill-opacity="0.6">00:12:02.391 I InputDispatcher  MotionEvent DOWN (540, 1180)</text>
-      <text x="588" y="602" fill="#F2F2F3" fill-opacity="0.6">00:12:02.815 I Pickforge          ui settled · idle 412ms</text>
-      <text x="588" y="624" fill="#F2F2F3" fill-opacity="0.6">00:12:03.310 I Pickforge          screenshot → runs/0042/004-settled.png</text>
-      <text x="588" y="652" fill="#6E6E75">— tail · 6 of 1,204 lines</text>
+    <rect x="564" y="452" width="612" height="244" rx="22" fill="#0F0F11"/>
+    <text x="584" y="482" font-family="'Geist Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10" font-weight="500" letter-spacing="0.12em" fill="#8B8B93">LOGS · LOGCAT · SECRETS REDACTED</text>
+    <g font-family="'Geist Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12">
+      <text x="584" y="516" fill="#F2F2F3" fill-opacity="0.72">00:12:01.123 I ActivityManager  Displayed com.example.app/.MainActivity</text>
+      <text x="584" y="540" fill="#F2F2F3" fill-opacity="0.72">00:12:01.480 D OkHttp           Authorization: [REDACTED]</text>
+      <text x="584" y="564" fill="#F2F2F3" fill-opacity="0.72">00:12:02.044 I Choreographer    Skipped 0 frames</text>
+      <text x="584" y="588" fill="#F2F2F3" fill-opacity="0.72">00:12:02.391 I InputDispatcher  MotionEvent DOWN (540, 1180)</text>
+      <text x="584" y="612" fill="#F2F2F3" fill-opacity="0.72">00:12:02.815 I Pickforge        ui settled · idle 412ms</text>
+      <text x="584" y="636" fill="#F2F2F3" fill-opacity="0.72">00:12:03.310 I Pickforge        screenshot → runs/0042/004-settled.png</text>
+      <text x="584" y="668" fill="#8B8B93">— tail · 6 of 1,204 lines</text>
     </g>
   </g>
 </svg>
