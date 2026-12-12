@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, it } from "vitest";
@@ -13,9 +13,37 @@ import {
 import { unusedTestDisplay } from "../../desktop-linux/test/test-resources.js";
 import { ensureCliBuilt } from "./build-once.js";
 import { readViewerLines } from "../src/viewer/native-host.js";
-import { nativeViewerVersion } from "../src/viewer/native.js";
+import { nativeViewerVersion, nativeViewerProtocolVersion } from "../src/viewer/native.js";
 
-const binary = findOnPath("pickforge-viewer");
+function matchesCheckoutViewer(candidate: string): boolean {
+  try {
+    fs.accessSync(candidate, fs.constants.X_OK);
+  } catch {
+    return false;
+  }
+  const probe = (flag: string, expected: string): boolean => {
+    const result = spawnSync(candidate, [flag], { encoding: "utf8", timeout: 2_000 });
+    return result.status === 0 && result.stdout.trim() === expected;
+  };
+  return probe("--version", `pickforge-viewer ${nativeViewerVersion}`)
+    && probe("--protocol-version", `pickforge-viewer-protocol ${nativeViewerProtocolVersion}`);
+}
+
+/** Prefer a viewer built from this checkout over an older installed release on PATH (#491). */
+function resolveLiveViewerBinary(): string | null {
+  const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
+  const candidates = [
+    path.join(repoRoot, "target", "release", "pickforge-viewer"),
+    path.join(repoRoot, "target", "debug", "pickforge-viewer"),
+  ];
+  const onPath = findOnPath("pickforge-viewer");
+  if (onPath !== null && !candidates.includes(onPath)) candidates.push(onPath);
+  return candidates.find(matchesCheckoutViewer) ?? null;
+}
+
+const binary = resolveLiveViewerBinary();
+const viewerHint =
+  "PICKFORGE_REQUIRE_VIEWER requires a protocol-matched pickforge-viewer (build with: cargo build -p pickforge-viewer --release)";
 const required = process.env.PICKFORGE_REQUIRE_VIEWER === "1";
 const imageCommand = findOnPath("magick") ?? findOnPath("convert");
 const missing = ["Xvfb", "xdotool", "xterm"].filter((name) => findOnPath(name) === null);
@@ -42,7 +70,7 @@ afterEach(async () => {
 });
 
 it.skipIf(binary === null && !required)("real viewer draws the watched frame on a second explicit lab display", async () => {
-  expect(binary, "PICKFORGE_REQUIRE_VIEWER requires pickforge-viewer on PATH").not.toBeNull();
+  expect(binary, viewerHint).not.toBeNull();
   expect(missing, "Live viewer dependencies must be present").toEqual([]);
   root = fs.mkdtempSync(path.join(os.tmpdir(), "pf-viewer-live-"));
   const env = { ...process.env, PICKFORGE_HOME: root };
@@ -118,7 +146,7 @@ function alive(host: NativeViewerHostIdentity): boolean {
 }
 
 it.skipIf(binary === null && !required)("two viewers expand, collapse and close on their own and show their session", async () => {
-  expect(binary, "PICKFORGE_REQUIRE_VIEWER requires pickforge-viewer on PATH").not.toBeNull();
+  expect(binary, viewerHint).not.toBeNull();
   expect(missing, "Live viewer dependencies must be present").toEqual([]);
   await ensureCliBuilt();
   const cliEntry = fileURLToPath(new URL("../dist/pickforge-lab.js", import.meta.url));
@@ -210,7 +238,7 @@ async function pixelHash(file: string, env: NodeJS.ProcessEnv): Promise<string> 
 }
 
 it.skipIf(binary === null && !required)("a click pulse shows in the viewer and never in session captures", async () => {
-  expect(binary, "PICKFORGE_REQUIRE_VIEWER requires pickforge-viewer on PATH").not.toBeNull();
+  expect(binary, viewerHint).not.toBeNull();
   expect(missing, "Live viewer dependencies must be present").toEqual([]);
   await ensureCliBuilt();
   const cliEntry = fileURLToPath(new URL("../dist/pickforge-lab.js", import.meta.url));

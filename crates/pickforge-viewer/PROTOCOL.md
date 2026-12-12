@@ -49,6 +49,9 @@ pickforge-viewer \
 Other entry points:
 
 - `pickforge-viewer --version` prints `pickforge-viewer <version>` and exits 0.
+- `pickforge-viewer --protocol-version` prints `pickforge-viewer-protocol <protocolVersion>`
+  and exits 0. The CLI checks both `--version` and `--protocol-version` so a source build
+  never accepts an older release binary whose package version matches (#491).
 - `pickforge-viewer --self-test` runs headless checks that need no display
   (scaler goldens, protocol framing) and exits 0 on success.
 

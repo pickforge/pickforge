@@ -45,6 +45,10 @@ pub fn main_entry<I: IntoIterator<Item = OsString>>(args: I) -> i32 {
             println!("pickforge-viewer {}", args::VERSION);
             0
         }
+        Ok(Invocation::ProtocolVersion) => {
+            println!("pickforge-viewer-protocol {}", protocol::PROTOCOL_VERSION);
+            0
+        }
         Ok(Invocation::Help) => {
             println!("{}", args::USAGE);
             0

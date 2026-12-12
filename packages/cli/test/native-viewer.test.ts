@@ -20,7 +20,7 @@ import {
 import { ensureCliBuilt } from "./build-once.js";
 import { createViewerFakes, monitor, type ViewerFakes } from "./viewer-fakes.js";
 import { unusedTestDisplay } from "../../desktop-linux/test/test-resources.js";
-import { detectNativeViewer, nativeViewerVersion, nativeViewerLauncher } from "../src/viewer/native.js";
+import { detectNativeViewer, nativeViewerVersion, nativeViewerProtocolVersion, nativeViewerLauncher } from "../src/viewer/native.js";
 import { readViewerLines } from "../src/viewer/native-host.js";
 
 const cliEntry = fileURLToPath(new URL("../dist/pickforge-lab.js", import.meta.url));
@@ -317,6 +317,22 @@ it("detects only a graphical, version-matched native viewer", async () => {
   fakes.installViewer({ version: "0.0.0" });
   expect(await detectNativeViewer(env)).toBeNull();
   expect(await launcher.launch(sessionId, env)).toBeUndefined();
+  // Same package version as an older release, but missing or mismatched protocol version (#491).
+  fakes.installViewer({ version: nativeViewerVersion, protocolVersion: null });
+  expect(await detectNativeViewer(env)).toBeNull();
+  expect(await launcher.launch(sessionId, env)).toBeUndefined();
+  fakes.installViewer({ version: nativeViewerVersion, protocolVersion: nativeViewerProtocolVersion + 1 });
+  expect(await detectNativeViewer(env)).toBeNull();
+  expect(await launcher.launch(sessionId, env)).toBeUndefined();
+});
+
+it("keeps TypeScript and Rust native viewer protocol versions in sync (#491)", () => {
+  const protocolRs = fs.readFileSync(
+    fileURLToPath(new URL("../../../crates/pickforge-viewer/src/protocol.rs", import.meta.url)),
+    "utf8",
+  );
+  const match = protocolRs.match(/^pub const PROTOCOL_VERSION: u32 = (\d+);$/m);
+  expect(match?.[1]).toBe(String(nativeViewerProtocolVersion));
 });
 
 it("bounds stdio frames and ignores unknown event fields", () => {

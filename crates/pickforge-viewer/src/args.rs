@@ -35,6 +35,7 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invocation {
     Version,
+    ProtocolVersion,
     SelfTest,
     Help,
     Run(Config),
@@ -53,6 +54,7 @@ pub const USAGE: &str = "usage: pickforge-viewer --display :N --xvfb-pid P --xvf
 --width W --height H --class NAME [--thumbnail-width 384] [--placement host|self] \
 [--label TEXT] [--title TEXT]
        pickforge-viewer --version
+       pickforge-viewer --protocol-version
        pickforge-viewer --self-test";
 
 const DEFAULT_THUMBNAIL_WIDTH: u32 = 384;
@@ -82,6 +84,7 @@ where
     if items.len() == 1 {
         match items[0].as_str() {
             "--version" => return Ok(Invocation::Version),
+            "--protocol-version" => return Ok(Invocation::ProtocolVersion),
             "--self-test" => return Ok(Invocation::SelfTest),
             "--help" | "-h" => return Ok(Invocation::Help),
             _ => {}
@@ -116,7 +119,7 @@ where
             "--placement" => &mut placement,
             "--label" => &mut label,
             "--title" => &mut title,
-            "--version" | "--self-test" | "--help" => {
+            "--version" | "--protocol-version" | "--self-test" | "--help" => {
                 return Err(err(format!("{name} must be the only argument")))
             }
             _ => return Err(err(format!("unknown argument: {name}"))),
