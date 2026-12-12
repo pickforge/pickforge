@@ -825,6 +825,27 @@ fn monorepo_and_hybrid_projects_require_explicit_pack_while_flutter_android_subd
         serde_json::from_slice(&groovy_android_doc.get_output().stdout).unwrap();
     assert_eq!(groovy_android_json["project"]["framework"], "android");
 
+    let kts_trailing = temp.path().join("kts-trailing-comma");
+    std::fs::create_dir_all(&kts_trailing).unwrap();
+    std::fs::write(
+        kts_trailing.join("settings.gradle.kts"),
+        "rootProject.name = \"app\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        kts_trailing.join("build.gradle.kts"),
+        "plugins { id(\"com.android.application\",) }\n",
+    )
+    .unwrap();
+    let kts_trailing_doc = pickforge(temp.path(), &["android", "adb", "claude"])
+        .args(["doctor", "--json", "--project-dir"])
+        .arg(&kts_trailing)
+        .assert()
+        .success();
+    let kts_trailing_json: serde_json::Value =
+        serde_json::from_slice(&kts_trailing_doc.get_output().stdout).unwrap();
+    assert_eq!(kts_trailing_json["project"]["framework"], "android");
+
     // 4. Hybrid root with both pubspec.yaml and root Gradle Android asks for --pack.
     let hybrid = android_project(temp.path(), "hybrid");
     std::fs::write(hybrid.join("pubspec.yaml"), FLUTTER_PUBSPEC).unwrap();

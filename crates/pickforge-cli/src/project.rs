@@ -669,12 +669,21 @@ fn is_complete_plugin_arg(next: Option<&GradleToken>, in_parens: bool) -> bool {
     }
 }
 
-fn is_plugin_declaration_at(tokens: &[GradleToken], i: usize) -> bool {
+fn is_id_call_close(tokens: &[GradleToken], after_arg: usize, is_kotlin: bool) -> bool {
+    matches!(tokens.get(after_arg), Some(GradleToken::Punct(')')))
+        || (is_kotlin
+            && matches!(
+                tokens.get(after_arg..after_arg + 2),
+                Some([GradleToken::Punct(','), GradleToken::Punct(')')])
+            ))
+}
+
+fn is_plugin_declaration_at(tokens: &[GradleToken], i: usize, is_kotlin: bool) -> bool {
     match tokens.get(i) {
         Some(GradleToken::Ident(name)) if name == "id" => match tokens.get(i + 1) {
             Some(GradleToken::Punct('(')) => {
                 tokens.get(i + 2).is_some_and(is_android_plugin_id)
-                    && matches!(tokens.get(i + 3), Some(GradleToken::Punct(')')))
+                    && is_id_call_close(tokens, i + 3, is_kotlin)
             }
             Some(next) => {
                 is_android_plugin_id(next) && is_complete_plugin_arg(tokens.get(i + 2), false)
@@ -702,7 +711,7 @@ fn is_plugin_declaration_at(tokens: &[GradleToken], i: usize) -> bool {
 
 fn has_android_plugin_declaration(text: &str, is_kotlin: bool) -> bool {
     let tokens = tokenize_gradle(text, is_kotlin);
-    (0..tokens.len()).any(|i| is_plugin_declaration_at(&tokens, i))
+    (0..tokens.len()).any(|i| is_plugin_declaration_at(&tokens, i, is_kotlin))
 }
 
 fn file_contains_android_plugin(path: &Path) -> bool {
