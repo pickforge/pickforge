@@ -214,12 +214,12 @@ assert_versions() {
   log "assert candidate versions"
   expected="${PICKFORGE_SMOKE_VERSION}"
   actual="$("${PREFIX}/bin/pickforge" --version)"
-  [ "${actual}" = "pickforge ${expected}" ] \
-    || fail "pickforge reported \"${actual}\", expected \"pickforge ${expected}\""
+  [ "${actual}" = "brontes ${expected}" ] \
+    || fail "pickforge reported \"${actual}\", expected \"brontes ${expected}\""
   printf 'pickforge: %s\n' "${actual}" | tee -a "${EVIDENCE}/facts.txt"
   if [ "${ASSET}" = "pickforge-linux-x86_64" ]; then
     actual="$("${PREFIX}/bin/pickforge-viewer" --version)"
-    [ "${actual}" = "pickforge-viewer ${expected}" ] || fail "viewer version mismatch"
+    [ "${actual}" = "brontes-viewer ${expected}" ] || fail "viewer version mismatch (got \"${actual}\", expected \"brontes-viewer ${expected}\")"
     capture viewer-self-test "${PREFIX}/bin/pickforge-viewer" --self-test || fail "viewer self-test failed"
     printf 'pickforge-viewer: %s\n' "${actual}" | tee -a "${EVIDENCE}/facts.txt"
   fi

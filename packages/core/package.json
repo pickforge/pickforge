@@ -1,6 +1,6 @@
 {
   "name": "@pickforge/lab-core",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "private": true,
   "description": "Config, sessions, artifacts, manifests, and process supervision for Pickforge",
   "type": "module",
