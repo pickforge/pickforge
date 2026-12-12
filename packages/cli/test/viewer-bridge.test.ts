@@ -405,6 +405,35 @@ describe("bridge supervision", () => {
       expect(await closedPort(bridge.port)).toBe(true),
     );
   });
+  it("rechecks idleness after the async launch scan when fresh activity arrives mid-scan", async () => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    let resolveScan!: (value: boolean) => void;
+    let scanStarted!: () => void;
+    const scanReady = new Promise<void>((resolve) => {
+      scanStarted = resolve;
+    });
+    const scanSpy = vi
+      .spyOn(desktop, "hasLiveBrowserViewerLaunch")
+      .mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveScan = resolve;
+            scanStarted();
+          }),
+      );
+    const bridge = await start({ idleMs: 80 });
+    now += 100;
+    await scanReady;
+    const response = await fetch(`http://127.0.0.1:${bridge.port}/api/status`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(response.status).toBe(204);
+    resolveScan(false);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(scanSpy).toHaveBeenCalledTimes(1);
+    expect(await closedPort(bridge.port)).toBe(false);
+  });
   it.each(["SIGTERM", "SIGINT"] as const)(
     "closes on %s without changing the host session",
     async (signal) => {
