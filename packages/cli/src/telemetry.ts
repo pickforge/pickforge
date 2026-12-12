@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import * as Sentry from "@sentry/node";
+import type * as SentryNamespace from "@sentry/node";
 import type { ErrorEvent } from "@sentry/node";
 import {
   readPickforgeEnv,
@@ -12,36 +12,50 @@ const DSN =
 
 const ENABLE_VALUES = new Set(["1", "true", "on"]);
 let enabled = false;
+let generation = 0;
+let sentry: typeof SentryNamespace | undefined;
+let initPromise: Promise<void> | undefined;
 
 export function telemetryEnabled(env: EnvLike = process.env): boolean {
   const value = readPickforgeEnv(env, "TELEMETRY")?.trim().toLowerCase();
   return ENABLE_VALUES.has(value ?? "");
 }
 
-export function initTelemetry(env: EnvLike = process.env): void {
+export async function initTelemetry(env: EnvLike = process.env): Promise<void> {
+  const currentGeneration = ++generation;
   enabled = telemetryEnabled(env);
   if (!enabled) {
+    initPromise = undefined;
     return;
   }
-  const require = createRequire(import.meta.url);
-  const { version } = require("../package.json") as { version: string };
-  Sentry.init({
-    dsn: DSN,
-    release: `pickforge@${version}`,
-    tracesSampleRate: 0,
-    defaultIntegrations: false,
-    integrations: [
-      Sentry.inboundFiltersIntegration(),
-      Sentry.functionToStringIntegration(),
-      Sentry.linkedErrorsIntegration(),
-      Sentry.dedupeIntegration(),
-      Sentry.onUncaughtExceptionIntegration(),
-      Sentry.onUnhandledRejectionIntegration({ mode: "strict" }),
-      Sentry.nodeContextIntegration(),
-    ],
-    beforeBreadcrumb: dropBreadcrumb,
-    beforeSend: scrubEvent,
-  });
+  const run = (async () => {
+    const loaded = sentry ?? await import("@sentry/node");
+    sentry = loaded;
+    if (currentGeneration !== generation || !enabled) {
+      return;
+    }
+    const require = createRequire(import.meta.url);
+    const { version } = require("../package.json") as { version: string };
+    loaded.init({
+      dsn: DSN,
+      release: `pickforge@${version}`,
+      tracesSampleRate: 0,
+      defaultIntegrations: false,
+      integrations: [
+        loaded.inboundFiltersIntegration(),
+        loaded.functionToStringIntegration(),
+        loaded.linkedErrorsIntegration(),
+        loaded.dedupeIntegration(),
+        loaded.onUncaughtExceptionIntegration(),
+        loaded.onUnhandledRejectionIntegration({ mode: "strict" }),
+        loaded.nodeContextIntegration(),
+      ],
+      beforeBreadcrumb: dropBreadcrumb,
+      beforeSend: scrubEvent,
+    });
+  })();
+  initPromise = run;
+  await run;
 }
 
 export function dropBreadcrumb(): null {
@@ -73,6 +87,10 @@ export async function captureFatal(err: unknown): Promise<void> {
   if (!enabled) {
     return;
   }
-  Sentry.captureException(err);
-  await Sentry.flush(2000);
+  await initPromise;
+  if (!enabled || sentry === undefined) {
+    return;
+  }
+  sentry.captureException(err);
+  await sentry.flush(2000);
 }
