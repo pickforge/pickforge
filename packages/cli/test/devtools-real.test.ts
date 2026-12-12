@@ -217,6 +217,16 @@ describe.skipIf(!ready)("real Chrome through the exact upstream relay", () => {
           arguments: {},
         });
         expect(JSON.stringify(networkRequests)).toContain("/data");
+
+        // After the session ends, every subsequent tool call fails with SESSION_ENDED.
+        await destroyBrowserSession(session.id, registryEnv);
+        for (const name of ["list_pages", "take_snapshot"]) {
+          const outcome = await client.callTool({ name, arguments: {} }).then(
+            (value) => ({ value }),
+            (error: unknown) => ({ error }),
+          );
+          expect(outcome).toMatchObject({ error: { code: SESSION_ENDED_ERROR_CODE } });
+        }
       } finally {
         await client.close().catch(() => {});
         await destroyBrowserSession(session.id, registryEnv).catch(() => {});
@@ -273,40 +283,6 @@ describe.skipIf(!ready)("real Chrome through the exact upstream relay", () => {
         await closeRelay(client, transport).catch(() => {});
         await destroyBrowserSession(session.id, registryEnv).catch(() => {});
         await page.close();
-      }
-    },
-  );
-
-  it(
-    "fails every tool call after its session ends",
-    { timeout: 120_000 },
-    async () => {
-      const root = fs.mkdtempSync(path.join(os.tmpdir(), "pf-relay-ended-"));
-      temporaryDirectories.push(root);
-      const projectDir = path.join(root, "project");
-      const home = path.join(root, "home");
-      for (const dir of [projectDir, home]) fs.mkdirSync(dir, { recursive: true });
-      const registryEnv = { PICKFORGE_HOME: home };
-      const session = await createBrowserSession({ projectDir, registryEnv, env: process.env });
-      const transport = relayTransport(projectDir, home);
-      const client = new Client({ name: "pickforge-lab-relay-session-end", version: "0.0.0" });
-      try {
-        await client.connect(transport);
-        const before = await client.callTool({ name: "list_pages", arguments: {} });
-        expect(before.isError).not.toBe(true);
-
-        await destroyBrowserSession(session.id, registryEnv);
-
-        for (const name of ["list_pages", "take_snapshot"]) {
-          const outcome = await client.callTool({ name, arguments: {} }).then(
-            (value) => ({ value }),
-            (error: unknown) => ({ error }),
-          );
-          expect(outcome).toMatchObject({ error: { code: SESSION_ENDED_ERROR_CODE } });
-        }
-      } finally {
-        await client.close().catch(() => {});
-        await destroyBrowserSession(session.id, registryEnv).catch(() => {});
       }
     },
   );

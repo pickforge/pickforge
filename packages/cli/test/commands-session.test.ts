@@ -14,13 +14,13 @@ import {
 } from "./commands-harness.js";
 
 describe("pickforge-lab session (desktop)", () => {
-  it.each([false, true])(
-    "creates, reports, and destroys a desktop session with inheritHome=%s",
-    async (inheritHome) => {
+  it(
+    "creates, reports, and destroys a desktop session",
+    async () => {
       const env = makeEnv({ realPath: true });
 
       const created = await runCli(
-        ["session", "create", "--type", "desktop", "--json", ...(inheritHome ? ["--inherit-home"] : [])],
+        ["session", "create", "--type", "desktop", "--json"],
         env,
         tmpDir,
       );
@@ -41,7 +41,7 @@ describe("pickforge-lab session (desktop)", () => {
       expect(status.code).toBe(0);
       const statusReport = parseJson(status);
       expect(statusReport.sessions[0].status).toBe("running");
-      expect(statusReport.sessions[0].desktop.homePolicy).toBe(inheritHome ? "inherit" : "private");
+      expect(statusReport.sessions[0].desktop.homePolicy).toBe("private");
       expect(statusReport.sessions[0].desktop.display).toBe(session.display);
       expect(statusReport.sessions[0].desktop.xvfbAlive).toBe(true);
       expect(statusReport.sessions[0].desktop.displayAlive).toBe(true);
@@ -235,26 +235,65 @@ describe("pickforge-lab session (desktop)", () => {
       fs.writeFileSync(release, "");
       await waitFor(() => fs.existsSync(exited), 20_000);
 
-      const disabled = parseJson(
-        await runCli(
-          [
-            "session",
-            "create",
-            "--type",
-            "desktop",
-            "--no-viewer",
-            "--json",
-          ],
-          env,
-          projectDir,
-        ),
+      const disabledResult = await runCli(
+        [
+          "session",
+          "create",
+          "--type",
+          "desktop",
+          "--inherit-home",
+          "--no-viewer",
+          "--json",
+        ],
+        env,
+        projectDir,
       );
+      expect(disabledResult.code).toBe(0);
+      const disabled = parseJson(disabledResult);
+      expect(disabled.ok).toBe(true);
+      expect(disabled.errors).toEqual([]);
+      expect(disabled.sessions).toHaveLength(1);
       expect(disabled.viewer).toBeUndefined();
       expect(fs.readFileSync(opens, "utf8").trim().split("\n")).toHaveLength(1);
+      const inherited = disabled.sessions[0];
+      expect(inherited.id).toMatch(/^desk-[0-9a-f]+$/);
+      expect(inherited.type).toBe("desktop");
+      expect(inherited.display).toMatch(/^:\d+$/);
 
-      const beforeConflict = parseJson(
+      const inheritedById = await runCli(
+        ["session", "status", inherited.id, "--json"],
+        env,
+      );
+      expect(inheritedById.code).toBe(0);
+      const inheritedStatus = parseJson(inheritedById).sessions[0];
+      expect(inheritedStatus.status).toBe("running");
+      expect(inheritedStatus.desktop.homePolicy).toBe("inherit");
+      expect(inheritedStatus.desktop.display).toBe(inherited.display);
+      expect(inheritedStatus.desktop.xvfbAlive).toBe(true);
+      expect(inheritedStatus.desktop.displayAlive).toBe(true);
+
+      const allSessions = parseJson(
         await runCli(["session", "status", "--json"], env),
-      ).sessions.length;
+      ).sessions;
+      expect(allSessions.map((entry: any) => entry.id)).toContain(inherited.id);
+
+      const destroyedInherited = await runCli(
+        ["session", "destroy", inherited.id, "--json"],
+        env,
+      );
+      expect(destroyedInherited.code).toBe(0);
+      expect(parseJson(destroyedInherited).destroyed).toEqual([inherited.id]);
+
+      const afterInherited = await runCli(
+        ["session", "status", inherited.id, "--json"],
+        env,
+      );
+      expect(afterInherited.code).toBe(1);
+      const afterInheritedReport = parseJson(afterInherited);
+      expect(afterInheritedReport.ok).toBe(false);
+      expect(afterInheritedReport.errors.join("\n")).toContain("not found");
+
+      const beforeConflict = allSessions.length - 1;
       const conflict = await runCli(
         [
           "session",
@@ -324,9 +363,10 @@ describe("pickforge-lab session (desktop)", () => {
       );
       expect(fs.readFileSync(opens, "utf8").trim().split("\n")).toHaveLength(2);
     },
-    // Seven CLI calls, and two of them start a viewer bridge that loads the
-    // CLI again. Under heavy load this test took up to 69 s (#301).
-    cliSpawnTimeout(9),
+    // Ten CLI calls (including the folded inherit-home lifecycle), and two of
+    // them start a viewer bridge that loads the CLI again. Under heavy load
+    // this test took up to 69 s (#301).
+    cliSpawnTimeout(12),
   );
 
 
