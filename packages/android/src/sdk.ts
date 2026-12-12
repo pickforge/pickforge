@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { EnvLike } from "@pickforge/lab-core";
+import { PATH_CACHE_REVALIDATE_MS, type EnvLike } from "@pickforge/lab-core";
 import { findOnPath, isExecutableFile } from "./util.js";
 
 export type SdkToolName = "sdkmanager" | "avdmanager" | "emulator" | "adb";
@@ -112,6 +112,24 @@ function compareVersionsDesc(a: string, b: string): number {
   return 0;
 }
 
+const MAX_SDK_TOOL_CACHE_ENTRIES = 128;
+const sdkToolCache = new Map<string, { resolved: string; expiresAt: number }>();
+
+function cacheSet<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= limit) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+/** Clear cached Android SDK tool lookups. */
+export function clearSdkLookupCache(): void {
+  sdkToolCache.clear();
+}
+
 function cmdlineToolsBinDirs(sdk: string): string[] {
   const root = path.join(sdk, "cmdline-tools");
   const dirs = [path.join(root, "latest", "bin")];
@@ -135,23 +153,10 @@ function toolCandidateDirs(
   return [...cmdlineToolsBinDirs(sdk), path.join(sdk, "tools", "bin")];
 }
 
-export function findSdkTool(
-  sdk: string | null | undefined,
-  tool: SdkToolName,
-  env: EnvLike = process.env,
-): string | null {
-  const root = resolveSdkRoot(sdk, env);
+function resolveToolInSdk(root: string, tool: SdkToolName): string | null {
   if (tool === "adb") {
-    if (root !== null) {
-      const candidate = path.join(root, "platform-tools", "adb");
-      if (isExecutableFile(candidate)) {
-        return candidate;
-      }
-    }
-    return findOnPath("adb", env);
-  }
-  if (root === null) {
-    return findOnPath(tool, env);
+    const candidate = path.join(root, "platform-tools", "adb");
+    return isExecutableFile(candidate) ? candidate : null;
   }
   for (const dir of toolCandidateDirs(root, tool)) {
     const candidate = path.join(dir, tool);
@@ -159,6 +164,81 @@ export function findSdkTool(
       return candidate;
     }
   }
+  return null;
+}
+
+function isRelativePathValue(value: string | null | undefined, allowEmpty = false): boolean {
+  if (typeof value !== "string") return false;
+  if (!allowEmpty && value === "") return false;
+  return !path.isAbsolute(value);
+}
+
+function safeCwd(): string | null {
+  try {
+    return process.cwd();
+  } catch {
+    return null;
+  }
+}
+
+function sdkToolCacheKey(
+  sdk: string | undefined,
+  tool: SdkToolName,
+  env: EnvLike,
+): string | null {
+  const mode = sdk === undefined ? "auto" : "explicit";
+  const target = sdk === undefined ? os.homedir() : sdk;
+  const hasRelativeRoot =
+    isRelativePathValue(target, true) ||
+    isRelativePathValue(env.ANDROID_HOME) ||
+    isRelativePathValue(env.ANDROID_SDK_ROOT);
+  const cwd = hasRelativeRoot ? safeCwd() : "";
+  if (cwd === null) return null;
+  return [
+    mode,
+    target,
+    tool,
+    env.ANDROID_HOME ?? "",
+    env.ANDROID_SDK_ROOT ?? "",
+    cwd,
+  ].join("\0");
+}
+
+export function findSdkTool(
+  sdk: string | null | undefined,
+  tool: SdkToolName,
+  env: EnvLike = process.env,
+): string | null {
+  if (sdk === null) {
+    return findOnPath(tool, env);
+  }
+  const monoNow = performance.now();
+  const cacheKey = sdkToolCacheKey(sdk, tool, env);
+  if (cacheKey !== null) {
+    const cached = sdkToolCache.get(cacheKey);
+    if (cached !== undefined && monoNow < cached.expiresAt && isExecutableFile(cached.resolved)) {
+      cacheSet(sdkToolCache, cacheKey, cached, MAX_SDK_TOOL_CACHE_ENTRIES);
+      return cached.resolved;
+    }
+  }
+  const root = resolveSdkRoot(sdk, env);
+  if (root === null) {
+    if (cacheKey !== null) sdkToolCache.delete(cacheKey);
+    return findOnPath(tool, env);
+  }
+  const resolved = resolveToolInSdk(root, tool);
+  if (resolved !== null) {
+    if (cacheKey !== null) {
+      cacheSet(
+        sdkToolCache,
+        cacheKey,
+        { resolved, expiresAt: monoNow + PATH_CACHE_REVALIDATE_MS },
+        MAX_SDK_TOOL_CACHE_ENTRIES,
+      );
+    }
+    return resolved;
+  }
+  if (cacheKey !== null) sdkToolCache.delete(cacheKey);
   return findOnPath(tool, env);
 }
 

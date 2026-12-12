@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { PATH_CACHE_REVALIDATE_MS } from "@pickforge/lab-core";
 import {
+  clearSdkLookupCache,
   detectAndroidEnvironment,
   detectKvm,
   detectSdkRoot,
@@ -14,6 +16,11 @@ import {
 } from "../src/index.js";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pickforge-lab-android-sdk-"));
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  clearSdkLookupCache();
+});
 
 afterAll(() => {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -98,6 +105,193 @@ describe("findSdkTool / detectSdkTools", () => {
     expect(findSdkTool(sdk, "sdkmanager", { PATH: "" })).toBe(
       path.join(sdk, "cmdline-tools", "bin", "sdkmanager"),
     );
+  });
+
+  it("recovers repaired cmdline-tools symlinks, racy platform-tools misses, and HOME changes", () => {
+    const past = new Date(Date.now() - 10_000);
+    const sdk = makeDir("sdk-cache-edge");
+    const cmdlineRoot = makeDir("sdk-cache-edge", "cmdline-tools");
+    const extTarget = path.join(tmpRoot, "ext-cmdline-16");
+    fs.symlinkSync(extTarget, path.join(cmdlineRoot, "16"));
+    fs.utimesSync(cmdlineRoot, past, past);
+    fs.utimesSync(sdk, past, past);
+
+    let monoNow = 50_000;
+    vi.spyOn(performance, "now").mockImplementation(() => monoNow);
+    expect(findSdkTool(sdk, "sdkmanager", { PATH: "" })).toBeNull();
+
+    // Create external symlink target and advance past monotonic TTL.
+    writeExecutable(path.join(extTarget, "bin", "sdkmanager"));
+    monoNow += PATH_CACHE_REVALIDATE_MS + 1;
+    expect(findSdkTool(sdk, "sdkmanager", { PATH: "" })).toBe(
+      path.join(cmdlineRoot, "16", "bin", "sdkmanager"),
+    );
+
+    // Racy platform-tools inside an old SDK (root explicitly backdated after creating ptDir)
+    // must not cache an adb miss.
+    const ptDir = makeDir("sdk-cache-edge", "platform-tools");
+    fs.utimesSync(sdk, past, past);
+    const ptMtime = Number(fs.statSync(ptDir, { bigint: true }).mtimeNs / 1_000_000n);
+    vi.spyOn(Date, "now").mockReturnValue(ptMtime + 5);
+    expect(findSdkTool(sdk, "adb", { PATH: "" })).toBeNull();
+    const adbPath = path.join(ptDir, "adb");
+    writeExecutable(adbPath);
+    expect(findSdkTool(sdk, "adb", { PATH: "" })).toBe(adbPath);
+
+    // Racy cmdline-tools inside an old SDK must not cache an sdkmanager miss.
+    const sdk2 = makeDir("sdk-racy-cmdline");
+    const cmdline2 = makeDir("sdk-racy-cmdline", "cmdline-tools");
+    fs.utimesSync(sdk2, past, past);
+    const cmdMtime = Number(fs.statSync(cmdline2, { bigint: true }).mtimeNs / 1_000_000n);
+    vi.spyOn(Date, "now").mockReturnValue(cmdMtime + 5);
+    expect(findSdkTool(sdk2, "sdkmanager", { PATH: "" })).toBeNull();
+    const smPath = path.join(cmdline2, "16", "bin", "sdkmanager");
+    writeExecutable(smPath);
+    expect(findSdkTool(sdk2, "sdkmanager", { PATH: "" })).toBe(smPath);
+
+    // Changing HOME updates automatic SDK discovery immediately.
+    const homeA = makeDir("home-a");
+    const homeB = makeDir("home-b");
+    const adbA = path.join(homeA, "Android", "Sdk", "platform-tools", "adb");
+    const adbB = path.join(homeB, "Android", "Sdk", "platform-tools", "adb");
+    writeExecutable(adbA);
+    writeExecutable(adbB);
+    for (const d of [
+      path.join(homeA, "Android", "Sdk"),
+      path.join(homeA, "Android", "Sdk", "platform-tools"),
+      path.join(homeB, "Android", "Sdk"),
+      path.join(homeB, "Android", "Sdk", "platform-tools"),
+    ]) {
+      fs.utimesSync(d, past, past);
+    }
+    const prevHome = process.env.HOME;
+    try {
+      process.env.HOME = homeA;
+      expect(findSdkTool(undefined, "adb", { PATH: "" })).toBe(adbA);
+      process.env.HOME = homeB;
+      expect(findSdkTool(undefined, "adb", { PATH: "" })).toBe(adbB);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    }
+  });
+
+  it("keys relative SDK roots by cwd and delegates PATH fallback to core racy handling", () => {
+    const past = new Date(Date.now() - 10_000);
+    const dirA = makeDir("cwd-a");
+    const dirB = makeDir("cwd-b");
+    const adbA = path.join(dirA, "sdk", "platform-tools", "adb");
+    writeExecutable(adbA);
+    makeDir("cwd-b", "sdk", "platform-tools");
+    for (const d of [
+      path.join(dirA, "sdk"),
+      path.join(dirA, "sdk", "platform-tools"),
+      path.join(dirB, "sdk"),
+      path.join(dirB, "sdk", "platform-tools"),
+    ]) {
+      fs.utimesSync(d, past, past);
+    }
+
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(dirA);
+      expect(findSdkTool("sdk", "adb", { PATH: "" })).toBe(
+        path.join("sdk", "platform-tools", "adb"),
+      );
+      process.chdir(dirB);
+      expect(findSdkTool("sdk", "adb", { PATH: "" })).toBeNull();
+    } finally {
+      process.chdir(prevCwd);
+    }
+
+    // Old SDK missing adb + racy PATH dir: findSdkTool must not cache the PATH miss.
+    const oldSdk = makeDir("old-sdk-racy-path");
+    const racyBin = makeDir("racy-path-bin");
+    fs.utimesSync(oldSdk, past, past);
+    const binMtime = Number(fs.statSync(racyBin, { bigint: true }).mtimeNs / 1_000_000n);
+    vi.spyOn(Date, "now").mockReturnValue(binMtime + 5);
+    expect(findSdkTool(oldSdk, "adb", { PATH: racyBin })).toBeNull();
+    const pathAdb = path.join(racyBin, "adb");
+    writeExecutable(pathAdb);
+    expect(findSdkTool(oldSdk, "adb", { PATH: racyBin })).toBe(pathAdb);
+
+    // Relative HOME in automatic SDK discovery keys by cwd.
+    const relHomeA = makeDir("rel-home-a");
+    const relHomeB = makeDir("rel-home-b");
+    const relAdb = path.join(relHomeA, "home", "Android", "Sdk", "platform-tools", "adb");
+    writeExecutable(relAdb);
+    makeDir("rel-home-b", "home", "Android", "Sdk", "platform-tools");
+    for (const d of [
+      path.join(relHomeA, "home", "Android", "Sdk"),
+      path.join(relHomeA, "home", "Android", "Sdk", "platform-tools"),
+      path.join(relHomeB, "home", "Android", "Sdk"),
+      path.join(relHomeB, "home", "Android", "Sdk", "platform-tools"),
+    ]) {
+      fs.utimesSync(d, past, past);
+    }
+    const prevHome = process.env.HOME;
+    try {
+      process.env.HOME = "home";
+      process.chdir(relHomeA);
+      expect(findSdkTool(undefined, "adb", { PATH: "" })).toBe(
+        path.join("home", "Android", "Sdk", "platform-tools", "adb"),
+      );
+      process.chdir(relHomeB);
+      expect(findSdkTool(undefined, "adb", { PATH: "" })).toBeNull();
+
+      // Empty explicit SDK root and empty HOME also resolve relative to cwd.
+      const emptyRootA = path.join(relHomeA, "home", "Android", "Sdk");
+      const emptyRootB = path.join(relHomeB, "home", "Android", "Sdk");
+      process.chdir(emptyRootA);
+      expect(findSdkTool("", "adb", { PATH: "" })).toBe(path.join("platform-tools", "adb"));
+      process.chdir(emptyRootB);
+      expect(findSdkTool("", "adb", { PATH: "" })).toBeNull();
+
+      process.env.HOME = "";
+      process.chdir(path.join(relHomeA, "home"));
+      expect(findSdkTool(undefined, "adb", { PATH: "" })).toBe(
+        path.join("Android", "Sdk", "platform-tools", "adb"),
+      );
+      process.chdir(path.join(relHomeB, "home"));
+      expect(findSdkTool(undefined, "adb", { PATH: "" })).toBeNull();
+    } finally {
+      process.chdir(prevCwd);
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    }
+
+    // Positive SDK cache entries expire on the monotonic clock so newer versions win.
+    clearSdkLookupCache();
+    const capSdk = makeDir("sdk-ttl-cap");
+    const capCmdline = makeDir("sdk-ttl-cap", "cmdline-tools");
+    const capOldSm = path.join(capCmdline, "12.0", "bin", "sdkmanager");
+    writeExecutable(capOldSm);
+    for (const d of [capSdk, capCmdline, path.join(capCmdline, "12.0"), path.join(capCmdline, "12.0", "bin")]) {
+      fs.utimesSync(d, past, past);
+    }
+    let mono = 500_000;
+    vi.spyOn(performance, "now").mockImplementation(() => mono);
+    expect(findSdkTool(capSdk, "sdkmanager", { PATH: "" })).toBe(capOldSm);
+    // Install a higher-priority cmdline-tools version; cached positive hit holds until TTL expires.
+    const capNewSm = path.join(capCmdline, "16.0", "bin", "sdkmanager");
+    const capNewAvd = path.join(capCmdline, "16.0", "bin", "avdmanager");
+    writeExecutable(capNewSm);
+    writeExecutable(capNewAvd);
+    expect(findSdkTool(capSdk, "avdmanager", { PATH: "" })).toBe(capNewAvd);
+    mono = 500_000 + PATH_CACHE_REVALIDATE_MS + 1;
+    expect(findSdkTool(capSdk, "sdkmanager", { PATH: "" })).toBe(capNewSm);
+
+    // Removed cwd with explicit null SDK and unused relative ANDROID_HOME must not throw.
+    const gone = makeDir("sdk-gone-cwd");
+    try {
+      process.chdir(gone);
+      fs.rmSync(gone, { recursive: true, force: true });
+      expect(
+        findSdkTool(null, "adb", { ANDROID_HOME: "relative-unused", PATH: racyBin }),
+      ).toBe(pathAdb);
+    } finally {
+      process.chdir(prevCwd);
+    }
   });
 });
 
