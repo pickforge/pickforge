@@ -637,6 +637,8 @@ describe("DevTools evidence recorder", () => {
       'Console says "payload: {"otp":998877,"sessionId":665544}';
     const quoteWithArrayBeforeObjectText =
       'Console says "payload: [] and {"otp":887766,"sessionId":554433}';
+    const quotedPrefixEscapedJsonText =
+      'ID: 9\n### Arguments\nArg #0: "payload: {\\"otp\\":776655,\\"sessionId\\":443322}"';
 
     await evidence.beforeForward(call(1, "get_console_message", { msgid: 3 }));
     await evidence.afterResponse(
@@ -665,17 +667,21 @@ describe("DevTools evidence recorder", () => {
     await evidence.afterResponse(
       response(6, { content: [{ type: "text", text: quoteWithArrayBeforeObjectText }] }),
     );
+    await evidence.beforeForward(call(7, "get_console_message", { msgid: 9 }));
+    await evidence.afterResponse(
+      response(7, { content: [{ type: "text", text: quotedPrefixEscapedJsonText }] }),
+    );
 
     const records = await actions();
     const [manifest] = await listRuns(projectDir);
     const runDir = path.join(projectDir, ".picklab", "runs", manifest!.runId);
     const detailed = records.filter((r) => r.tool === "chrome_devtools/get_console_message");
-    expect(detailed).toHaveLength(6);
+    expect(detailed).toHaveLength(7);
     const bodies = detailed.map((r) =>
       fs.readFileSync(path.join(runDir, r.textArtifacts![0]!.path!), "utf8"),
     );
     for (const leaked of [
-      "112233", "445566", "223344", "556677", "334455", "667788", "778899", "998877", "665544", "887766", "554433",
+      "112233", "445566", "223344", "556677", "334455", "667788", "778899", "998877", "665544", "887766", "554433", "776655", "443322",
     ]) {
       for (const body of bodies) {
         expect(body).not.toContain(leaked);

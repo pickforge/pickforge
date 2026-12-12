@@ -460,89 +460,83 @@ function findBalancedJsonEnd(
   return -1;
 }
 
-function mayHoldEncodedJson(text: string): boolean {
-  return text.includes("{") || text.includes("[") || text.includes('"');
-}
-
-function tryRedactWholeJsonString(
-  parsed: string,
-  depth: number,
-): string | undefined {
-  if (depth >= MAX_EMBEDDED_JSON_DEPTH) return "[REDACTED]";
-  const trimmed = parsed.trim();
-  if (
-    !trimmed.startsWith("{") &&
-    !trimmed.startsWith("[") &&
-    !trimmed.startsWith('"')
-  ) {
-    return undefined;
-  }
-  const whole = tryRedactJsonSlice(trimmed, depth, false);
-  return whole === undefined ? undefined : redactSecrets(whole);
-}
-
-function tryRedactJsonSlice(
-  slice: string,
-  depth: number,
-  requireEncodedJson: boolean,
-): string | undefined {
+function tryRedactJsonSlice(slice: string, depth: number): string | undefined {
   try {
     const parsed: unknown = JSON.parse(slice);
     if (parsed !== null && typeof parsed === "object") {
       return JSON.stringify(redactStructuredValue(parsed, new Set(), depth + 1));
     }
-    if (typeof parsed !== "string") return undefined;
-    if (requireEncodedJson) {
-      const whole = tryRedactWholeJsonString(parsed, depth + 1);
-      return whole === undefined ? undefined : JSON.stringify(whole);
+    if (typeof parsed === "string") {
+      return JSON.stringify(redactStructuredString(parsed, depth + 1));
     }
-    return JSON.stringify(redactStructuredString(parsed, depth + 1));
+    return undefined;
   } catch {
     return undefined;
   }
 }
 
-function scanCandidateEnd(
+function redactRawJsonContainers(
   value: string,
-  index: number,
+  depth: number,
   budget: ScanBudget,
-): number {
-  return value[index] === '"'
-    ? skipJsonString(value, index, budget)
-    : findBalancedJsonEnd(value, index, budget);
-}
-
-function redactEmbeddedJson(value: string, depth: number): string {
-  const budget: ScanBudget = { remaining: MAX_EMBEDDED_JSON_SCAN_STEPS };
+): string {
+  if (!value.includes("{") && !value.includes("[")) return value;
   let out = "";
   let cursor = 0;
   for (let i = 0; i < value.length; i += 1) {
     const ch = value[i];
-    if (ch !== "{" && ch !== "[" && ch !== '"') continue;
-    const end = scanCandidateEnd(value, i, budget);
-    if (budget.remaining < 0) {
-      return `${out}${redactSecrets(value.slice(cursor, i))}[REDACTED]`;
-    }
+    if (ch !== "{" && ch !== "[") continue;
+    const end = findBalancedJsonEnd(value, i, budget);
+    if (budget.remaining < 0) return `${out}${value.slice(cursor, i)}[REDACTED]`;
     const replaced =
-      end < 0
-        ? undefined
-        : tryRedactJsonSlice(value.slice(i, end + 1), depth, ch === '"');
+      end < 0 ? undefined : tryRedactJsonSlice(value.slice(i, end + 1), depth);
     if (replaced === undefined) continue;
-    out += redactSecrets(value.slice(cursor, i)) + replaced;
+    out += value.slice(cursor, i) + replaced;
     cursor = end + 1;
     i = end;
   }
-  return cursor === 0
-    ? redactSecrets(value)
-    : out + redactSecrets(value.slice(cursor));
+  return cursor === 0 ? value : out + value.slice(cursor);
+}
+
+function redactQuotedJsonStrings(
+  value: string,
+  depth: number,
+  budget: ScanBudget,
+): string {
+  if (!value.includes('\\"')) return value;
+  let out = "";
+  let cursor = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    if (value[i] !== '"') continue;
+    const end = skipJsonString(value, i, budget);
+    if (budget.remaining < 0) return `${out}${value.slice(cursor, i)}[REDACTED]`;
+    if (end < 0) continue;
+    const slice = value.slice(i, end + 1);
+    if (!slice.includes('\\"')) continue;
+    const replaced = tryRedactJsonSlice(slice, depth);
+    if (replaced === undefined) continue;
+    out += value.slice(cursor, i) + replaced;
+    cursor = end + 1;
+    i = end;
+  }
+  return cursor === 0 ? value : out + value.slice(cursor);
 }
 
 function redactStructuredString(value: string, depth = 0): string {
   if (depth >= MAX_EMBEDDED_JSON_DEPTH) return "[REDACTED]";
-  const whole = tryRedactWholeJsonString(value, depth);
-  if (whole !== undefined) return whole;
-  if (!mayHoldEncodedJson(value)) return redactSecrets(value);
-  return redactEmbeddedJson(value, depth);
+  const trimmed = value.trim();
+  if (
+    trimmed.startsWith("{") ||
+    trimmed.startsWith("[") ||
+    trimmed.startsWith('"')
+  ) {
+    const whole = tryRedactJsonSlice(trimmed, depth);
+    if (whole !== undefined) return redactSecrets(whole);
+  }
+  const budget: ScanBudget = { remaining: MAX_EMBEDDED_JSON_SCAN_STEPS };
+  const afterRaw = redactRawJsonContainers(value, depth, budget);
+  const afterQuoted = redactQuotedJsonStrings(afterRaw, depth, budget);
+  return redactSecrets(afterQuoted);
 }
 
 function redactStructuredValue(
