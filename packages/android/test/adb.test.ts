@@ -165,6 +165,7 @@ describe("launchApp", () => {
   function launchAdb(callLog: string, overrides: Record<string, string> = {}): string {
     const cases = {
       "*resolve-activity*": `echo "priority=0 preferredOrder=0 match=0x108000"; echo "${RESOLVE_LINE}"`,
+      '*"dumpsys power"*': 'echo "  mWakefulness=Awake"; echo "  Display Power: state=ON"',
       '*"am start"*': START_OK,
       "*pidof*": "echo 4242",
       ...overrides,
@@ -190,6 +191,7 @@ describe("launchApp", () => {
       env: { PATH: bin },
     });
     expect(fs.readFileSync(callLog, "utf8").trim().split("\n")).toEqual([
+      `-s ${SERIAL} shell dumpsys power`,
       `-s ${SERIAL} shell am start -W -n com.example.app/.Other`,
       `-s ${SERIAL} shell pidof com.example.app`,
     ]);
@@ -243,6 +245,80 @@ describe("launchApp", () => {
     ).rejects.toThrow(
       /launch of com\.example\.app was accepted \(am start -W printed: Starting: Intent[^)]*Status: ok[^)]*\) but no com\.example\.app process is alive after 100ms/,
     );
+  });
+
+  it("wakes a non-interactive screen with KEYCODE_WAKEUP before launching (#386)", async () => {
+    const callLog = path.join(tmpRoot, "launch-wake.log");
+    const awakeFlag = path.join(tmpRoot, "screen-awake");
+    const bin = launchAdb(callLog, {
+      '*"dumpsys power"*': `if [ -f '${awakeFlag}' ]; then echo "  mWakefulness=Awake"; echo "  Display Power: state=ON"; else echo "  mWakefulness=Asleep"; echo "  Display Power: state=OFF"; fi`,
+      '*"input keyevent KEYCODE_WAKEUP"*': `: > '${awakeFlag}'`,
+    });
+    const launched = await launchApp({
+      serial: SERIAL,
+      packageName: "com.example.app",
+      activity: ".MainActivity",
+      sdk: null,
+      env: { PATH: bin },
+    });
+    expect(launched).toEqual({
+      component: "com.example.app/.MainActivity",
+      pid: 4242,
+      launchState: "COLD",
+    });
+    expect(fs.readFileSync(callLog, "utf8").trim().split("\n")).toEqual([
+      `-s ${SERIAL} shell dumpsys power`,
+      `-s ${SERIAL} shell input keyevent KEYCODE_WAKEUP`,
+      `-s ${SERIAL} shell dumpsys power`,
+      `-s ${SERIAL} shell am start -W -n com.example.app/.MainActivity`,
+      `-s ${SERIAL} shell pidof com.example.app`,
+    ]);
+  });
+
+  it("fails before am start when the screen remains non-interactive after KEYCODE_WAKEUP (#386)", async () => {
+    const callLog = path.join(tmpRoot, "launch-asleep.log");
+    const bin = launchAdb(callLog, {
+      '*"dumpsys power"*': 'echo "  mWakefulness=Asleep"; echo "  Display Power: state=OFF"',
+    });
+    await expect(
+      launchApp({
+        serial: SERIAL,
+        packageName: "com.example.app",
+        activity: ".MainActivity",
+        sdk: null,
+        env: { PATH: bin },
+        wakeTimeoutMs: 50,
+      }),
+    ).rejects.toThrow(
+      /Cannot launch com\.example\.app on emulator-5554: screen is not interactive after KEYCODE_WAKEUP/,
+    );
+    const log = fs.readFileSync(callLog, "utf8");
+    expect(log).toContain("input keyevent KEYCODE_WAKEUP");
+    expect(log).not.toContain("am start");
+  });
+
+  it("bounds post-wake power polls to the remaining wake timeout and rejects a late Awake response (#386)", async () => {
+    const callLog = path.join(tmpRoot, "launch-slow-wake.log");
+    const wokeFlag = path.join(tmpRoot, "slow-woke");
+    const bin = launchAdb(callLog, {
+      '*"dumpsys power"*': `if [ -f '${wokeFlag}' ]; then sleep 2; echo "  mWakefulness=Awake"; else echo "  mWakefulness=Asleep"; fi`,
+      '*"input keyevent KEYCODE_WAKEUP"*': `: > '${wokeFlag}'`,
+    });
+    const started = Date.now();
+    await expect(
+      launchApp({
+        serial: SERIAL,
+        packageName: "com.example.app",
+        activity: ".MainActivity",
+        sdk: null,
+        env: { PATH: bin },
+        wakeTimeoutMs: 150,
+      }),
+    ).rejects.toThrow(
+      /Cannot launch com\.example\.app on emulator-5554: screen is not interactive after KEYCODE_WAKEUP/,
+    );
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect(fs.readFileSync(callLog, "utf8")).not.toContain("am start");
   });
 });
 

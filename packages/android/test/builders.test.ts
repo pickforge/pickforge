@@ -5,11 +5,13 @@ import {
   buildLaunchAppArgs,
   buildLogcatArgs,
   buildPidofArgs,
+  buildPowerDumpArgs,
   buildResolveLauncherArgs,
   buildTapArgs,
   buildTypeTextArgs,
   parseAdbDevices,
   parseResolvedLauncher,
+  parseScreenInteractive,
   parseEmulatorListAvds,
   pickConsolePort,
 } from "../src/index.js";
@@ -115,6 +117,31 @@ describe("adb arg builders", () => {
     expect(
       parseResolvedLauncher("com.example.app/.Main;rm -rf /", "com.example.app"),
     ).toBeUndefined();
+  });
+
+  it("builds dumpsys power args and parses interactive screen state across Android formats (#386)", () => {
+    expect(buildPowerDumpArgs(SERIAL)).toEqual(["-s", SERIAL, "shell", "dumpsys", "power"]);
+    expect(parseScreenInteractive("  mInteractive=true\n")).toBe(true);
+    expect(parseScreenInteractive("  mInteractive=false\n")).toBe(false);
+    expect(parseScreenInteractive("  mGlobalWakefulness=Awake\n  Display Power: state=ON\n")).toBe(
+      true,
+    );
+    expect(
+      parseScreenInteractive("  mGlobalWakefulness=Asleep\n  mWakefulness=Awake\n"),
+    ).toBe(false);
+    expect(parseScreenInteractive("  mWakefulness=Asleep\n  Display Power: state=OFF\n")).toBe(
+      false,
+    );
+    expect(parseScreenInteractive("  mWakefulness=Dozing\n")).toBe(false);
+    expect(parseScreenInteractive("  mWakefulness=Awake\n  Display Power: state=OFF\n")).toBe(
+      false,
+    );
+    expect(parseScreenInteractive("  Display Power: state=ON\n")).toBe(true);
+    expect(parseScreenInteractive("  Display Power: state=DOZE\n")).toBe(false);
+    expect(parseScreenInteractive("  mScreenOn=true\n")).toBe(true);
+    expect(parseScreenInteractive("  mScreenOn=false\n")).toBe(false);
+    expect(parseScreenInteractive("")).toBeUndefined();
+    expect(parseScreenInteractive("unrelated output")).toBeUndefined();
   });
 
   it("rejects hostile package names, activities, and serials", () => {

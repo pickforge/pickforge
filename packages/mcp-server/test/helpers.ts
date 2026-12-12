@@ -101,6 +101,7 @@ export function writeFakeAdbSdk(root: string, adbLog: string): string {
     `  *"logcat -d"*) printf 'I/Auth( 123): authToken=${PLANTED_TOKEN}\\nI/App( 123): started\\n' ;;`,
     '  *"install -r"*) echo Success ;;',
     '  *resolve-activity*) echo "com.example.app/.MainActivity" ;;',
+    '  *"dumpsys power"*) echo "  mWakefulness=Awake" ;;',
     '  *"am start"*) echo "Status: ok" ;;',
     "  *pidof*) echo 4242 ;;",
     "esac",

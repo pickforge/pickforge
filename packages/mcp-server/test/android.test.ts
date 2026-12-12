@@ -59,6 +59,7 @@ function overwriteReadyAdb(opts: { logcat?: string } = {}): void {
       `  *"logcat -d -v epoch"*) cat '${logcatFile}' ;;`,
       '  *"install -r"*) echo Success ;;',
       '  *resolve-activity*) echo "com.example.app/.MainActivity" ;;',
+      '  *"dumpsys power"*) echo "  mWakefulness=Awake" ;;',
       '  *"am start"*) echo "Status: ok"; echo "LaunchState: COLD" ;;',
       "  *pidof*) echo 4242 ;;",
       "esac",
@@ -210,6 +211,7 @@ describe("android tools (fake adb)", () => {
     expect(adbLogLines(adbLog)).toEqual([
       `-s ${FAKE_SERIAL} shell cmd package resolve-activity --brief ` +
         "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.example.app",
+      `-s ${FAKE_SERIAL} shell dumpsys power`,
       `-s ${FAKE_SERIAL} shell am start -W -n com.example.app/.MainActivity`,
       `-s ${FAKE_SERIAL} shell pidof com.example.app`,
     ]);
