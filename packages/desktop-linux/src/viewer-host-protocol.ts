@@ -10,6 +10,7 @@ export type NativeViewerCommand =
   | { cmd: "clearAttention" }
   | { cmd: "setTitle"; title: string }
   | { cmd: "setHidden"; hidden: boolean }
+  | { cmd: "setStackInfo"; count: number; fanned: boolean; front: boolean }
   | { cmd: "pulse"; x: number; y: number }
   | { cmd: "control"; state: "granted"; leaseId: string; grantMs: number }
   | { cmd: "control"; state: "revoked"; leaseId: string; reason: ControlRevokeReason };

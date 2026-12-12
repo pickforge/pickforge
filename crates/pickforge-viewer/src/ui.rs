@@ -156,6 +156,19 @@ impl<'a> Canvas<'a> {
         });
     }
 
+    /// An antialiased filled circle.
+    pub fn dot(&mut self, center: (f32, f32), radius: f32, color: u32, alpha: u8) {
+        let reach = radius + 1.0;
+        let x0 = (center.0 - reach).floor() as i32;
+        let y0 = (center.1 - reach).floor() as i32;
+        let x1 = (center.0 + reach).ceil() as i32;
+        let y1 = (center.1 + reach).ceil() as i32;
+        let area = Rect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32);
+        self.shade(area, color, alpha, |px, py| {
+            0.5 + radius - (px - center.0).hypot(py - center.1)
+        });
+    }
+
     /// An antialiased line with round caps.
     pub fn line(&mut self, from: (f32, f32), to: (f32, f32), width: f32, color: u32) {
         let pad = width.ceil() as i32 + 1;
@@ -1267,21 +1280,201 @@ fn fit_pair(
     (max_w >= least).then(|| (fit(max_w, text), None))
 }
 
-/// The thumbnail's title strip at the top of `area`: the title at the
-/// left, optional muted session id, and an unobtrusive Hide/Show action button
-/// at the right (#534). When `hidden` is true it renders as a compact restore pill.
+/// Visual state indicator shown at the left of the thumbnail's title strip (#535).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StripStatus {
+    /// Hidden to the compact restore pill (hollow ember ring).
+    Hidden,
+    /// Session requested human attention (solid ember dot + ember accent).
+    Attention,
+    /// Live frames arrived recently (crisp marble activity dot).
+    Active,
+    /// Session ended (dim muted dot).
+    Ended,
+    /// Idle / connected without recent frame updates (subtle white dot).
+    Idle,
+}
+
+/// Layout inputs describing the thumbnail card's current visibility, status,
+/// and collapsed stack depth (#535).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StripState {
+    pub hidden: bool,
+    pub status: StripStatus,
+    pub stack_behind: u32,
+}
+
+/// Collapsed stack count pill (e.g. `+2`) shown on the front card (#535).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StackBadge {
+    pub rect: Rect,
+    pub text: String,
+}
+
+/// The thumbnail's title strip at the top of `area`: status indicator at the
+/// left, title and optional muted session id, optional collapsed stack count
+/// pill, and an unobtrusive Hide/Show action button at the right (#534, #535).
+/// When `hidden` is true it renders as a compact restore pill.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TitleStrip {
     pub rect: Rect,
     pub pieces: Vec<Piece>,
     pub button: Option<(Button, Rect)>,
+    pub badge: Option<StackBadge>,
     pub hidden: bool,
+    pub status: StripStatus,
     pub dot: Option<(f32, f32, f32)>,
 }
 
 /// The strip height in logical pixels. The host stacks thumbnails so that
 /// this much of each stays visible.
 pub const STRIP_HEIGHT: f64 = 32.0;
+
+fn layout_stack_badge(
+    rect: Rect,
+    (left, right_limit, gap): (f32, f32, f32),
+    metrics: Metrics,
+    text: &mut Text,
+    stack_behind: u32,
+) -> Option<StackBadge> {
+    if stack_behind == 0 {
+        return None;
+    }
+    let label = format!("+{stack_behind}");
+    let px = metrics.small_font_px();
+    let badge_h = metrics.round(18.0).min(rect.h.saturating_sub(6));
+    let badge_pad = metrics.px(6.0);
+    let badge_w = (text.width(&label, px) + 2.0 * badge_pad).ceil() as u32;
+    let bx = right_limit.floor() as i32 - badge_w as i32;
+    // Drop the badge before squeezing out the status dot and a minimal title.
+    if (bx as f32) < left + metrics.px(36.0) + gap {
+        return None;
+    }
+    let by = rect.y + ((rect.h - badge_h) / 2) as i32;
+    Some(StackBadge {
+        rect: Rect::new(bx, by, badge_w, badge_h),
+        text: label,
+    })
+}
+
+fn draw_strip_dot(canvas: &mut Canvas, cx: f32, cy: f32, r: f32, status: StripStatus) {
+    match status {
+        StripStatus::Hidden => canvas.ring((cx, cy), r * 0.5, r, palette::EMBER, 230),
+        StripStatus::Attention => canvas.dot((cx, cy), r, palette::EMBER, 255),
+        StripStatus::Active => canvas.dot((cx, cy), r, palette::MARBLE, 235),
+        StripStatus::Ended => canvas.dot((cx, cy), r, palette::MUTED, 120),
+        StripStatus::Idle => canvas.dot((cx, cy), r, palette::WHITE, 72),
+    }
+}
+
+fn draw_stack_badge(
+    canvas: &mut Canvas,
+    badge: &StackBadge,
+    metrics: Metrics,
+    text: &mut Text,
+    hover_t: f32,
+) {
+    let radius = badge.rect.h as f32 / 2.0;
+    canvas.rounded(badge.rect, radius, palette::SURFACE_2, 236);
+    let lift = (hover_t * 16.0).round() as u8;
+    if lift > 0 {
+        canvas.rounded(badge.rect, radius, palette::WHITE, lift);
+    }
+    let outline_alpha = (palette::HAIRLINE as f32 + hover_t * 24.0).round() as u8;
+    canvas.rounded_outline(
+        badge.rect,
+        radius,
+        metrics.px(1.0),
+        palette::WHITE,
+        outline_alpha,
+    );
+    let px = metrics.small_font_px();
+    let w = text.width(&badge.text, px);
+    let cx = badge.rect.x as f32 + badge.rect.w as f32 / 2.0;
+    let cy = badge.rect.y as f32 + badge.rect.h as f32 / 2.0;
+    text.draw(
+        canvas,
+        &badge.text,
+        (cx - w / 2.0).round(),
+        cy,
+        px,
+        palette::TEXT,
+    );
+}
+
+fn draw_strip_button(
+    canvas: &mut Canvas,
+    (button, r): (Button, Rect),
+    metrics: Metrics,
+    text: &mut Text,
+    (hover, pressed): (Option<Button>, Option<Button>),
+    (hidden, hover_t): (bool, f32),
+) {
+    let is_pressed = pressed == Some(button);
+    let is_hover = hover == Some(button);
+    let radius = r.h as f32 / 2.0;
+    if is_pressed {
+        canvas.rounded(r, radius, palette::WHITE, palette::PRESSED);
+    } else if is_hover || hidden {
+        canvas.rounded(r, radius, palette::WHITE, palette::HOVER);
+    }
+    let color = if is_hover || is_pressed || hidden {
+        palette::TEXT
+    } else if hover_t > 0.0 {
+        blend(
+            palette::MUTED,
+            palette::TEXT,
+            (hover_t * 90.0).round() as u32,
+        )
+    } else {
+        palette::MUTED
+    };
+    let px = metrics.small_font_px();
+    let text_label = label(button, false);
+    let w = text.width(text_label, px);
+    let cx = r.x as f32 + r.w as f32 / 2.0;
+    let cy = r.y as f32 + r.h as f32 / 2.0;
+    text.draw(canvas, text_label, (cx - w / 2.0).round(), cy, px, color);
+}
+
+/// Subtle 1 logical pixel border around the thumbnail card, lifting smoothly on
+/// hover or highlighting in ember when attention is active (#535).
+pub fn draw_thumbnail_border(
+    canvas: &mut Canvas,
+    bounds: Rect,
+    metrics: Metrics,
+    status: StripStatus,
+    hover_progress: f32,
+) {
+    let line = metrics.round(1.0);
+    if bounds.w < 2 * line || bounds.h < 2 * line {
+        return;
+    }
+    let t = hover_progress.clamp(0.0, 1.0);
+    let (color, alpha) = if status == StripStatus::Attention {
+        (palette::EMBER, (150.0 + t * 85.0).round() as u8)
+    } else {
+        let base = palette::HAIRLINE as f32;
+        let lifted = (palette::HAIRLINE_STRONG + 18) as f32;
+        (palette::WHITE, (base + t * (lifted - base)).round() as u8)
+    };
+    let top = Rect::new(bounds.x, bounds.y, bounds.w, line);
+    let bottom = Rect::new(bounds.x, bounds.bottom() - line as i32, bounds.w, line);
+    let inner_h = bounds.h - 2 * line;
+    let left = Rect::new(bounds.x, bounds.y + line as i32, line, inner_h);
+    let right = Rect::new(
+        bounds.right() - line as i32,
+        bounds.y + line as i32,
+        line,
+        inner_h,
+    );
+    canvas.blend_fill(top, color, alpha);
+    canvas.blend_fill(bottom, color, alpha);
+    if inner_h > 0 {
+        canvas.blend_fill(left, color, alpha);
+        canvas.blend_fill(right, color, alpha);
+    }
+}
 
 impl TitleStrip {
     /// `None` when `area` is too small for the strip.
@@ -1290,8 +1483,13 @@ impl TitleStrip {
         heading: Option<&Heading>,
         metrics: Metrics,
         text: &mut Text,
-        hidden: bool,
+        state: StripState,
     ) -> Option<TitleStrip> {
+        let StripState {
+            hidden,
+            status,
+            stack_behind,
+        } = state;
         let h = metrics.round(STRIP_HEIGHT);
         if area.h < h {
             return None;
@@ -1299,6 +1497,7 @@ impl TitleStrip {
         let rect = Rect::new(area.x, area.y, area.w, h);
         let pad = metrics.round(10.0) as f32;
         let gap = metrics.round(8.0) as f32;
+        let small_gap = metrics.round(6.0) as f32;
         let (main_px, id_px) = (metrics.font_px(), metrics.small_font_px());
         let center_y = rect.y as f32 + h as f32 / 2.0;
 
@@ -1313,13 +1512,18 @@ impl TitleStrip {
         });
 
         let dot_r = metrics.px(3.0);
-        let (left, dot) = if hidden {
+        let (left, dot) = if area.w >= metrics.round(48.0) {
             let cx = rect.x as f32 + pad + dot_r;
             (cx + dot_r + gap, Some((cx, center_y, dot_r)))
         } else {
             (rect.x as f32 + pad, None)
         };
-        let right = button.map_or(rect.right() as f32 - pad, |(_, r)| r.x as f32 - gap);
+        let badge_limit = button.map_or(rect.right() as f32 - pad, |(_, r)| r.x as f32 - small_gap);
+        let badge = layout_stack_badge(rect, (left, badge_limit, gap), metrics, text, stack_behind);
+        let right = badge
+            .as_ref()
+            .map(|b| b.rect.x as f32 - gap)
+            .unwrap_or_else(|| button.map_or(rect.right() as f32 - pad, |(_, r)| r.x as f32 - gap));
         let max_w = (right - left).max(0.0);
 
         let mut pieces = Vec::new();
@@ -1338,7 +1542,9 @@ impl TitleStrip {
                     rect,
                     pieces,
                     button,
+                    badge,
                     hidden,
+                    status,
                     dot,
                 })
             }
@@ -1367,7 +1573,9 @@ impl TitleStrip {
             rect,
             pieces,
             button,
+            badge,
             hidden,
+            status,
             dot,
         })
     }
@@ -1384,11 +1592,17 @@ impl TitleStrip {
         text: &mut Text,
         hover: Option<Button>,
         pressed: Option<Button>,
+        hover_progress: f32,
     ) {
+        let hover_t = hover_progress.clamp(0.0, 1.0);
         if self.hidden {
             canvas.fill(self.rect, palette::SURFACE_1);
         } else {
             canvas.blend_fill(self.rect, palette::SURFACE_1, 236);
+        }
+        let lift = (hover_t * 14.0).round() as u8;
+        if lift > 0 {
+            canvas.blend_fill(self.rect, palette::WHITE, lift);
         }
         let line = metrics.round(1.0);
         let bottom = Rect::new(
@@ -1397,31 +1611,31 @@ impl TitleStrip {
             self.rect.w,
             line,
         );
-        canvas.blend_fill(bottom, palette::WHITE, palette::HAIRLINE);
+        if self.status == StripStatus::Attention {
+            let alpha = (140.0 + hover_t * 70.0).round() as u8;
+            canvas.blend_fill(bottom, palette::EMBER, alpha);
+        } else {
+            let base = palette::HAIRLINE as f32;
+            let lifted = palette::HAIRLINE_STRONG as f32;
+            let alpha = (base + hover_t * (lifted - base)).round() as u8;
+            canvas.blend_fill(bottom, palette::WHITE, alpha);
+        }
         if let Some((cx, cy, r)) = self.dot {
-            canvas.ring((cx, cy), r * 0.5, r, palette::EMBER, 230);
+            draw_strip_dot(canvas, cx, cy, r, self.status);
         }
         draw_pieces(canvas, &self.pieces, text);
+        if let Some(badge) = &self.badge {
+            draw_stack_badge(canvas, badge, metrics, text, hover_t);
+        }
         if let Some((button, r)) = self.button {
-            let is_pressed = pressed == Some(button);
-            let is_hover = hover == Some(button);
-            let radius = r.h as f32 / 2.0;
-            if is_pressed {
-                canvas.rounded(r, radius, palette::WHITE, palette::PRESSED);
-            } else if is_hover || self.hidden {
-                canvas.rounded(r, radius, palette::WHITE, palette::HOVER);
-            }
-            let color = if is_hover || is_pressed || self.hidden {
-                palette::TEXT
-            } else {
-                palette::MUTED
-            };
-            let px = metrics.small_font_px();
-            let text_label = label(button, false);
-            let w = text.width(text_label, px);
-            let cx = r.x as f32 + r.w as f32 / 2.0;
-            let cy = r.y as f32 + r.h as f32 / 2.0;
-            text.draw(canvas, text_label, (cx - w / 2.0).round(), cy, px, color);
+            draw_strip_button(
+                canvas,
+                (button, r),
+                metrics,
+                text,
+                (hover, pressed),
+                (self.hidden, hover_t),
+            );
         }
     }
 }
@@ -2023,9 +2237,22 @@ mod tests {
         let metrics = Metrics { scale: 1.0 };
         let area = Rect::new(0, 0, 384, 216);
 
-        let visible = TitleStrip::layout(area, Some(&heading), metrics, &mut text, false).unwrap();
+        let visible = TitleStrip::layout(
+            area,
+            Some(&heading),
+            metrics,
+            &mut text,
+            StripState {
+                hidden: false,
+                status: StripStatus::Idle,
+                stack_behind: 0,
+            },
+        )
+        .unwrap();
         let (btn, btn_rect) = visible.button.expect("Hide button fits");
         assert_eq!(btn, Button::Hide);
+        assert!(visible.badge.is_none());
+        assert!(visible.dot.is_some());
         assert_eq!(
             visible.hit(btn_rect.x as f64 + 1.0, btn_rect.y as f64 + 1.0),
             Some(Button::Hide)
@@ -2033,22 +2260,125 @@ mod tests {
         assert_eq!(visible.hit(5.0, 5.0), None);
         assert_inside(&visible.pieces, 0.0, btn_rect.x as f32);
 
+        let stacked = TitleStrip::layout(
+            area,
+            Some(&heading),
+            metrics,
+            &mut text,
+            StripState {
+                hidden: false,
+                status: StripStatus::Active,
+                stack_behind: 2,
+            },
+        )
+        .unwrap();
+        let badge = stacked.badge.as_ref().expect("stack badge fits");
+        assert_eq!(badge.text, "+2");
+        let (_, stacked_btn) = stacked.button.expect("Hide button fits with badge");
+        assert!(badge.rect.right() < stacked_btn.x);
+        assert_inside(&stacked.pieces, 0.0, badge.rect.x as f32);
+
         let pill = TitleStrip::layout(
             Rect::new(0, 0, 384, 32),
             Some(&heading),
             metrics,
             &mut text,
-            true,
+            StripState {
+                hidden: true,
+                status: StripStatus::Hidden,
+                stack_behind: 1,
+            },
         )
         .unwrap();
         let (show_btn, show_rect) = pill.button.expect("Show button fits");
         assert_eq!(show_btn, Button::Show);
         assert!(pill.dot.is_some());
+        let pill_badge = pill.badge.as_ref().expect("badge fits on hidden pill");
+        assert_eq!(pill_badge.text, "+1");
         assert_eq!(
             pill.hit(show_rect.x as f64 + 1.0, show_rect.y as f64 + 1.0),
             Some(Button::Show)
         );
-        assert_inside(&pill.pieces, 0.0, show_rect.x as f32);
+        assert_inside(&pill.pieces, 0.0, pill_badge.rect.x as f32);
+    }
+
+    #[test]
+    fn title_strip_hover_and_attention_states_render_distinct_pixels() {
+        let mut text = Text::new();
+        let heading = Heading::new(Some("Checkout"), Some("desk-1a2b3c · my-app")).unwrap();
+        let metrics = Metrics { scale: 1.0 };
+        let area = Rect::new(0, 0, 384, 216);
+
+        let idle_strip = TitleStrip::layout(
+            area,
+            Some(&heading),
+            metrics,
+            &mut text,
+            StripState {
+                hidden: false,
+                status: StripStatus::Idle,
+                stack_behind: 2,
+            },
+        )
+        .unwrap();
+        let mut base = vec![palette::SURFACE; 384 * 216];
+        let mut hovered = vec![palette::SURFACE; 384 * 216];
+        {
+            let mut c = Canvas::new(&mut base, 384, 216, area);
+            idle_strip.draw(&mut c, metrics, &mut text, None, None, 0.0);
+            draw_thumbnail_border(&mut c, area, metrics, StripStatus::Idle, 0.0);
+        }
+        {
+            let mut c = Canvas::new(&mut hovered, 384, 216, area);
+            idle_strip.draw(&mut c, metrics, &mut text, None, None, 1.0);
+            draw_thumbnail_border(&mut c, area, metrics, StripStatus::Idle, 1.0);
+        }
+        // Hover lifts both the strip background and the 1 px card border.
+        let strip_px_idle = base[8 * 384 + 200] & 0xff;
+        let strip_px_hover = hovered[8 * 384 + 200] & 0xff;
+        assert!(
+            strip_px_hover > strip_px_idle,
+            "{strip_px_hover} <= {strip_px_idle}"
+        );
+        let border_px_idle = base[100 * 384] & 0xff;
+        let border_px_hover = hovered[100 * 384] & 0xff;
+        assert!(
+            border_px_hover > border_px_idle,
+            "{border_px_hover} <= {border_px_idle}"
+        );
+
+        // Attention renders an ember border and ember dot.
+        let attn_strip = TitleStrip::layout(
+            area,
+            Some(&heading),
+            metrics,
+            &mut text,
+            StripState {
+                hidden: false,
+                status: StripStatus::Attention,
+                stack_behind: 0,
+            },
+        )
+        .unwrap();
+        let mut attn = vec![palette::SURFACE; 384 * 216];
+        {
+            let mut c = Canvas::new(&mut attn, 384, 216, area);
+            attn_strip.draw(&mut c, metrics, &mut text, None, None, 0.0);
+            draw_thumbnail_border(&mut c, area, metrics, StripStatus::Attention, 0.0);
+        }
+        let border_r = (attn[100 * 384] >> 16) & 0xff;
+        let border_b = attn[100 * 384] & 0xff;
+        assert!(
+            border_r > border_b + 40,
+            "expected ember border: {:06x}",
+            attn[100 * 384]
+        );
+        let (dx, dy, _) = attn_strip.dot.unwrap();
+        let dot_px = attn[dy.round() as usize * 384 + dx.round() as usize];
+        assert!(
+            ((dot_px >> 16) & 0xff) > (dot_px & 0xff) + 100,
+            "expected ember dot: {dot_px:06x}"
+        );
     }
 
     #[test]

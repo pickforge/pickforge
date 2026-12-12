@@ -89,6 +89,7 @@ Error codes in the `error` event: `display-refused`, `xvfb-mismatch`,
 | `returnRequested` | `reason` (`"button"` or `"closed"`) | The user pressed Return control, or closed the window while holding control. Sent after the viewer released every held key and button. With `"closed"`, the viewer then sends `closed` and exits. |
 | `hover` | `inside` (boolean) | In thumbnail mode only: `true` on the first pointer motion inside the window, `false` when the pointer leaves it. The viewer also sends `false` when it leaves thumbnail mode while `inside` was `true`. It never repeats the same value. Motion, not pointer enter, starts a hover, so a window that moves under a still pointer does not report one. Hover never grants control and never sends input to the session. |
 | `hidden` | `hidden` (boolean) | In thumbnail mode: `true` when the user hides the PiP card (pausing capture and showing the compact restore pill), `false` when restored. Never grants control and never sends input to the session. |
+| `stackHiddenRequested` | `hidden` (boolean) | In thumbnail mode: user requested hiding or showing all PiP cards in this monitor's stack (`Shift+H`). Never grants control and never sends input to the session. |
 | `controlAck` | `leaseId`, `state` (`"granted"` or `"revoked"`) | The viewer applied a `control` command. For `"revoked"` it is sent after the release of held input, with the command's `leaseId`, which is empty for `"unavailable"`. |
 
 ## Commands (host to viewer)
@@ -103,6 +104,7 @@ Error codes in the `error` event: `display-refused`, `xvfb-mismatch`,
 | `clearAttention` | none | Remove the banner. |
 | `setTitle` | `title` (string) | Show this activity title. An empty string clears it, and the viewer shows the label alone. The viewer removes format and bidi characters as for `--title`, and refuses a title over 80 characters or with control characters. |
 | `setHidden` | `hidden` (boolean) | Hide the thumbnail to its compact restore pill and immediately pause capture (`hidden: true`), or restore it and resume capture (`hidden: false`). Ignored while controlling or outside thumbnail mode when hiding. |
+| `setStackInfo` | `count` (integer 1..=256), `fanned` (boolean), `front` (boolean) | Collapsed PiP stack state on this monitor. When `front` is `true`, `fanned` is `false`, and `count > 1`, the thumbnail strip shows a `+(count - 1)` stack count pill. |
 | `pulse` | `x`, `y` | An agent click completed at this session pixel. The viewer draws a short ember ring there, only in its own window. A point past the session edge moves to the edge, as X moves the pointer there. The viewer ignores a pulse while the human holds control and after the session ended. `x` and `y` are integers from 0 to 32767. |
 | `control` | `state: "granted"`, `leaseId`, `grantMs` | Input is allowed until now plus `grantMs` on a monotonic clock. Each renewal re-sends it with the same `leaseId` and extends the grant. The viewer clears the banner. A grant in thumbnail mode expands the window as a thumbnail click does. `leaseId` is 1 to 128 bytes without control characters. `grantMs` is a positive integer; a value over 120000 counts as 120000. The viewer ignores a grant after the session ended or when it cannot send input. |
 | `control` | `state: "revoked"`, `leaseId`, `reason` (`"returned"`, `"lease-lost"`, `"session-ended"`, `"stopping"`, `"unavailable"`) | Release all held input, stop forwarding, acknowledge, and show the watch bar. `"unavailable"` answers a `takeRequested` that the host could not grant, with an empty `leaseId`. A revoke with a missing or unknown field still revokes. |
@@ -128,10 +130,13 @@ Error codes in the `error` event: `display-refused`, `xvfb-mismatch`,
 
 - Thumbnail: `--thumbnail-width` logical pixels wide, session aspect ratio, no
   controls. A click expands the window and is never forwarded, even while
-  controlling. A 32 logical pixel strip at the top shows the title at the
-  left and the session id, muted, at the right. Without a title it shows the
-  label alone. The strip height is fixed, because the host stacks collapsed
-  viewers so that the strip of each one stays visible.
+  controlling. A 32 logical pixel strip at the top shows a status indicator dot
+  (idle, live activity, attention, ended, or hidden), the title at the left, the
+  muted session id, a `+N` stack count pill when this is the front card of a
+  collapsed stack, and a Hide/Show action button at the right. Hovering lifts
+  the strip highlight and 1 logical pixel card border smoothly. Without a title
+  it shows the label alone. The strip height is fixed, because the host stacks
+  collapsed viewers so that the strip of each one stays visible.
 - Window title: `<title> · <label> · Pickforge viewer`, without the parts that
   are absent.
 - Expanded: a 32 logical pixel bar at the top with Fullscreen, Collapse and

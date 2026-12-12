@@ -175,6 +175,66 @@ describe.skipIf(!available)("native host viewer stack", () => {
     expect(readMember(host.launchId)).toBeUndefined();
   }, 20_000);
 
+  it("sends deduplicated setStackInfo updates across collapse, fan-out, front promotion, and expand (#535)", async () => {
+    const host = await start();
+    const stackInfos = (): Array<{ count: number; fanned: boolean; front: boolean }> =>
+      fakes
+        .calls()
+        .filter((entry) => entry.cmd === "setStackInfo")
+        .map((entry) => ({
+          count: entry.count as number,
+          fanned: entry.fanned as boolean,
+          front: entry.front as boolean,
+        }));
+    await until(() => stackInfos().some((info) => info.count === 1 && !info.fanned && info.front));
+    const own = readMember(host.launchId)!;
+
+    // Add a newer peer so this card becomes the back card in a 2-card collapsed stack.
+    const other = "e".repeat(32);
+    const identity = readProcessIdentity(process.pid)!;
+    fs.writeFileSync(
+      memberFile(other),
+      JSON.stringify({
+        ...own,
+        launchId: other,
+        sessionId: "desk-eeeeee",
+        hostPid: identity.pid,
+        hostStartTicks: identity.startTicks,
+        stackedAt: new Date(Math.max(Date.now(), Date.parse(own.stackedAt) + 10)).toISOString(),
+      }),
+      { mode: 0o600 },
+    );
+    await until(() => stackInfos().some((info) => info.count === 2 && !info.fanned && !info.front));
+
+    // Hovering fans the stack out.
+    fakes.cueViewer({ event: "hover", inside: true });
+    await until(() => stackInfos().some((info) => info.count === 2 && info.fanned && !info.front));
+
+    // Expanding leaves the stack and clears the badge.
+    fakes.cueViewer({ event: "expandRequested" });
+    await until(() => fakes.calls().some((entry) => entry.cmd === "setMode" && entry.mode === "expanded"));
+    await until(() => {
+      const last = stackInfos().at(-1);
+      return last !== undefined && last.count === 1 && !last.fanned && last.front;
+    });
+
+    // Collapsing back promotes this card to the front of the 2-card collapsed stack.
+    fakes.cueViewer({ event: "collapseRequested" });
+    await until(() => {
+      const last = stackInfos().at(-1);
+      return last !== undefined && last.count === 2 && !last.fanned && last.front;
+    });
+
+    // No consecutive duplicate setStackInfo commands were emitted.
+    const all = stackInfos();
+    for (let i = 1; i < all.length; i++) {
+      expect(all[i]).not.toEqual(all[i - 1]);
+    }
+
+    await requestNativeViewerHost(host, { op: "shutdown" });
+    await running;
+  }, 20_000);
+
   it("hides and restores a PiP card via host ops and viewer events without granting control (#534)", async () => {
     const host = await start();
     await until(() => readMember(host.launchId) !== undefined);

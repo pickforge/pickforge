@@ -15,7 +15,8 @@ use crate::protocol::{
 use crate::pulse::Pulse;
 use crate::scale::Scaler;
 use crate::ui::{
-    self, palette, Banner, Bar, BarKind, Button, Canvas, Heading, Metrics, Text, TitleStrip,
+    self, palette, Banner, Bar, BarKind, Button, Canvas, Heading, Metrics, StripState, StripStatus,
+    Text, TitleStrip,
 };
 use crate::{procstat, EXIT_DISPLAY, EXIT_NO_WINDOW_SYSTEM};
 use softbuffer::{Context, Surface};
@@ -53,6 +54,81 @@ const STDIN_EXIT_DEADLINE: Duration = Duration::from_millis(900);
 const PASTE_STEP: usize = 32;
 /// A clipboard read without an answer by then is given up.
 const PASTE_READ_LIMIT: Duration = Duration::from_secs(2);
+/// Duration of the smooth thumbnail hover highlight transition (#535).
+const HOVER_ANIM_DURATION: Duration = Duration::from_millis(140);
+/// Frame interval while the hover highlight is animating (~60 fps, #535).
+const HOVER_ANIM_FRAME: Duration = Duration::from_millis(16);
+/// How long a thumbnail's activity dot stays lit after a live frame arrives (#535).
+const ACTIVITY_WINDOW: Duration = Duration::from_secs(2);
+
+/// Eased 0.0..=1.0 transition for thumbnail hover highlight and border (#535).
+/// Sleeps completely once settled so idle viewers use zero CPU.
+#[derive(Debug, Clone, Copy)]
+struct HoverAnim {
+    from: f32,
+    target: f32,
+    value: f32,
+    started: Option<Instant>,
+    next_frame: Option<Instant>,
+}
+
+impl HoverAnim {
+    const fn settled(value: f32) -> Self {
+        Self {
+            from: value,
+            target: value,
+            value,
+            started: None,
+            next_frame: None,
+        }
+    }
+
+    fn set_target(&mut self, target: f32, now: Instant) -> bool {
+        let target = target.clamp(0.0, 1.0);
+        if (self.target - target).abs() < f32::EPSILON {
+            return false;
+        }
+        self.from = self.value;
+        self.target = target;
+        self.started = Some(now);
+        self.next_frame = Some(now);
+        true
+    }
+
+    fn snap(&mut self, value: f32) {
+        let value = value.clamp(0.0, 1.0);
+        self.from = value;
+        self.target = value;
+        self.value = value;
+        self.started = None;
+        self.next_frame = None;
+    }
+
+    fn tick(&mut self, now: Instant) -> (bool, Option<Instant>) {
+        let Some(started) = self.started else {
+            return (false, None);
+        };
+        let elapsed = now.saturating_duration_since(started);
+        if elapsed >= HOVER_ANIM_DURATION {
+            self.value = self.target;
+            self.from = self.target;
+            self.started = None;
+            self.next_frame = None;
+            return (true, None);
+        }
+        if let Some(due) = self.next_frame {
+            if now < due {
+                return (false, Some(due));
+            }
+        }
+        let t = elapsed.as_secs_f32() / HOVER_ANIM_DURATION.as_secs_f32();
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.value = self.from + (self.target - self.from) * eased;
+        let next = (now + HOVER_ANIM_FRAME).min(started + HOVER_ANIM_DURATION);
+        self.next_frame = Some(next);
+        (true, Some(next))
+    }
+}
 
 #[derive(Debug)]
 enum UserEvent {
@@ -309,6 +385,15 @@ struct App {
     hidden: bool,
     /// User-toggled PiP hide state (#534): pauses capture and shows a compact restore pill.
     user_hidden: bool,
+    /// Collapsed PiP stack state reported by the host (#535).
+    stack_count: u32,
+    stack_fanned: bool,
+    stack_front: bool,
+    /// Smooth visual hover highlight progress for thumbnail strip & border (#535).
+    hover_anim: HoverAnim,
+    /// Timestamp of the last live session frame for the strip activity dot (#535).
+    last_frame_at: Option<Instant>,
+    activity_active: bool,
     redraw_since: Option<Instant>,
 
     exit: Option<i32>,
@@ -378,6 +463,12 @@ impl App {
             occluded: false,
             hidden: false,
             user_hidden: false,
+            stack_count: 1,
+            stack_fanned: false,
+            stack_front: true,
+            hover_anim: HoverAnim::settled(0.0),
+            last_frame_at: None,
+            activity_active: false,
             redraw_since: None,
             exit: None,
         }
@@ -478,7 +569,121 @@ impl App {
             return None;
         }
         self.hovering = inside;
+        self.set_card_hover(inside, Instant::now());
         Some(Event::Hover { inside })
+    }
+
+    fn set_card_hover(&mut self, active: bool, now: Instant) {
+        let target = if active && self.mode == Mode::Thumbnail {
+            1.0
+        } else {
+            0.0
+        };
+        if self.hover_anim.set_target(target, now) {
+            self.damage_all();
+        }
+    }
+
+    fn tick_hover(&mut self, now: Instant) -> Option<Instant> {
+        let (changed, next) = self.hover_anim.tick(now);
+        if changed && self.mode == Mode::Thumbnail {
+            self.damage_all();
+        }
+        next
+    }
+
+    fn strip_status(&self) -> StripStatus {
+        if self.ended {
+            StripStatus::Ended
+        } else if self.user_hidden {
+            StripStatus::Hidden
+        } else if self.controller.attention().is_some() {
+            StripStatus::Attention
+        } else if self.activity_active {
+            StripStatus::Active
+        } else {
+            StripStatus::Idle
+        }
+    }
+
+    fn stack_behind(&self) -> u32 {
+        if self.stack_front && !self.stack_fanned && self.stack_count > 1 {
+            self.stack_count - 1
+        } else {
+            0
+        }
+    }
+
+    fn relayout_strip(&mut self) {
+        let (w, h) = (self.size.width, self.size.height);
+        if w == 0 || h == 0 || self.mode != Mode::Thumbnail {
+            return;
+        }
+        let had_strip = self.strip.is_some();
+        let heading = self.heading();
+        let content = Rect::new(0, 0, w, h);
+        self.strip = self.layout_strip(content, heading.as_ref());
+        if had_strip != self.strip.is_some() {
+            let banner_area = match &self.strip {
+                Some(strip) => Rect::new(
+                    content.x,
+                    strip.rect.bottom(),
+                    content.w,
+                    (content.bottom() - strip.rect.bottom()).max(0) as u32,
+                ),
+                None => content,
+            };
+            self.layout_banner(banner_area);
+            self.damage_all();
+        } else if let Some(strip) = &self.strip {
+            self.damage_rows(strip.rect.y, strip.rect.bottom());
+        } else {
+            self.damage_all();
+        }
+        self.update_hover();
+    }
+
+    fn set_stack_info(&mut self, count: u32, fanned: bool, front: bool) {
+        if self.stack_count == count && self.stack_fanned == fanned && self.stack_front == front {
+            return;
+        }
+        self.stack_count = count;
+        self.stack_fanned = fanned;
+        self.stack_front = front;
+        self.relayout_strip();
+    }
+
+    fn note_frame_activity(&mut self, now: Instant) {
+        if self.ended {
+            return;
+        }
+        self.last_frame_at = Some(now);
+        if !self.activity_active {
+            self.activity_active = true;
+            self.relayout_strip();
+        }
+    }
+
+    fn tick_activity(&mut self, now: Instant) -> Option<Instant> {
+        if !self.activity_active {
+            return None;
+        }
+        if self.ended {
+            self.activity_active = false;
+            return None;
+        }
+        let Some(last) = self.last_frame_at else {
+            self.activity_active = false;
+            return None;
+        };
+        let expires = last + ACTIVITY_WINDOW;
+        if now >= expires {
+            self.activity_active = false;
+            self.relayout_strip();
+            None
+        } else {
+            Some(expires)
+        }
     }
 
     /// Winit reports a motion with every pointer entry. Only motion away
@@ -493,6 +698,10 @@ impl App {
             return None;
         }
         self.entry_point = None;
+        if self.mode == Mode::Thumbnail && self.user_hidden {
+            self.set_card_hover(true, Instant::now());
+            return None;
+        }
         self.hover_change(true)
     }
 
@@ -515,6 +724,7 @@ impl App {
         self.entering = false;
         self.entry_point = None;
         self.update_hover();
+        self.set_card_hover(false, Instant::now());
         if let Some(event) = self.hover_change(false) {
             emit(&event);
         }
@@ -623,16 +833,15 @@ impl App {
     }
 
     fn layout_strip(&mut self, content: Rect, heading: Option<&ui::Heading>) -> Option<TitleStrip> {
-        if self.mode != Mode::Thumbnail || (heading.is_none() && !self.user_hidden) {
+        if self.mode != Mode::Thumbnail {
             return None;
         }
-        TitleStrip::layout(
-            content,
-            heading,
-            self.metrics,
-            &mut self.text,
-            self.user_hidden,
-        )
+        let state = StripState {
+            hidden: self.user_hidden,
+            status: self.strip_status(),
+            stack_behind: self.stack_behind(),
+        };
+        TitleStrip::layout(content, heading, self.metrics, &mut self.text, state)
     }
 
     fn sync_ime(&mut self) {
@@ -802,6 +1011,7 @@ impl App {
         if let Some(event) = self.hover_change(false) {
             emit(&event);
         }
+        self.hover_anim.snap(0.0);
         if self.user_hidden {
             self.user_hidden = false;
         }
@@ -1317,6 +1527,11 @@ impl App {
             Command::Pulse { x, y } => self.start_pulse(x, y, Instant::now()),
             Command::SetTitle { title } => self.set_title(title),
             Command::SetHidden { hidden } => self.apply_user_hidden(hidden, false),
+            Command::SetStackInfo {
+                count,
+                fanned,
+                front,
+            } => self.set_stack_info(count, fanned, front),
             Command::Unknown(name) => log(&format!("ignored unknown command {name:?}")),
             command @ (Command::Attention { .. }
             | Command::ClearAttention
@@ -1394,9 +1609,13 @@ impl App {
         };
         if let Some(dirty) = dirty {
             self.src_dirty = Some(self.src_dirty.map_or(dirty, |d| d.union(&dirty)));
+            let was_connected = self.have_frame;
             self.have_frame = true;
             if self.status == Some(StatusCode::Connecting) {
                 self.set_status(None);
+            }
+            if was_connected {
+                self.note_frame_activity(Instant::now());
             }
             self.request_redraw();
         }
@@ -1542,6 +1761,14 @@ impl App {
         let clip = Rect::new(0, y0, w, (y1 - y0) as u32);
         let image = self.image;
         let status = self.status_text();
+        let bounds = Rect::new(0, 0, w, h);
+        let strip_status = self.strip_status();
+        let border_status = if !self.ended && self.controller.attention().is_some() {
+            StripStatus::Attention
+        } else {
+            strip_status
+        };
+        let hover_t = self.hover_anim.value;
         let mut canvas = Canvas::new(&mut self.canvas, w, h, clip);
         if self.user_hidden {
             canvas.fill(clip, palette::SURFACE_1);
@@ -1552,6 +1779,16 @@ impl App {
                     &mut self.text,
                     self.hover,
                     self.pressed,
+                    hover_t,
+                );
+            }
+            if self.mode == Mode::Thumbnail {
+                ui::draw_thumbnail_border(
+                    &mut canvas,
+                    bounds,
+                    self.metrics,
+                    border_status,
+                    hover_t,
                 );
             }
             return;
@@ -1592,7 +1829,11 @@ impl App {
                 &mut self.text,
                 self.hover,
                 self.pressed,
+                hover_t,
             );
+        }
+        if self.mode == Mode::Thumbnail {
+            ui::draw_thumbnail_border(&mut canvas, bounds, self.metrics, border_status, hover_t);
         }
         if let Some(banner) = &self.banner {
             banner.draw(
@@ -1753,6 +1994,8 @@ impl ApplicationHandler<UserEvent> for App {
             self.check_paste_read(now),
             self.controller.deadline(),
             self.tick_pulse(now),
+            self.tick_hover(now),
+            self.tick_activity(now),
         ]
         .into_iter()
         .flatten()
