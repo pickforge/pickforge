@@ -82,6 +82,7 @@ export interface AndroidAccessibilityReport {
   findings: AndroidAccessibilityFinding[];
   totalFindings: number;
   truncatedFindings: boolean;
+  truncatedChecks?: boolean;
   notice?: string;
   counts: AndroidAccessibilityCounts;
   unknown: Record<AndroidAccessibilityUnknownCategory, "unknown">;
@@ -406,7 +407,9 @@ export function analyzeUiHierarchyAccessibility(
     truncatedFindings,
     ...(truncatedFindings
       ? {
-          notice: `[truncated: ${findings.length} of ${totalFindings} accessibility findings shown]`,
+          notice:
+            `[truncated: ${findings.length} of ${totalFindings} accessibility findings shown, ` +
+            `maxAccessibilityFindings ${maxFindings}]`,
         }
       : {}),
     counts,
@@ -423,50 +426,84 @@ function findingsTruncationNotice(
   shown: number,
   total: number,
   maxChars: number,
+  checksOmitted = false,
 ): string {
+  if (checksOmitted && total === 0) {
+    return (
+      `[truncated: accessibility checks omitted to fit maxChars ${maxChars}. ` +
+      `Raise maxChars to see the rest.]`
+    );
+  }
+  const omitted = checksOmitted ? " and checks omitted" : "";
   return (
-    `[truncated: ${shown} of ${total} accessibility findings shown, ` +
+    `[truncated: ${shown} of ${total} accessibility findings shown${omitted}, ` +
     `maxChars ${maxChars}. Raise maxChars to see the rest.]`
   );
 }
 
+export function serializedAccessibilityChars(
+  report: AndroidAccessibilityReport,
+): number {
+  return JSON.stringify({ accessibility: report }, null, 2).length;
+}
+
+function minimalBudgetReport(
+  report: AndroidAccessibilityReport,
+  maxChars: number,
+): AndroidAccessibilityReport {
+  return {
+    ...report,
+    findings: [],
+    checks: [],
+    truncatedFindings: report.totalFindings > 0,
+    truncatedChecks: true,
+    notice: findingsTruncationNotice(0, report.totalFindings, maxChars, true),
+  };
+}
+
 /**
- * Trim `report.findings` so the serialized accessibility payload plus `treeChars`
- * respects `maxChars`, attaching a truncation notice whenever findings are dropped.
+ * Trim `report.findings` (and, at very small `maxChars`, `report.checks`) so
+ * `serializedAccessibilityChars(result) + treeChars <= maxChars` holds for
+ * every valid `maxChars`.
  */
 export function fitAccessibilityReportToBudget(
   report: AndroidAccessibilityReport,
   maxChars: number,
   treeChars: number,
 ): AndroidAccessibilityReport {
-  const fullChars = JSON.stringify({ accessibility: report }, null, 2).length;
-  if (fullChars + treeChars <= maxChars) {
-    return report.truncatedFindings
-      ? {
-          ...report,
-          notice: findingsTruncationNotice(
-            report.findings.length,
-            report.totalFindings,
-            maxChars,
-          ),
-        }
-      : report;
+  if (serializedAccessibilityChars(report) + treeChars <= maxChars) {
+    return report;
+  }
+  const emptyWithChecks: AndroidAccessibilityReport = {
+    ...report,
+    findings: [],
+    truncatedFindings: report.totalFindings > 0,
+    ...(report.totalFindings > 0
+      ? { notice: findingsTruncationNotice(0, report.totalFindings, maxChars) }
+      : {}),
+  };
+  if (serializedAccessibilityChars(emptyWithChecks) + treeChars > maxChars) {
+    return minimalBudgetReport(report, maxChars);
   }
   const kept: AndroidAccessibilityFinding[] = [];
   for (const finding of report.findings) {
     const candidateFindings = [...kept, finding];
+    const candidateTruncated = candidateFindings.length < report.totalFindings;
     const candidate: AndroidAccessibilityReport = {
       ...report,
       findings: candidateFindings,
-      truncatedFindings: true,
-      notice: findingsTruncationNotice(
-        candidateFindings.length,
-        report.totalFindings,
-        maxChars,
-      ),
+      truncatedFindings: candidateTruncated,
+      ...(candidateTruncated
+        ? {
+            notice: findingsTruncationNotice(
+              candidateFindings.length,
+              report.totalFindings,
+              maxChars,
+            ),
+          }
+        : {}),
     };
-    const size = JSON.stringify({ accessibility: candidate }, null, 2).length;
-    if (size + treeChars > maxChars) break;
+    if (serializedAccessibilityChars(candidate) + treeChars > maxChars) break;
     kept.push(finding);
   }
   const truncatedFindings = kept.length < report.totalFindings;
@@ -498,6 +535,11 @@ export function toAndroidAccessibilityEvidenceChecks(
   report: AndroidAccessibilityReport,
   opts: { step?: string } = {},
 ): AndroidAccessibilityEvidenceCheck[] {
+  if (report.truncatedChecks === true || report.checks.length === 0) {
+    throw new Error(
+      "Accessibility checks were omitted to fit maxChars; raise maxChars or call analyzeUiTreeAccessibility()",
+    );
+  }
   const step = opts.step;
   if (step !== undefined) {
     if (

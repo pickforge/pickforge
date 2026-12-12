@@ -11,6 +11,7 @@
 import {
   analyzeUiHierarchyAccessibility,
   fitAccessibilityReportToBudget,
+  serializedAccessibilityChars,
   type AndroidAccessibilityReport,
 } from "./a11y-heuristics.js";
 import {
@@ -195,6 +196,33 @@ function formatTreeWithBudget(
   return { tree: out.join("\n"), nodes: shown, truncated: true };
 }
 
+function isAccessibilityTruncated(report: AndroidAccessibilityReport): boolean {
+  return report.truncatedFindings || report.truncatedChecks === true;
+}
+
+function chooseTreeShare(
+  rawAccessibility: AndroidAccessibilityReport,
+  maxChars: number,
+): number {
+  const emptyWithChecks = fitAccessibilityReportToBudget(
+    { ...rawAccessibility, findings: [] },
+    maxChars,
+    0,
+  );
+  const baseWithChecks = serializedAccessibilityChars(emptyWithChecks);
+  const remaining = Math.max(0, maxChars - baseWithChecks);
+  if (emptyWithChecks.truncatedChecks === true) {
+    return remaining;
+  }
+  if (remaining >= 200) {
+    return rawAccessibility.findings.length > 0
+      ? Math.max(200, Math.floor(remaining * 0.6))
+      : remaining;
+  }
+  const minimal = fitAccessibilityReportToBudget(rawAccessibility, maxChars, maxChars);
+  return Math.max(0, maxChars - serializedAccessibilityChars(minimal));
+}
+
 function finalizeCompactWithAccessibility(
   formatted: string[],
   keptNodes: number,
@@ -210,40 +238,15 @@ function finalizeCompactWithAccessibility(
     return formatTreeWithBudget(formatted, keptNodes, maxChars, maxChars);
   }
   const fullTree = formatted.join("\n");
-  const fullA11yChars = JSON.stringify({ accessibility: rawAccessibility }, null, 2).length;
-  if (fullTree.length + fullA11yChars <= maxChars) {
-    const accessibility = fitAccessibilityReportToBudget(
-      rawAccessibility,
-      maxChars,
-      fullTree.length,
-    );
+  if (fullTree.length + serializedAccessibilityChars(rawAccessibility) <= maxChars) {
     return {
       tree: fullTree,
       nodes: keptNodes,
-      truncated: accessibility.truncatedFindings,
-      accessibility,
+      truncated: isAccessibilityTruncated(rawAccessibility),
+      accessibility: rawAccessibility,
     };
   }
-  const emptyFindingsReport = fitAccessibilityReportToBudget(
-    { ...rawAccessibility, findings: [] },
-    maxChars,
-    maxChars,
-  );
-  const baseA11yChars = JSON.stringify(
-    { accessibility: emptyFindingsReport },
-    null,
-    2,
-  ).length;
-  const remainingForTree = maxChars - baseA11yChars;
-  let treeShare = maxChars;
-  if (remainingForTree >= 200) {
-    treeShare =
-      rawAccessibility.findings.length > 0
-        ? Math.max(200, Math.floor(remainingForTree * 0.6))
-        : remainingForTree;
-  } else if (rawAccessibility.findings.length > 0) {
-    treeShare = Math.floor(maxChars * 0.6);
-  }
+  const treeShare = chooseTreeShare(rawAccessibility, maxChars);
   const treeResult = formatTreeWithBudget(formatted, keptNodes, treeShare, maxChars);
   const accessibility = fitAccessibilityReportToBudget(
     rawAccessibility,
@@ -252,7 +255,7 @@ function finalizeCompactWithAccessibility(
   );
   return {
     ...treeResult,
-    truncated: treeResult.truncated || accessibility.truncatedFindings,
+    truncated: treeResult.truncated || isAccessibilityTruncated(accessibility),
     accessibility,
   };
 }
@@ -271,7 +274,7 @@ export function compactUiTree(
       ? analyzeUiHierarchyAccessibility(hierarchy, {
           density: opts.density,
           redact,
-          maxFindings: opts.maxAccessibilityFindings,
+          maxFindings: opts.maxAccessibilityFindings ?? Number.POSITIVE_INFINITY,
         })
       : undefined;
   const base = {
@@ -294,7 +297,8 @@ export function compactUiTree(
       ...(accessibility === undefined ? {} : { accessibility }),
       tree,
       nodes: 0,
-      truncated: accessibility?.truncatedFindings ?? false,
+      truncated:
+        accessibility !== undefined && isAccessibilityTruncated(accessibility),
       empty: true,
     };
   }
