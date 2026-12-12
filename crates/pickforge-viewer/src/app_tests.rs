@@ -407,6 +407,9 @@ fn refused_reads_show_a_note_and_type_nothing() {
     let display = Xvfb::start("640x480x24");
     let mut keys = KeyCounter::new(display.display);
     let mut app = controlling(display.display);
+    app.size = PhysicalSize::new(640, 480);
+    app.relayout();
+    let image = app.image;
     for (refusal, note) in [
         (Refusal::Empty, Note::NothingToPaste),
         (Refusal::TooLong, Note::PasteTooLong),
@@ -416,6 +419,8 @@ fn refused_reads_show_a_note_and_type_nothing() {
         app.on_clipboard(1, Err(refusal));
         assert!(app.paste.is_none());
         assert_eq!(app.status_text(), Some(note.text()));
+        app.relayout();
+        assert_eq!(app.image, image, "paste notes must not move the guest");
     }
 
     // More new characters than the binding limit are refused before any

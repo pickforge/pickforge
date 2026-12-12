@@ -812,11 +812,9 @@ impl App {
         if !self.controller.forwarding(self.mode) {
             return None;
         }
-        // Status pills sit just above the buttons while a message is visible.
-        let extra = if self.status_text().is_some() { 30 } else { 0 };
         let height = self
             .metrics
-            .round((ui::CONTROL_GUTTER + extra) as f64)
+            .round(ui::CONTROL_GUTTER as f64)
             .min(self.size.height);
         let top = self.size.height - height;
         Some(Rect::new(0, top as i32, self.size.width, height))
@@ -936,7 +934,7 @@ impl App {
     fn set_status(&mut self, status: Option<StatusCode>) {
         if self.status != status {
             self.status = status;
-            self.relayout();
+            self.damage_all();
         }
     }
 
@@ -1301,7 +1299,7 @@ impl App {
 
     fn show_note(&mut self, note: Note) {
         self.controller.show(note, Instant::now());
-        self.relayout();
+        self.damage_all();
     }
 
     /// Gives up a clipboard read that did not answer in time. Returns when
@@ -1899,7 +1897,10 @@ impl App {
             }
             if let Some(label) = status {
                 let rect = ui::status_rect(frame, label, m, &mut self.text);
+                // Float transient messages without moving the guest under the pointer.
+                canvas.clip = clip;
                 ui::draw_status(&mut canvas, rect, label, m, &mut self.text);
+                canvas.clip = gutter.map_or(clip, |area| clip.intersect(&area));
             }
         }
         if let Some(strip) = &self.strip {
