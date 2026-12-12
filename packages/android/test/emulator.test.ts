@@ -18,12 +18,12 @@ import {
   waitForBoot,
   type EmulatorHandle,
 } from "../src/index.js";
-import { holdTestPortLock } from "./port-lock.js";
+import { holdFreeConsoleWindow } from "./port-lock.js";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pickforge-lab-android-emu-"));
 
-// The console ports below are fixed and host-global; see port-lock.ts (#280).
-holdTestPortLock("emulator");
+// Claim a dynamically probed, lock-protected console port window in beforeAll (#280, #519).
+const ports = holdFreeConsoleWindow(5, { reserveBelow: 1 });
 
 afterAll(() => {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -195,15 +195,11 @@ async function waitForCmdline(pid: number, pattern: RegExp, timeoutMs = 5_000): 
   }
 }
 
-/**
- * A test-private console-port window, well away from the 5554-5562 ports a
- * real emulator on this machine would hold. Every port in the two port groups
- * below is derived from this base so the assertions keep their meaning.
- */
-const BASE = 5670;
-const PORT_RANGE = { autoMin: BASE, max: BASE + 8 };
+// Helper accessors backed by the dynamically claimed window in beforeAll (#519).
+const basePort = (): number => ports.base;
+const portRange = (): { autoMin: number; max: number } => ports.range;
 /** Below the test range's auto-allocation floor, like 5554 is in production. */
-const EXPLICIT_PORT = BASE - 2;
+const explicitPort = (): number => ports.explicitPort;
 
 describe("console port reservation registry", () => {
   it("gives two concurrent allocations different ports", async () => {
@@ -214,7 +210,7 @@ describe("console port reservation registry", () => {
       sdk,
       env: toolEnv,
       registryEnv,
-      portRange: PORT_RANGE,
+      portRange: portRange(),
       bootTimeoutMs: 5_000,
       bootPollIntervalMs: 20,
     };
@@ -227,10 +223,10 @@ describe("console port reservation registry", () => {
       ]);
       expect(first.consolePort).not.toBe(second.consolePort);
       expect([first.consolePort, second.consolePort].sort((a, b) => a - b)).toEqual(
-        [BASE, BASE + 2],
+        [basePort(), basePort() + 2],
       );
-      expect(fs.existsSync(consolePortLockPath(BASE, registryEnv))).toBe(true);
-      expect(fs.existsSync(consolePortLockPath(BASE + 2, registryEnv))).toBe(true);
+      expect(fs.existsSync(consolePortLockPath(basePort(), registryEnv))).toBe(true);
+      expect(fs.existsSync(consolePortLockPath(basePort() + 2, registryEnv))).toBe(true);
     } finally {
       for (const handle of [first, second]) {
         if (handle !== undefined) {
@@ -238,20 +234,20 @@ describe("console port reservation registry", () => {
         }
       }
     }
-    expect(fs.existsSync(consolePortLockPath(BASE, registryEnv))).toBe(false);
-    expect(fs.existsSync(consolePortLockPath(BASE + 2, registryEnv))).toBe(false);
+    expect(fs.existsSync(consolePortLockPath(basePort(), registryEnv))).toBe(false);
+    expect(fs.existsSync(consolePortLockPath(basePort() + 2, registryEnv))).toBe(false);
   }, 20_000);
 
   it("refuses to start on an explicitly requested port that is reserved", async () => {
     const sdk = makeFakeSdk(BOOTING_ADB_SCRIPT);
     const registryEnv = makeRegistryEnv();
-    expect(tryReserveConsolePort(BASE + 4, registryEnv)).toBe(true);
+    expect(tryReserveConsolePort(basePort() + 4, registryEnv)).toBe(true);
     try {
       await expect(
         startEmulator({
           avdName: "pickforge-avd",
           sdk,
-          port: BASE + 4,
+          port: basePort() + 4,
           logDir: path.join(tmpRoot, "emu-conflict"),
           env: toolEnv,
           registryEnv,
@@ -260,7 +256,7 @@ describe("console port reservation registry", () => {
         }),
       ).rejects.toThrow(/already reserved/);
     } finally {
-      releaseConsolePort(BASE + 4, registryEnv);
+      releaseConsolePort(basePort() + 4, registryEnv);
     }
   });
 
@@ -270,34 +266,34 @@ describe("console port reservation registry", () => {
     const handle = await startEmulator({
       avdName: "pickforge-avd",
       sdk,
-      port: EXPLICIT_PORT,
+      port: explicitPort(),
       logDir: path.join(tmpRoot, "emu-explicit-port"),
       env: toolEnv,
       registryEnv,
-      portRange: PORT_RANGE,
+      portRange: portRange(),
       bootTimeoutMs: 5_000,
       bootPollIntervalMs: 20,
     });
     try {
-      expect(handle.serial).toBe(`emulator-${EXPLICIT_PORT}`);
-      expect(handle.consolePort).toBe(EXPLICIT_PORT);
-      expect(fs.existsSync(consolePortLockPath(EXPLICIT_PORT, registryEnv))).toBe(true);
+      expect(handle.serial).toBe(`emulator-${explicitPort()}`);
+      expect(handle.consolePort).toBe(explicitPort());
+      expect(fs.existsSync(consolePortLockPath(explicitPort(), registryEnv))).toBe(true);
     } finally {
       await stop(handle, sdk, registryEnv);
     }
-    expect(fs.existsSync(consolePortLockPath(EXPLICIT_PORT, registryEnv))).toBe(false);
+    expect(fs.existsSync(consolePortLockPath(explicitPort(), registryEnv))).toBe(false);
   }, 20_000);
 
   it("reclaims a stale reservation owned by a dead process", async () => {
     const registryEnv = makeRegistryEnv();
     const stale = await deadPid();
-    expect(tryReserveConsolePort(BASE + 8, registryEnv, stale)).toBe(true);
-    expect(tryReserveConsolePort(BASE + 8, registryEnv)).toBe(true);
+    expect(tryReserveConsolePort(basePort() + 8, registryEnv, stale)).toBe(true);
+    expect(tryReserveConsolePort(basePort() + 8, registryEnv)).toBe(true);
     expect(
-      fs.readFileSync(consolePortLockPath(BASE + 8, registryEnv), "utf8").trim(),
+      fs.readFileSync(consolePortLockPath(basePort() + 8, registryEnv), "utf8").trim(),
     ).toBe(String(process.pid));
-    expect(tryReserveConsolePort(BASE + 8, registryEnv)).toBe(false);
-    releaseConsolePort(BASE + 8, registryEnv);
+    expect(tryReserveConsolePort(basePort() + 8, registryEnv)).toBe(false);
+    releaseConsolePort(basePort() + 8, registryEnv);
   });
 
   it("propagates an adb devices failure instead of allocating a port", async () => {
@@ -310,12 +306,12 @@ describe("console port reservation registry", () => {
         logDir: path.join(tmpRoot, "emu-listfail"),
         env: toolEnv,
         registryEnv,
-        portRange: PORT_RANGE,
+        portRange: portRange(),
         bootTimeoutMs: 5_000,
         bootPollIntervalMs: 20,
       }),
     ).rejects.toThrow(/Failed to list adb devices/);
-    expect(fs.existsSync(consolePortLockPath(BASE, registryEnv))).toBe(false);
+    expect(fs.existsSync(consolePortLockPath(basePort(), registryEnv))).toBe(false);
   });
 });
 
@@ -324,7 +320,7 @@ describe("port collisions outside the reservation registry", () => {
     const sdk = makeFakeSdk(BOOTING_ADB_SCRIPT);
     const registryEnv = makeRegistryEnv();
     const progress: string[] = [];
-    const server = await listenOn(BASE);
+    const server = await listenOn(basePort());
     try {
       const handle = await startEmulator({
         avdName: "pickforge-avd",
@@ -332,15 +328,15 @@ describe("port collisions outside the reservation registry", () => {
         logDir: path.join(tmpRoot, "emu-tcp-skip"),
         env: toolEnv,
         registryEnv,
-        portRange: PORT_RANGE,
+        portRange: portRange(),
         bootTimeoutMs: 5_000,
         bootPollIntervalMs: 20,
         onProgress: (message) => progress.push(message),
       });
       try {
-        expect(handle.consolePort).toBe(BASE + 2);
+        expect(handle.consolePort).toBe(basePort() + 2);
         expect(progress.join("\n")).toMatch(
-          new RegExp(`console port ${BASE} is bound`),
+          new RegExp(`console port ${basePort()} is bound`),
         );
       } finally {
         await stop(handle, sdk, registryEnv);
@@ -348,7 +344,7 @@ describe("port collisions outside the reservation registry", () => {
     } finally {
       await closeServer(server);
     }
-    expect(fs.existsSync(consolePortLockPath(BASE, registryEnv))).toBe(false);
+    expect(fs.existsSync(consolePortLockPath(basePort(), registryEnv))).toBe(false);
   }, 20_000);
 
   it("fails distinctly before spawning when an explicit port is bound", async () => {
@@ -358,13 +354,13 @@ describe("port collisions outside the reservation registry", () => {
       `#!/bin/sh\nPATH=/usr/bin:/bin\n: > ${JSON.stringify(marker)}\nexec sleep 60\n`,
     );
     const registryEnv = makeRegistryEnv();
-    const server = await listenOn(BASE + 6);
+    const server = await listenOn(basePort() + 6);
     try {
       const error = await startFailure(
         startEmulator({
           avdName: "pickforge-avd",
           sdk,
-          port: BASE + 6,
+          port: basePort() + 6,
           logDir: path.join(tmpRoot, "emu-tcp-explicit"),
           env: toolEnv,
           registryEnv,
@@ -375,14 +371,14 @@ describe("port collisions outside the reservation registry", () => {
       expect(error.kind).toBe("port-collision");
       expect(error.message).toMatch(
         new RegExp(
-          `Console port ${BASE + 6} or adb port ${BASE + 7}[^\n]*\\[port-collision\\]`,
+          `Console port ${basePort() + 6} or adb port ${basePort() + 7}[^\n]*\\[port-collision\\]`,
         ),
       );
       expect(fs.existsSync(marker)).toBe(false);
     } finally {
       await closeServer(server);
     }
-    expect(fs.existsSync(consolePortLockPath(BASE + 6, registryEnv))).toBe(false);
+    expect(fs.existsSync(consolePortLockPath(basePort() + 6, registryEnv))).toBe(false);
   });
 
   it("retries on a fresh port when the emulator itself reports a collision", async () => {
@@ -390,15 +386,15 @@ describe("port collisions outside the reservation registry", () => {
     // Only the retry port boots. A boot reported for the colliding port could
     // win the race against that emulator's exit (#210).
     const sdk = makeFakeSdk(
-      bootingOnlyAdbScript(BASE + 2),
+      bootingOnlyAdbScript(basePort() + 2),
       [
         "#!/bin/sh",
         "PATH=/usr/bin:/bin",
         'port=""',
         'while [ $# -gt 0 ]; do [ "$1" = "-port" ] && port="$2"; shift; done',
         `echo "$port" >> ${JSON.stringify(attempts)}`,
-        `if [ "$port" = "${BASE}" ]; then`,
-        `  echo "ERROR        | console port ${BASE} is already in use"`,
+        `if [ "$port" = "${basePort()}" ]; then`,
+        `  echo "ERROR        | console port ${basePort()} is already in use"`,
         "  exit 1",
         "fi",
         "exec sleep 60",
@@ -413,24 +409,24 @@ describe("port collisions outside the reservation registry", () => {
       logDir: path.join(tmpRoot, "emu-collision-retry"),
       env: toolEnv,
       registryEnv,
-      portRange: PORT_RANGE,
+      portRange: portRange(),
       bootTimeoutMs: 5_000,
       bootPollIntervalMs: 20,
       onProgress: (message) => progress.push(message),
     });
     try {
-      expect(handle.consolePort).toBe(BASE + 2);
+      expect(handle.consolePort).toBe(basePort() + 2);
       expect(fs.readFileSync(attempts, "utf8").trim().split("\n")).toEqual([
-        String(BASE),
-        String(BASE + 2),
+        String(basePort()),
+        String(basePort() + 2),
       ]);
       expect(progress.join("\n")).toMatch(
-        new RegExp(`console port ${BASE} was taken[^\n]*retrying`),
+        new RegExp(`console port ${basePort()} was taken[^\n]*retrying`),
       );
     } finally {
       await stop(handle, sdk, registryEnv);
     }
-    expect(fs.existsSync(consolePortLockPath(BASE, registryEnv))).toBe(false);
+    expect(fs.existsSync(consolePortLockPath(basePort(), registryEnv))).toBe(false);
   }, 20_000);
 
   it("gives up after the bounded retries and keeps the collision diagnosis", async () => {
@@ -447,14 +443,14 @@ describe("port collisions outside the reservation registry", () => {
         logDir: path.join(tmpRoot, "emu-collision-giveup"),
         env: toolEnv,
         registryEnv,
-        portRange: PORT_RANGE,
+        portRange: portRange(),
         bootTimeoutMs: 5_000,
         bootPollIntervalMs: 20,
       }),
     );
     expect(error.kind).toBe("port-collision");
-    expect(error.diagnostics.consolePort).toBe(BASE + 4);
-    for (const port of [BASE, BASE + 2, BASE + 4]) {
+    expect(error.diagnostics.consolePort).toBe(basePort() + 4);
+    for (const port of [basePort(), basePort() + 2, basePort() + 4]) {
       expect(fs.existsSync(consolePortLockPath(port, registryEnv))).toBe(false);
     }
   }, 20_000);
@@ -550,7 +546,7 @@ describe("AVD pre-flight checks", () => {
       env: toolEnv,
       registryEnv,
       // Keep to this file's window. The CLI test owns the 5556 floor (#306).
-      portRange: PORT_RANGE,
+      portRange: portRange(),
       bootTimeoutMs: 5_000,
       bootPollIntervalMs: 20,
     });
@@ -571,7 +567,7 @@ describe("AVD pre-flight checks", () => {
       const handle = await startEmulator({
         avdName: "pickforge-avd",
         sdk,
-        port: 5572,
+        port: basePort(),
         logDir: path.join(tmpRoot, "emu-stale-lock"),
         env: toolEnv,
         registryEnv,
@@ -600,7 +596,7 @@ describe("AVD pre-flight checks", () => {
       const handle = await startEmulator({
         avdName: "pickforge-avd",
         sdk,
-        port: 5584,
+        port: basePort(),
         logDir: path.join(tmpRoot, "emu-argument-lock"),
         env: toolEnv,
         registryEnv,
@@ -637,7 +633,7 @@ describe("start failure diagnostics", () => {
       startEmulator({
         avdName: "pickforge-avd",
         sdk,
-        port: 5574,
+        port: basePort(),
         logDir,
         env: toolEnv,
         registryEnv,
@@ -656,7 +652,7 @@ describe("start failure diagnostics", () => {
       "INFO         | Android emulator version 36.5.10.0",
       "ERROR        | Unknown AVD name [pickforge-avd], use -list-avds to see valid list.",
     ]);
-    expect(fs.existsSync(consolePortLockPath(5574, registryEnv))).toBe(false);
+    expect(fs.existsSync(consolePortLockPath(basePort(), registryEnv))).toBe(false);
   });
 
   it("names the adb device state when boot times out", async () => {
@@ -664,7 +660,7 @@ describe("start failure diagnostics", () => {
       [
         'case "$*" in',
         "  *getprop*) echo 0 ;;",
-        '  devices) printf "List of devices attached\\nemulator-5576\\toffline\\n" ;;',
+        `  devices) printf "List of devices attached\\nemulator-${basePort()}\\toffline\\n" ;;`,
         "esac",
         "exit 0",
       ].join("\n"),
@@ -674,7 +670,7 @@ describe("start failure diagnostics", () => {
       startEmulator({
         avdName: "pickforge-avd",
         sdk,
-        port: 5576,
+        port: basePort(),
         logDir: path.join(tmpRoot, "emu-offline"),
         env: toolEnv,
         registryEnv,
@@ -736,7 +732,7 @@ describe("start failure diagnostics", () => {
       startEmulator({
         avdName: "pickforge-avd",
         sdk,
-        port: 5590,
+        port: basePort(),
         logDir: path.join(tmpRoot, "emu-probe-cannot-run"),
         env: toolEnv,
         registryEnv,
@@ -748,7 +744,7 @@ describe("start failure diagnostics", () => {
     expect(started.diagnostics.deviceState).toBe(DEVICE_STATE_UNKNOWN);
     expect(started.diagnostics.logPath).toMatch(/emulator\.log$/);
     expect(started.message).toMatch(/probe failed to run: .*ENOENT/);
-    expect(fs.existsSync(consolePortLockPath(5590, registryEnv))).toBe(false);
+    expect(fs.existsSync(consolePortLockPath(basePort(), registryEnv))).toBe(false);
   });
 });
 
