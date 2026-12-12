@@ -100,6 +100,18 @@ function flag(node: UiNode, name: string): boolean {
 
 const CONTENT_ATTRS = ["text", "content-desc", "resource-id"];
 const ACTION_FLAGS = ["clickable", "long-clickable", "scrollable", "checkable"];
+const GENERIC_CONTAINER_CLASSES = new Set(["View", "ViewGroup"]);
+const FOLDABLE_ROLE_CLASSES = new Set([
+  "Button",
+  "ImageButton",
+  "CheckBox",
+  "RadioButton",
+  "Switch",
+  "ToggleButton",
+  "Spinner",
+  "SeekBar",
+  "ImageView",
+]);
 
 function hasContent(node: UiNode): boolean {
   return CONTENT_ATTRS.some((name) => (node.attrs[name] ?? "") !== "");
@@ -172,6 +184,41 @@ function stateParts(node: UiNode): string[] {
   return parts;
 }
 
+function isFoldableRoleChild(parent: UiNode, child: UiNode): boolean {
+  if (keep(child) || child.children.length > 0 || (child.attrs.hint ?? "") !== "") {
+    return false;
+  }
+  const role = shortClass(child.attrs.class);
+  if (!FOLDABLE_ROLE_CLASSES.has(role)) return false;
+  const parentBounds = parent.attrs.bounds;
+  const childBounds = child.attrs.bounds;
+  if (parentBounds !== undefined && childBounds !== undefined && parentBounds !== childBounds) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * In Jetpack Compose, a clickable container (`android.view.View`) can hold an
+ * unlabeled, non-clickable leaf child carrying the semantic role (such as
+ * `android.widget.Button`) with the same bounds (#387). Fold an unambiguous
+ * role child onto the container so the role is preserved in the compact tree.
+ */
+function effectiveClass(node: UiNode): string {
+  const own = shortClass(node.attrs.class);
+  if (!GENERIC_CONTAINER_CLASSES.has(own) || !flag(node, "clickable")) {
+    return own;
+  }
+  let folded: string | undefined;
+  for (const child of node.children) {
+    if (!isFoldableRoleChild(node, child)) continue;
+    const role = shortClass(child.attrs.class);
+    if (folded !== undefined && folded !== role) return own;
+    folded = role;
+  }
+  return folded ?? own;
+}
+
 function formatNode(
   node: UiNode,
   depth: number,
@@ -180,7 +227,7 @@ function formatNode(
 ): string {
   const bounds = node.attrs.bounds === undefined ? [] : [node.attrs.bounds];
   const parts = [
-    shortClass(node.attrs.class),
+    effectiveClass(node),
     ...labelParts(node, parentPackage, redact),
     ...bounds,
     ...stateParts(node),
