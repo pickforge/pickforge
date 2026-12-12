@@ -61,6 +61,13 @@ read_app_locales() {
 
 ORIG_FONT_SCALE="$(adb -s "$SERIAL" shell settings get system font_scale | tr -d '\r')"
 ORIG_NIGHT="$(adb -s "$SERIAL" shell cmd uimode night | awk '{print $NF}' | tr -d '\r')"
+case "$ORIG_NIGHT" in
+  yes|no|auto|custom_schedule|custom_bedtime) ;;
+  *)
+    echo "error: unrecognized uimode night baseline ($ORIG_NIGHT) on $SERIAL" >&2
+    exit 1
+    ;;
+esac
 ORIG_FORCE_RTL="$(adb -s "$SERIAL" shell settings get global debug.force_rtl | tr -d '\r')"
 HAVE_ORIG_APP_LOCALES=0
 ORIG_APP_LOCALES=""
@@ -94,12 +101,8 @@ reset_android_state() {
     fi
   fi
   if [[ "$CHANGED_NIGHT" -eq 1 ]]; then
-    local target_night="no"
-    case "$ORIG_NIGHT" in
-      yes|no|auto) target_night="$ORIG_NIGHT" ;;
-    esac
-    if ! adb -s "$SERIAL" shell cmd uimode night "$target_night" >/dev/null; then
-      echo "cleanup error: failed to restore uimode night=$target_night on $SERIAL" >&2
+    if ! adb -s "$SERIAL" shell cmd uimode night "$ORIG_NIGHT" >/dev/null; then
+      echo "cleanup error: failed to restore uimode night=$ORIG_NIGHT on $SERIAL" >&2
       cleanup_failed=1
     fi
   fi
@@ -197,6 +200,13 @@ read_app_locales() {
 
 ORIG_FONT_SCALE="$(adb -s "$SERIAL" shell settings get system font_scale | tr -d '\r')"
 ORIG_NIGHT="$(adb -s "$SERIAL" shell cmd uimode night | awk '{print $NF}' | tr -d '\r')"
+case "$ORIG_NIGHT" in
+  yes|no|auto|custom_schedule|custom_bedtime) ;;
+  *)
+    echo "error: unrecognized uimode night baseline ($ORIG_NIGHT) on $SERIAL" >&2
+    exit 1
+    ;;
+esac
 ORIG_FORCE_RTL="$(adb -s "$SERIAL" shell settings get global debug.force_rtl | tr -d '\r')"
 HAVE_ORIG_APP_LOCALES=0
 ORIG_APP_LOCALES=""
@@ -230,12 +240,8 @@ reset_state() {
     }
   fi
   if [[ "$CHANGED_NIGHT" -eq 1 ]]; then
-    local target_night="no"
-    case "$ORIG_NIGHT" in
-      yes|no|auto) target_night="$ORIG_NIGHT" ;;
-    esac
-    adb -s "$SERIAL" shell cmd uimode night "$target_night" >/dev/null || {
-      echo "cleanup error: failed to restore uimode night=$target_night on $SERIAL" >&2
+    adb -s "$SERIAL" shell cmd uimode night "$ORIG_NIGHT" >/dev/null || {
+      echo "cleanup error: failed to restore uimode night=$ORIG_NIGHT on $SERIAL" >&2
       cleanup_failed=1
     }
   fi
