@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { McpServer } from "@modelcontextprotocol/server";
 import {
   acquireHumanLease, releaseHumanLease, readHumanLease, readActions, readProcessIdentity,
-  projectConfigPath, resolveRunStorage, type EnvLike,
+  globalConfigPath, projectConfigPath, resolveRunStorage, type EnvLike,
 } from "@pickforge/lab-core";
 import { withViewerDir, writeViewerPrivateFile, lstatViewerSocket, viewerSocketIdentity, type NativeViewerHostIdentity, type ViewerControlEvent } from "@pickforge/lab-desktop-linux";
 import { registerTakeoverTools } from "../src/tools/takeover.js";
@@ -114,8 +114,8 @@ async function waitForSubscription(): Promise<void> {
 }
 
 function autoMode(): void {
-  fs.mkdirSync(path.dirname(projectConfigPath(dirs.projectDir)), { recursive: true });
-  fs.writeFileSync(projectConfigPath(dirs.projectDir), JSON.stringify({ viewer: { mode: "auto" } }));
+  fs.mkdirSync(path.dirname(globalConfigPath(env)), { recursive: true });
+  fs.writeFileSync(globalConfigPath(env), JSON.stringify({ viewer: { mode: "auto" } }));
 }
 
 describe("request_takeover", () => {
@@ -126,6 +126,21 @@ describe("request_takeover", () => {
     expect(result).toMatchObject({ ok: true, outcome: "viewer_not_open", heldMs: 0, command: `pickforge-lab watch --session ${id}`, screenshot: null });
     expect(launcher.available).not.toHaveBeenCalled();
     expect(launcher.launch).not.toHaveBeenCalled();
+  });
+
+  it("ignores viewer.mode auto in project config for request_takeover and session_status (#370)", async () => {
+    fs.mkdirSync(path.dirname(projectConfigPath(dirs.projectDir)), { recursive: true });
+    fs.writeFileSync(projectConfigPath(dirs.projectDir), JSON.stringify({ viewer: { mode: "auto" } }));
+    const launcher = { available: vi.fn(async () => true), launch: vi.fn() };
+    const { client } = await connect(launcher);
+    const result = parseToolJson(await client.callTool({ name: "request_takeover", arguments: { message: "Help" } }));
+    expect(result).toMatchObject({ ok: true, outcome: "viewer_not_open", heldMs: 0, command: `pickforge-lab watch --session ${id}`, screenshot: null });
+    expect(launcher.available).not.toHaveBeenCalled();
+    expect(launcher.launch).not.toHaveBeenCalled();
+    const status = parseToolJson(await client.callTool({ name: "session_status", arguments: { session: id } })) as {
+      sessions: Array<{ viewer?: { hostGuiLaunchSupported: boolean } }>;
+    };
+    expect(status.sessions[0]?.viewer?.hostGuiLaunchSupported).toBe(false);
   });
 
   it.each(["library", "unavailable"])("does not launch with auto mode and %s", async (kind) => {

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { globalConfigPath } from "@pickforge/lab-core";
 import { describe, expect, it } from "vitest";
 import { holdTestPortLock } from "../../android/test/port-lock.js";
 import { AUTO_MIN_CONSOLE_PORT, isConsolePortPairFree } from "@pickforge/lab-android";
@@ -159,7 +160,7 @@ describe("pickforge-lab android session lifecycle (fake sdk)", () => {
       const { sdk } = makeFakeAndroidSdk();
       const env = makeEnv({ extra: { ANDROID_HOME: sdk } });
       const projectDir = makeProjectDir();
-      const configPath = path.join(projectDir, ".picklab", "config.json");
+      const configPath = globalConfigPath(env);
       fs.mkdirSync(path.dirname(configPath), { recursive: true });
       fs.writeFileSync(configPath, JSON.stringify({ viewer: { mode: "auto" } }));
 

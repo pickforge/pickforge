@@ -119,9 +119,25 @@ export interface ConfigLayers {
 }
 
 /**
+ * Read only the user-owned global config layer (`~/.pickforge/lab/config.json`
+ * or `$PICKFORGE_HOME/config.json`, falling back to legacy global paths).
+ * Use this for trust-sensitive settings like `viewer.mode` that a repository
+ * `.picklab/config.json` must never turn on (#370).
+ */
+export async function loadGlobalConfig(
+  env: EnvLike = process.env,
+): Promise<PickforgeConfig> {
+  const globalPath = await resolveReadablePath(
+    globalConfigPath(env),
+    legacyGlobalConfigPaths(env),
+  );
+  return readConfigFile(globalPath);
+}
+
+/**
  * Read the global and project config layers separately, without merging
  * them. Most callers want the merged view (`loadConfig`); this exists for
- * callers — currently only `resolveRunStorage` — that must know which layer
+ * callers — such as `resolveRunStorage` — that must know which layer
  * a value came from because the two layers carry different trust levels
  * (project config is repo-committed and travels with `git clone`; global
  * config is local and user-owned).
@@ -138,11 +154,7 @@ export async function loadConfigLayers(
   // layer still composes correctly with the rest of the precedence chain.
   // A caller that needs partial-field legacy/new blending would need a
   // different primitive.
-  const globalPath = await resolveReadablePath(
-    globalConfigPath(env),
-    legacyGlobalConfigPaths(env),
-  );
-  const global = await readConfigFile(globalPath);
+  const global = await loadGlobalConfig(env);
   const project = await readConfigFile(projectConfigPath(projectDir));
   return { global, project };
 }

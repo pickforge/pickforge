@@ -23,6 +23,7 @@ import {
   getSession,
   listSessions,
   loadConfig,
+  loadGlobalConfig,
   localSessionStatusEntry,
   parseSessionTitle,
   reapDeadRunningSessions,
@@ -229,8 +230,8 @@ export async function sessionStatusEntry(
 ): Promise<LocalSessionStatusEntry> {
   const entry = await localSessionStatusEntry(record, statusRuntime(ctx));
   if (entry.viewer !== undefined) {
-    const config = await loadConfig(ctx.projectDir, ctx.env);
-    entry.viewer.hostGuiLaunchSupported = config.viewer?.mode === "auto" &&
+    const globalConfig = await loadGlobalConfig(ctx.env);
+    entry.viewer.hostGuiLaunchSupported = globalConfig.viewer?.mode === "auto" &&
       ctx.viewerLauncher !== undefined && await ctx.viewerLauncher.available(ctx.env);
   }
   return entry;
