@@ -392,28 +392,124 @@ function extractTextBlocks(message: JsonRpcMessage): string {
 
 const SESSION_SECRET_KEY_RE =
   /sess(?:ion)?[-_]?id(?![a-z0-9])|session(?![a-z0-9_-])/i;
+const MAX_EMBEDDED_JSON_DEPTH = 4;
+const MAX_EMBEDDED_JSON_MISSES = 64;
 
 function isStructuredSecretKey(key: string): boolean {
   return isSecretKey(key) || SESSION_SECRET_KEY_RE.test(key);
 }
 
+function skipJsonString(text: string, start: number): number {
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === '"') return i;
+    i += 1;
+  }
+  return -1;
+}
+
+const JSON_CLOSER: Readonly<Record<string, string>> = { "{": "}", "[": "]" };
+
+function findBalancedJsonEnd(text: string, start: number): number {
+  const stack: string[] = [];
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (ch === '"') {
+      i = skipJsonString(text, i);
+      if (i < 0) return -1;
+      continue;
+    }
+    const closer = JSON_CLOSER[ch];
+    if (closer !== undefined) {
+      stack.push(closer);
+      continue;
+    }
+    if (ch !== "}" && ch !== "]") continue;
+    if (stack.pop() !== ch) return -1;
+    if (stack.length === 0) return i;
+  }
+  return -1;
+}
+
+function tryRedactJsonSlice(slice: string, depth: number): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(slice);
+    if (parsed !== null && typeof parsed === "object") {
+      return JSON.stringify(redactStructuredValue(parsed, new Set(), depth + 1));
+    }
+    if (typeof parsed === "string") {
+      return JSON.stringify(redactStructuredString(parsed, depth + 1));
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function redactEmbeddedJson(value: string, depth: number): string {
+  let out = "";
+  let cursor = 0;
+  let misses = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (ch !== "{" && ch !== "[") continue;
+    if (misses >= MAX_EMBEDDED_JSON_MISSES) break;
+    const end = findBalancedJsonEnd(value, i);
+    const replaced =
+      end < 0 ? undefined : tryRedactJsonSlice(value.slice(i, end + 1), depth);
+    if (replaced === undefined) {
+      misses += 1;
+      continue;
+    }
+    out += redactSecrets(value.slice(cursor, i)) + replaced;
+    cursor = end + 1;
+    i = end;
+  }
+  return cursor === 0
+    ? redactSecrets(value)
+    : out + redactSecrets(value.slice(cursor));
+}
+
+function redactStructuredString(value: string, depth = 0): string {
+  if (depth >= MAX_EMBEDDED_JSON_DEPTH) return redactSecrets(value);
+  const trimmed = value.trim();
+  if (
+    trimmed.startsWith("{") ||
+    trimmed.startsWith("[") ||
+    trimmed.startsWith('"')
+  ) {
+    const whole = tryRedactJsonSlice(trimmed, depth);
+    if (whole !== undefined) return redactSecrets(whole);
+  }
+  if (!value.includes("{") && !value.includes("[")) {
+    return redactSecrets(value);
+  }
+  return redactEmbeddedJson(value, depth);
+}
+
 function redactStructuredValue(
   value: unknown,
   seen: Set<object> = new Set(),
+  depth = 0,
 ): unknown {
-  if (typeof value === "string") return redactSecrets(value);
+  if (typeof value === "string") return redactStructuredString(value, depth);
   if (value === null || typeof value !== "object") return value;
   if (seen.has(value)) return "[Circular]";
   seen.add(value);
   try {
     if (Array.isArray(value)) {
-      return value.map((item) => redactStructuredValue(item, seen));
+      return value.map((item) => redactStructuredValue(item, seen, depth));
     }
     const result: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(value)) {
       result[key] = isStructuredSecretKey(key)
         ? "[REDACTED]"
-        : redactStructuredValue(entry, seen);
+        : redactStructuredValue(entry, seen, depth);
     }
     return result;
   } finally {
@@ -430,7 +526,9 @@ function extractDevtoolsTextPayload(
   if (origin === "devtools-console" && structured !== undefined) {
     return JSON.stringify(redactStructuredValue(structured), null, 2);
   }
-  if (text.trim().length > 0) return text;
+  if (text.trim().length > 0) {
+    return origin === "devtools-console" ? redactStructuredString(text) : text;
+  }
   if (structured !== undefined) {
     return JSON.stringify(redactStructuredValue(structured), null, 2);
   }

@@ -568,6 +568,62 @@ describe("DevTools evidence recorder", () => {
     });
   });
 
+  it("redacts JSON-encoded object arguments in get_console_message responses (#388)", async () => {
+    const evidence = await recorder();
+    await evidence.beforeForward(call(1, "get_console_message", { msgid: 1 }));
+    await evidence.afterResponse(
+      response(1, {
+        content: [
+          {
+            type: "text",
+            text: 'ID: 1\nMessage: log> auth\n### Arguments\nArg #0: {"otp":482913,"password":{"raw":"NESTED_PW_2"},"sessionId":777222}',
+          },
+        ],
+        structuredContent: {
+          message: {
+            msgid: 1,
+            type: "log",
+            message: "auth",
+            args: [
+              '{"otp":482913,"password":{"raw":"NESTED_PW_2"},"sessionId":777222,"sessionCount":2}',
+            ],
+          },
+        },
+      }),
+    );
+    await evidence.beforeForward(call(2, "get_console_message", { msgid: 2 }));
+    await evidence.afterResponse(
+      response(2, {
+        content: [
+          {
+            type: "text",
+            text: 'ID: 2\nMessage: log> auth\n### Arguments\nArg #0: {"otp":654321,"password":{"raw":"TEXT_NESTED_PW"},"sessionId":888333}',
+          },
+        ],
+      }),
+    );
+
+    const records = await actions();
+    const [manifest] = await listRuns(projectDir);
+    const runDir = path.join(projectDir, ".picklab", "runs", manifest!.runId);
+    const detailed = records.filter((r) => r.tool === "chrome_devtools/get_console_message");
+    expect(detailed).toHaveLength(2);
+    const structuredLog = fs.readFileSync(
+      path.join(runDir, detailed[0]!.textArtifacts![0]!.path!),
+      "utf8",
+    );
+    const textLog = fs.readFileSync(
+      path.join(runDir, detailed[1]!.textArtifacts![0]!.path!),
+      "utf8",
+    );
+    for (const leaked of ["482913", "NESTED_PW_2", "777222", "654321", "TEXT_NESTED_PW", "888333"]) {
+      expect(structuredLog).not.toContain(leaked);
+      expect(textLog).not.toContain(leaked);
+    }
+    expect(structuredLog).toContain('\\"sessionCount\\":2');
+    expect(textLog).toContain('"otp":"[REDACTED]"');
+  });
+
   it("removes captured log artifacts and records metadata-only unavailable on cap (#388)", async () => {
     const evidence = await createDevtoolsEvidenceRecorder({
       projectDir,
