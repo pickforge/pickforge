@@ -32,6 +32,19 @@ fn prints_version() {
 }
 
 #[test]
+fn prints_protocol_version() {
+    let out = run(&["--protocol-version"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!(
+            "pickforge-viewer-protocol {}\n",
+            pickforge_viewer::protocol::PROTOCOL_VERSION
+        )
+    );
+}
+
+#[test]
 fn self_test_passes() {
     let out = run(&["--self-test"]);
     assert_eq!(
@@ -49,6 +62,7 @@ fn invalid_arguments_exit_2() {
         &["--display"],
         &["--display", "1", "--xvfb-pid", "1"],
         &["--version", "--extra"],
+        &["--protocol-version", "--extra"],
         &["--nope"],
     ] {
         let out = run(args);

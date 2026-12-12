@@ -2,6 +2,8 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
+import { nativeViewerProtocolVersion } from "../src/viewer/native.js";
+
 const { version: cliVersion } = createRequire(import.meta.url)("../package.json") as { version: string };
 
 /**
@@ -42,6 +44,8 @@ export interface FakeBrowserBehavior {
 export interface FakeViewerBehavior {
   noControlAck?: boolean;
   version?: string;
+  /** Protocol version reported by `--protocol-version`, or `null` to simulate a pre-#491 binary that rejects the flag. */
+  protocolVersion?: number | null;
   readyPid?: number;
   readyVersion?: string;
   noReady?: boolean;
@@ -140,7 +144,13 @@ const [callsLog, stateFile, clientsFile, behaviorFile, viewerFile, cuesFile] = _
 const args = process.argv.slice(2);
 const behavior = JSON.parse(fs.readFileSync(viewerFile, "utf8"));
 const version = behavior.version ?? ${JSON.stringify(cliVersion)};
+const protocolVersion = behavior.protocolVersion === undefined ? ${String(nativeViewerProtocolVersion)} : behavior.protocolVersion;
 if (args.includes("--version")) { console.log("pickforge-viewer " + version); process.exit(0); }
+if (args.includes("--protocol-version")) {
+  if (protocolVersion === null) process.exit(2);
+  console.log("pickforge-viewer-protocol " + protocolVersion);
+  process.exit(0);
+}
 if (behavior.ignoreSignals) process.on("SIGTERM", () => {});
 fs.appendFileSync(callsLog, JSON.stringify({ tool: "viewer", args, pid: process.pid, display: process.env.DISPLAY, wayland: process.env.WAYLAND_DISPLAY }) + "\\n");
 const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");

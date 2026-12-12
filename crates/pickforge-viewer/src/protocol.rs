@@ -8,6 +8,11 @@ use std::io::{self, BufRead, Write};
 /// The longest message line, without its newline.
 pub const MAX_LINE: usize = 64 * 1024;
 
+/// Host/viewer protocol version checked by `detectNativeViewer` alongside `--version`.
+/// Bump whenever CLI flags, events, or commands change so a source CLI build never
+/// accepts an older release binary that reports the same package version (#491).
+pub const PROTOCOL_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
