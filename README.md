@@ -635,6 +635,8 @@ native binary and a graphical session. Otherwise the tool returns
 `screenshot` through the normal observation path. The default timeout is
 10 minutes, with a one-hour limit. Timeout and cancellation leave live control
 unchanged. The screenshot stays null while human control remains active.
+For the full end-to-end agent workflow across named profiles, login handoff, and
+return, see [docs/logged-in-browser.md](docs/logged-in-browser.md).
 
 On a browser session, each takeover reopens the profile in Chrome without
 DevTools, so sites such as Google accept a sign-in. When control ends, Chrome
@@ -714,7 +716,8 @@ held profiles. Non-interactive deletion requires `--yes`. Both commands accept
 Profiles store cookies, login tokens, history, local storage, and site settings.
 Pickforge always selects Chrome's basic store. Cookies are encrypted with a
 fixed key, so only file permissions protect them. Keep banking, payment, and
-main email accounts out of agent profiles. See [SECURITY.md](SECURITY.md).
+main email accounts out of agent profiles. See [SECURITY.md](SECURITY.md) and
+[docs/logged-in-browser.md](docs/logged-in-browser.md).
 
 The default browser arguments reduce vendor background traffic:
 `--disable-background-networking` disables selected background services
