@@ -14,8 +14,6 @@ import { registerUserTools } from "./tools/user.js";
 const require = createRequire(import.meta.url);
 const { version } = require("../package.json") as { version: string };
 
-export const packageName = "@pickforge/lab-mcp-server";
-
 export type { CreateMcpServerOptions, ServerContext, ViewerLauncher } from "./context.js";
 
 export function createMcpServer(

@@ -71,7 +71,7 @@ function hierarchyRotation(attrSource: string): number | undefined {
   return Number.isInteger(value) ? value : undefined;
 }
 
-export function parseUiHierarchy(xml: string): UiHierarchy {
+function parseUiHierarchy(xml: string): UiHierarchy {
   const roots: UiNode[] = [];
   const stack: UiNode[] = [];
   let rotation: number | undefined;

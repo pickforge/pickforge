@@ -1,5 +1,3 @@
-export const packageName = "@pickforge/lab-android";
-
 export {
   commonSdkPaths,
   detectAndroidEnvironment,
@@ -143,7 +141,6 @@ export {
   MAX_NODE_TEXT_CHARS,
   MAX_UI_TREE_MAX_CHARS,
   MIN_UI_TREE_MAX_CHARS,
-  parseUiHierarchy,
   parseWmDensity,
   type CompactUiTree,
   type CompactUiTreeOptions,

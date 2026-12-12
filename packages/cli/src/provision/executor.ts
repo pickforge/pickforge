@@ -166,9 +166,8 @@ class AskpassUnavailableError extends PrivilegeUnavailableError {}
 /** Thrown when a privileged command's own execution is denied or cancelled
  * by sudo (auth failure, or the user dismissing the graphical prompt) — a
  * distinct, actionable runtime state per the locked v1 contract, never
- * retried automatically. Exported so custom adapters can raise the same
- * state without re-implementing the `sudo:`-prefix heuristic. */
-export class PrivilegedCommandDeniedError extends Error {}
+ * retried automatically. */
+class PrivilegedCommandDeniedError extends Error {}
 
 export function classifyPlan(plan: ProvisioningPlan): PlanClassification {
   if (plan.steps.length === 0) return "empty";

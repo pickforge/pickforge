@@ -1,5 +1,3 @@
-export const packageName = "@pickforge/lab-agent-installers";
-
 export {
   AGENT_KINDS,
   type AgentKind,
