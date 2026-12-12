@@ -207,8 +207,8 @@ async function snapshotWithCursorAt(
   return pixels;
 }
 
-async function setVisibleRootCursor(display: string): Promise<ChildProcess> {
-  // Xvfb starts without a visible cursor until an X client defines one.
+async function checkRootCursor(display: string): Promise<ChildProcess> {
+  // Read the cursor left on the root after the startup connection closed.
   const client = spawn(
     "python3",
     [
@@ -221,9 +221,6 @@ xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
 xlib.XOpenDisplay.restype = ctypes.c_void_p
 xlib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
 xlib.XDefaultRootWindow.restype = ctypes.c_ulong
-xlib.XCreateFontCursor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-xlib.XCreateFontCursor.restype = ctypes.c_ulong
-xlib.XDefineCursor.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
 xlib.XSetWindowBackground.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
 xlib.XClearWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
 xlib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -232,23 +229,21 @@ connection = xlib.XOpenDisplay(sys.argv[1].encode())
 if not connection:
     raise RuntimeError('Xvfb unavailable')
 root = xlib.XDefaultRootWindow(connection)
-cursor = xlib.XCreateFontCursor(connection, 68)
-xlib.XDefineCursor(connection, root, cursor)
 xlib.XSetWindowBackground(connection, root, 0x335577)
 xlib.XClearWindow(connection, root)
 xlib.XSync(connection, 0)
 class CursorImage(ctypes.Structure):
     _fields_ = [('x', ctypes.c_short), ('y', ctypes.c_short),
                 ('width', ctypes.c_ushort), ('height', ctypes.c_ushort),
-                ('xhot', ctypes.c_ushort), ('yhot', ctypes.c_ushort)]
+                ('xhot', ctypes.c_ushort), ('yhot', ctypes.c_ushort),
+                ('serial', ctypes.c_ulong), ('pixels', ctypes.POINTER(ctypes.c_ulong))]
 fixes = ctypes.CDLL('libXfixes.so.3')
 fixes.XFixesGetCursorImage.argtypes = [ctypes.c_void_p]
 fixes.XFixesGetCursorImage.restype = ctypes.POINTER(CursorImage)
 image = fixes.XFixesGetCursorImage(connection).contents
-print('cursor size', image.width, image.height, flush=True)
-if not image.width or not image.height:
-    raise RuntimeError('Visible X cursor unavailable')
-print('ready', flush=True)
+pixels = {image.pixels[i] & 0xffffffff for i in range(image.width * image.height)}
+print(image.width, image.height, image.xhot, image.yhot,
+      0xff0a0a0b in pixels, 0xffe9e6df in pixels, flush=True)
 sys.stdin.read()
 xlib.XCloseDisplay(connection)
 `,
@@ -257,7 +252,7 @@ xlib.XCloseDisplay(connection)
     { stdio: ["pipe", "pipe", "inherit"] },
   );
   const [ready] = await once(client.stdout!, "data");
-  console.info("X cursor fixture:", ready.toString().trim());
+  expect(ready.toString().trim()).toBe("32 32 5 5 True True");
   return client;
 }
 
@@ -288,7 +283,7 @@ it.skipIf(!prerequisites)(
       displayServer = await startXvfb(displayOptions);
       const display = displayServer.display;
       expect(display).toBe(allocatedDisplay);
-      cursorClient = await setVisibleRootCursor(display);
+      cursorClient = await checkRootCursor(display);
       vnc = await startVnc({
         display,
         port: await freePort(),

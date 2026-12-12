@@ -44,16 +44,16 @@ fn watches_a_session_then_shows_session_end() {
         "live update"
     );
 
-    // A click expands the window to the session size plus the bar.
+    // A click expands the window to the session size.
     screen.click(thumb.x + 300, thumb.y + 100);
     assert_eq!(viewer.expect("mode")["mode"], "expanded");
-    let expanded = screen.wait_size(class, 640, 512);
-    let shot = screen.wait_color(expanded, 4, 4, BAR);
-    assert_near(&shot, expanded, 320, 32 + 100, BLUE, "image below the bar");
-    assert_near(&shot, expanded, 450, 32 + 350, RED, "live content");
+    let expanded = screen.wait_size(class, 640, 480);
+    let shot = screen.wait_color(expanded, 200, 10, BLUE);
+    assert_near(&shot, expanded, 320, 100, BLUE, "full-bleed image");
+    assert_near(&shot, expanded, 450, 350, RED, "live content");
 
     // Hovering a button changes its look.
-    let close = (expanded.w - 4 - 12, 16);
+    let close = (expanded.w - 26, 26);
     let plain = at(&shot, expanded, close.0 - 9, close.1);
     screen.move_to(expanded.x + close.0 as i32, expanded.y + close.1 as i32);
     assert!(
@@ -65,7 +65,7 @@ fn watches_a_session_then_shows_session_end() {
     screen.move_to(expanded.x + 300, expanded.y + 200);
 
     // The session ends: the last frame stays and the status shows it.
-    let pill = (24, 512 - 20);
+    let pill = (24, 480 - 78);
     assert_near(
         &screen.shot(),
         expanded,
@@ -85,7 +85,7 @@ fn watches_a_session_then_shows_session_end() {
         "status pill"
     );
     let shot = screen.shot();
-    assert_near(&shot, expanded, 320, 32 + 100, BLUE, "last frame kept");
+    assert_near(&shot, expanded, 320, 100, BLUE, "last frame kept");
     save(&shot, expanded, "session-ended.png");
 
     // End of file on stdin exits within one second.
@@ -153,8 +153,8 @@ fn close_button_reports_closed_and_exits() {
     let thumb = screen.wait_size(class, 384, 288);
     screen.click(thumb.x + 200, thumb.y + 100);
     viewer.expect("mode");
-    let expanded = screen.wait_size(class, 640, 512);
-    screen.click(expanded.x + 640 - 4 - 12, expanded.y + 16);
+    let expanded = screen.wait_size(class, 640, 480);
+    screen.click(expanded.x + 640 - 26, expanded.y + 26);
     viewer.expect("closed");
     assert_eq!(viewer.wait_exit(Duration::from_secs(3)), Some(0));
 }
@@ -210,14 +210,14 @@ fn shows_the_title_and_reports_hover() {
         "Checkout flow \u{b7} desk-1a2b3c \u{b7} my-app \u{b7} Pickforge viewer"
     );
 
-    // The strip: dark over the image, the title left, the muted id right.
+    // A floating nameplate leaves the top edge clear except for the stack ID and Hide.
     let mut shot = screen.shot();
     let drawn = wait_until(WAIT, || {
         shot = screen.shot();
-        ink(&shot, thumb, 8, 0, 120, 32) > INK
+        ink(&shot, thumb, 56, 234, 130, 24) > INK
     });
     assert!(drawn, "title ink");
-    let dark = at(&shot, thumb, 200, 4);
+    let dark = at(&shot, thumb, 80, 232);
     assert!(
         [dark >> 16, dark >> 8, dark]
             .iter()
@@ -234,7 +234,7 @@ fn shows_the_title_and_reports_hover() {
     );
     save(&shot, thumb, "title-strip.png");
 
-    // setTitle changes the window title and the strip.
+    // setTitle changes the window title and nameplate.
     viewer.send(r#"{"cmd":"setTitle","title":"YouTube channel analytics, a much longer title"}"#);
     let mut title = String::new();
     assert!(
@@ -244,7 +244,7 @@ fn shows_the_title_and_reports_hover() {
         }),
         "window title {title:?}"
     );
-    let wide = wait_until(WAIT, || ink(&screen.shot(), thumb, 160, 0, 80, 32) > INK);
+    let wide = wait_until(WAIT, || ink(&screen.shot(), thumb, 170, 235, 22, 20) > 0);
     assert!(wide, "longer title ink");
     save(&screen.shot(), thumb, "title-strip-long.png");
     viewer.send(r#"{"cmd":"setTitle","title":""}"#);
@@ -253,10 +253,12 @@ fn shows_the_title_and_reports_hover() {
             == "desk-1a2b3c \u{b7} my-app \u{b7} Pickforge viewer"),
         "label alone"
     );
-    let gone = wait_until(WAIT, || {
-        ink_over(&screen.shot(), thumb, (230, 0, 95, 32), MUTED_FLOOR) == 0
-    });
-    assert!(gone, "no id at the right without a title");
+    let gone = wait_until(WAIT, || ink(&screen.shot(), thumb, 150, 235, 42, 20) == 0);
+    assert!(gone, "short project name replaces the title");
+    assert!(
+        ink_over(&screen.shot(), thumb, (230, 0, 95, 32), MUTED_FLOOR) > INK,
+        "the stack keeps its ID"
+    );
     save(&screen.shot(), thumb, "title-strip-label.png");
     viewer.send(r#"{"cmd":"setTitle","title":"Checkout flow"}"#);
 
@@ -277,11 +279,11 @@ fn shows_the_title_and_reports_hover() {
     screen.click(thumb.x + 200, thumb.y + 150);
     assert_eq!(viewer.expect("hover")["inside"], false);
     assert_eq!(viewer.expect("mode")["mode"], "expanded");
-    let expanded = screen.wait_size(class, 640, 512);
-    let mut shot = screen.wait_color(expanded, 4, 4, BAR);
+    let expanded = screen.wait_size(class, 640, 480);
+    let mut shot = screen.wait_color(expanded, 200, 10, BLUE);
     let caption = wait_until(WAIT, || {
         shot = screen.shot();
-        ink(&shot, expanded, 100, 4, 280, 24) > INK
+        ink(&shot, expanded, 56, 426, 130, 24) > INK
     });
     assert!(caption, "bar caption");
     save(&shot, expanded, "bar-caption.png");
@@ -321,24 +323,24 @@ fn repaints_an_uncovered_thumbnail() {
     let thumb = screen.wait_size(class, 384, 288);
     let drawn = wait_until(WAIT, || {
         let shot = screen.shot();
-        near(at(&shot, thumb, 192, 200), YELLOW, 12) && ink(&shot, thumb, 8, 0, 120, 32) > INK
+        near(at(&shot, thumb, 192, 200), YELLOW, 12) && ink(&shot, thumb, 56, 234, 130, 24) > INK
     });
     assert!(drawn, "initial thumbnail");
 
-    // Cover the top-left of the thumbnail, including the title strip, while
+    // Cover the left of the thumbnail, including the nameplate, while
     // leaving the rest visible so capture does not pause and refetch.
     let (x, y) = (thumb.x as i16, thumb.y as i16);
-    let cover = Painter::new(host.display, x, y, 240, 160, RED);
-    screen.wait_color(thumb, 100, 16, RED);
+    let cover = Painter::new(host.display, x, y, 180, 270, RED);
+    screen.wait_color(thumb, 100, 245, RED);
     screen.wait_color(thumb, 100, 80, RED);
     drop(cover);
 
     let mut shot = screen.shot();
     let repainted = wait_until(WAIT, || {
         shot = screen.shot();
-        near(at(&shot, thumb, 100, 80), BLUE, 12) && ink(&shot, thumb, 8, 0, 120, 32) > INK
+        near(at(&shot, thumb, 100, 80), BLUE, 12) && ink(&shot, thumb, 56, 234, 130, 24) > INK
     });
-    assert!(repainted, "uncovered area and title strip repainted");
+    assert!(repainted, "uncovered area and nameplate repainted");
     assert_near(&shot, thumb, 48, 48, WHITE, "uncovered white square");
     assert_near(&shot, thumb, 192, 200, YELLOW, "bottom half kept");
 

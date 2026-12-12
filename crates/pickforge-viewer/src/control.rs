@@ -54,7 +54,7 @@ pub enum Effect {
 
 pub struct Controller<S> {
     sink: Option<S>,
-    grant: Option<(String, Instant)>,
+    grant: Option<(String, Instant, Duration)>,
     attention: Option<String>,
     take_sent: Option<Instant>,
     note: Option<(Note, Instant)>,
@@ -119,7 +119,17 @@ impl<S: Sink> Controller<S> {
 
     /// The lease of the live grant.
     pub fn lease_id(&self) -> Option<&str> {
-        self.grant.as_ref().map(|(id, _)| id.as_str())
+        self.grant.as_ref().map(|(id, ..)| id.as_str())
+    }
+
+    /// Display time and fuse use the same monotonic deadline as input.
+    pub fn countdown(&self, now: Instant) -> Option<(u64, f32)> {
+        let (_, until, duration) = self.grant.as_ref()?;
+        let left = until.saturating_duration_since(now).as_secs_f64();
+        Some((
+            left.ceil() as u64,
+            (left / duration.as_secs_f64()).clamp(0.0, 1.0) as f32,
+        ))
     }
 
     /// Handles `attention`, `clearAttention` and `control`. Other commands
@@ -153,7 +163,7 @@ impl<S: Sink> Controller<S> {
         if self.lease_id() != Some(lease_id) {
             self.note = None;
         }
-        self.grant = Some((lease_id.to_owned(), until));
+        self.grant = Some((lease_id.to_owned(), until, until - now));
         self.attention = None;
         self.take_sent = None;
         let mut effects = vec![Effect::Emit(Event::ControlAck {
@@ -247,7 +257,11 @@ impl<S: Sink> Controller<S> {
     /// something visible changed.
     pub fn tick(&mut self, now: Instant) -> bool {
         let mut changed = false;
-        if self.grant.as_ref().is_some_and(|(_, until)| now >= *until) {
+        if self
+            .grant
+            .as_ref()
+            .is_some_and(|(_, until, _)| now >= *until)
+        {
             self.drop_grant();
             self.note = Some((Note::Ended, now + NOTE_FOR));
             changed = true;
@@ -267,7 +281,7 @@ impl<S: Sink> Controller<S> {
 
     /// The next instant `tick` has work to do.
     pub fn deadline(&self) -> Option<Instant> {
-        let grant = self.grant.as_ref().map(|(_, until)| *until);
+        let grant = self.grant.as_ref().map(|(_, until, _)| *until);
         let note = self.note.map(|(_, until)| until);
         grant.into_iter().chain(note).min()
     }
@@ -354,10 +368,12 @@ mod tests {
         assert_eq!(c.take(t0), None, "no request while a grant is live");
         assert_eq!(c.deadline(), Some(t0 + Duration::from_secs(10)));
 
+        assert_eq!(c.countdown(t0 + Duration::from_secs(5)), Some((5, 0.5)));
         // A renewal extends the grant.
         let t1 = t0 + Duration::from_secs(5);
         assert!(!c.tick(t1));
         c.on_command(&grant("L1", 10_000), Mode::Expanded, t1);
+        assert_eq!(c.countdown(t1), Some((10, 1.0)));
         assert_eq!(sink.take(), vec!["grant L1"]);
         assert!(!c.tick(t0 + Duration::from_secs(12)));
         assert!(c.controlling());
