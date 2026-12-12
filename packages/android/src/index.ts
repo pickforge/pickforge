@@ -180,4 +180,5 @@ export {
   type CreateAndroidSessionOptions,
 } from "./session.js";
 
+export { clearSdkLookupCache } from "./sdk.js";
 export { findOnPath } from "./util.js";

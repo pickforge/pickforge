@@ -14,6 +14,12 @@ export {
 
 export { readPickforgeEnv, type EnvLike } from "./env-compat.js";
 export { decodePng, encodePng, type PngRaster } from "./png-raster.js";
+export {
+  clearPathLookupCache,
+  findOnPath,
+  isExecutableFile,
+  PATH_CACHE_REVALIDATE_MS,
+} from "./path-lookup.js";
 
 export {
   buildContainedCommand,
