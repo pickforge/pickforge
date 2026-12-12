@@ -1,6 +1,7 @@
 // Passive viewer page (pickforge/pickforge#207). Mirrors
 // packages/cli/src/viewer/contract.ts; keep both in sync.
 import RFB from "/novnc/core/rfb.js";
+import { encodings } from "/novnc/core/encodings.js";
 
 const CLOSE_CODES = {
   vncUnavailable: 4001,
@@ -275,6 +276,28 @@ async function probeThenRetry() {
   }
   retryWithBackoff();
 }
+
+/**
+ * Cursor pseudo-encodings that must not be offered to read-only x11vnc (#486).
+ * x11vnc applies `-nocursorshape` by polling, so offering cursor encodings lets
+ * libvncserver emit one stray cursor shape update on connect.
+ */
+const BLOCKED_CURSOR_ENCODINGS = new Set([
+  encodings.pseudoEncodingCursor, // -239 (RichCursor)
+  -240, // XCursor
+  -314, // CursorWithAlpha / ExtendedCursor
+  encodings.pseudoEncodingVMwareCursor, // 0x574d5664
+  -232, // PointerPos
+]);
+
+const baseClientEncodings = RFB.messages.clientEncodings;
+RFB.messages.clientEncodings = function clientEncodingsWithoutCursor(sock, list) {
+  return baseClientEncodings.call(
+    this,
+    sock,
+    list.filter((encoding) => !BLOCKED_CURSOR_ENCODINGS.has(encoding)),
+  );
+};
 
 function configure(rfb) {
   rfb.viewOnly = true;

@@ -1,7 +1,10 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import net from "node:net";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { EventEmitter, once } from "node:events";
 import { randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,11 +14,13 @@ import {
   updateSession,
   getSession,
   readProcessIdentity,
+  readProcessGroupLeaderIdentity,
   identityIsAlive,
   destroySessionRecord,
   stopProcessGroupVerified,
 } from "@pickforge/lab-core";
 import * as desktop from "@pickforge/lab-desktop-linux";
+import { detectChromeBinary } from "@pickforge/lab-browser";
 import { ensureCliBuilt } from "./build-once.js";
 import {
   startViewerBridge,
@@ -772,4 +777,185 @@ describe("detached bridge daemon", () => {
     expect(await runViewerBridge({ session: "invalid" })).toBe(1);
     expect(log).toHaveBeenCalledWith("Viewer bridge startup failed");
   });
+
+function buildServerInit24Bit(): Buffer {
+  const init = Buffer.alloc(24 + 4);
+  init.writeUInt16BE(320, 0);
+  init.writeUInt16BE(200, 2);
+  init[4] = 32;
+  init[5] = 24;
+  init[6] = 0;
+  init[7] = 1;
+  init.writeUInt16BE(255, 8);
+  init.writeUInt16BE(255, 10);
+  init.writeUInt16BE(255, 12);
+  init[14] = 16;
+  init[15] = 8;
+  init[16] = 0;
+  init.writeUInt32BE(4, 20);
+  init.write("test", 24, "ascii");
+  return init;
+}
+
+function parseSetEncodings(buf: Buffer): number[] | undefined {
+  let offset = 0;
+  while (buf.length - offset >= 4) {
+    const msgType = buf[offset];
+    if (msgType === 0 && buf.length - offset >= 20) {
+      offset += 20;
+      continue;
+    }
+    if (msgType !== 2) return undefined;
+    const count = buf.readUInt16BE(offset + 2);
+    if (buf.length - offset < 4 + count * 4) return undefined;
+    const list: number[] = [];
+    for (let i = 0; i < count; i += 1) list.push(buf.readInt32BE(offset + 4 + i * 4));
+    return list;
+  }
+  return undefined;
+}
+
+function createFakeRfbServer(): {
+  server: net.Server;
+  encodings: Promise<number[]>;
+  close: () => Promise<void>;
+} {
+  let resolveEncodings!: (encodings: number[]) => void;
+  const encodings = new Promise<number[]>((resolve) => { resolveEncodings = resolve; });
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    let stage = 0;
+    let buf = Buffer.alloc(0);
+    socket.write("RFB 003.008\n");
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (stage === 0 && buf.length >= 12) { buf = buf.subarray(12); stage = 1; socket.write(Buffer.from([1, 1])); }
+      if (stage === 1 && buf.length >= 1) { buf = buf.subarray(1); stage = 2; socket.write(Buffer.alloc(4)); }
+      if (stage === 2 && buf.length >= 1) { buf = buf.subarray(1); stage = 3; socket.write(buildServerInit24Bit()); }
+      if (stage === 3) {
+        const list = parseSetEncodings(buf);
+        if (list !== undefined) { resolveEncodings(list); socket.end(); }
+      }
+    });
+  });
+  const close = async (): Promise<void> => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  };
+  return { server, encodings, close };
+}
+
+  it("never offers cursor pseudo-encodings when the real viewer page connects (#486)", async () => {
+    const browser = detectChromeBinary();
+    if (browser === null) {
+      if (process.env.PICKFORGE_REQUIRE_BROWSER === "1") {
+        throw new Error("Chromium/Chrome required by PICKFORGE_REQUIRE_BROWSER=1");
+      }
+      return;
+    }
+
+    const { server: rfbServer, encodings: encodingsPromise, close: closeRfbServer } = createFakeRfbServer();
+    await new Promise<void>((resolve) => rfbServer.listen(0, "127.0.0.1", resolve));
+    try {
+      const rfbPort = (rfbServer.address() as net.AddressInfo).port;
+      const require = createRequire(import.meta.url);
+      const novncDir = path.dirname(path.dirname(require.resolve("@novnc/novnc")));
+      const pageDir = fileURLToPath(new URL("../src/viewer/page", import.meta.url));
+      vi.spyOn(desktop, "connectSessionVncReadOnly").mockImplementation(
+        () => new Promise<net.Socket>((resolve, reject) => {
+          const client = net.createConnection({ host: "127.0.0.1", port: rfbPort });
+          client.once("connect", () => resolve(client));
+          client.once("error", reject);
+        }),
+      );
+
+      const bridge = await start({ assets: { pageDir, novncDir } });
+      const launchId = "0123456789abcdef0123456789abcdef";
+      const profileDir = await fs.mkdtemp(path.join(os.tmpdir(), "pickforge-viewer-bridge-chrome-"));
+      const url = `http://127.0.0.1:${bridge.port}/viewer/${launchId}#token=${token}&label=test`;
+      const chromeArgs = [
+        "--headless=new",
+        "--disable-gpu",
+        "--no-first-run",
+        "--no-default-browser-check",
+        `--user-data-dir=${profileDir}`,
+        ...(process.env.PICKFORGE_CHROME_NO_SANDBOX === "1" ? ["--no-sandbox"] : []),
+        url,
+      ];
+      let groupStopped = true;
+      let stopOutcome = "not-started";
+      let testError: unknown;
+      try {
+        const child = spawn(browser, chromeArgs, { detached: true, stdio: "ignore" });
+        let childIdentity =
+          child.pid !== undefined ? readProcessGroupLeaderIdentity(child.pid) : undefined;
+        let spawnFailed = false;
+        child.once("spawn", () => {
+          if (childIdentity === undefined && child.pid !== undefined) {
+            childIdentity = readProcessGroupLeaderIdentity(child.pid);
+          }
+        });
+        groupStopped = child.pid === undefined;
+        const closed = new Promise<string>((resolve) => {
+          child.once("error", (err) => {
+            spawnFailed = true;
+            resolve(`error: ${err.message}`);
+          });
+          child.once("close", (code, signal) => resolve(`code=${String(code)} signal=${String(signal)}`));
+        });
+        try {
+          const received = await Promise.race([
+            encodingsPromise,
+            closed.then((detail) => { throw new Error(`Browser exited before SetEncodings (${detail})`); }),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error("Timed out waiting for viewer SetEncodings")), 15_000),
+            ),
+          ]);
+          expect(received).toContain(0);
+          expect(received).toContain(-223);
+          expect(received).not.toContain(-239);
+          expect(received).not.toContain(-240);
+          expect(received).not.toContain(-314);
+          expect(received).not.toContain(0x574d5664);
+          expect(received).not.toContain(-232);
+        } catch (error) {
+          testError = error;
+          throw error;
+        } finally {
+          if (childIdentity === undefined && child.pid !== undefined) {
+            childIdentity = readProcessGroupLeaderIdentity(child.pid);
+          }
+          if (childIdentity !== undefined) {
+            const stopped = await stopProcessGroupVerified(childIdentity, { timeoutMs: 2_000 });
+            stopOutcome = stopped.outcome;
+            groupStopped =
+              stopped.outcome === "terminated" || stopped.outcome === "already-dead";
+          } else if (spawnFailed) {
+            stopOutcome = "spawn-failed";
+            groupStopped = true;
+          } else {
+            stopOutcome = "missing-leader-identity";
+          }
+          await Promise.race([
+            closed,
+            new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, 2_000);
+              timer.unref();
+            }),
+          ]);
+        }
+      } finally {
+        if (groupStopped) {
+          await fs.rm(profileDir, { recursive: true, force: true });
+        }
+      }
+      if (!groupStopped && testError === undefined) {
+        throw new Error(`Chromium process group cleanup was not verified (${stopOutcome})`);
+      }
+    } finally {
+      await closeRfbServer();
+    }
+  }, 25_000);
 });
