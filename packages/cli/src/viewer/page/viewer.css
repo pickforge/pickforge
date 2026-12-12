@@ -1,16 +1,26 @@
-/* Passive viewer page (pickforge/pickforge#207). Brand tokens from
-   branding-visual/DESIGN-TOKENS.md. No external fonts or images: the CSP
-   allows only same-origin styles and data: images. */
+/* Passive viewer page (pickforge/pickforge#207). Brand v3 ("Marble and Ember" /
+   Pontilhado) tokens. No external fonts or images: the CSP allows only
+   same-origin styles and data: images. */
 :root {
   color-scheme: dark;
-  --color-ember: #ff7a1a;
-  --color-surface: #0a0a0b;
+  --color-ground: #0a0a0b;
+  --color-surface: var(--color-ground);
   --color-surface-1: #0f0f11;
-  --color-text: #f2f2f3;
-  --color-muted: #6e6e75;
-  --color-hairline-strong: rgba(255, 255, 255, 0.14);
+  --color-surface-2: #17171a;
+  --color-ink: #f2f2f3;
+  --color-text: var(--color-ink);
+  --color-muted: #8b8b93;
+  --color-hairline: rgba(255, 255, 255, 0.1);
+  --color-hairline-strong: rgba(255, 255, 255, 0.16);
+  --color-marble: #e9e6df;
+  --color-on-marble: #0a0a0b;
+  --color-ember: #ff7a1a;
+  --font-sans: "Geist", "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
   --font-mono: "Geist Mono", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
   --radius-pill: 999px;
+  --ease-forge: cubic-bezier(0.16, 1, 0.3, 1);
+  --duration-press: 140ms;
+  --duration-state: 220ms;
 }
 
 html,
@@ -19,9 +29,9 @@ body {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: var(--color-surface);
-  color: var(--color-text);
-  font-family: var(--font-mono);
+  background: var(--color-ground);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
 }
 
 #screen {
@@ -50,18 +60,16 @@ body[data-mode="expanded"] #shield {
   transform: translate(-50%, -50%);
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   box-sizing: border-box;
   max-width: calc(100vw - 16px);
   margin: 0;
-  padding: 5px 10px;
-  border: 1px solid var(--color-hairline-strong);
+  padding: 6px 12px;
+  border: 1px solid var(--color-hairline);
   border-radius: var(--radius-pill);
-  background: rgba(15, 15, 17, 0.88);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1.2;
-  letter-spacing: 0.1em;
+  background: rgba(23, 23, 26, 0.92);
+  font: 500 11px/1.2 var(--font-mono);
+  letter-spacing: 0.12em;
   text-transform: uppercase;
   white-space: nowrap;
   pointer-events: none;
@@ -79,12 +87,10 @@ body[data-mode="expanded"] #shield {
   gap: 8px;
   box-sizing: border-box;
   margin: 0;
-  padding: 5px 10px;
-  border-bottom: 1px solid var(--color-hairline-strong);
-  background: rgba(15, 15, 17, 0.88);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1.2;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--color-hairline);
+  background: rgba(15, 15, 17, 0.92);
+  font: 500 12px/1.25 var(--font-sans);
   white-space: nowrap;
   pointer-events: none;
 }
@@ -94,7 +100,7 @@ body[data-mode="expanded"] #shield {
   margin-left: auto;
   padding: 2px 7px;
   border: 1px solid transparent;
-  border-radius: 4px;
+  border-radius: var(--radius-pill);
   background: transparent;
   color: var(--color-muted);
   font: 500 10px/1.2 var(--font-mono);
@@ -161,7 +167,7 @@ body[data-hidden="true"]::after {
   margin-left: auto;
   padding: 2px 7px;
   border: 1px solid var(--color-hairline-strong);
-  border-radius: 4px;
+  border-radius: var(--radius-pill);
   background: rgba(255, 255, 255, 0.08);
   font-size: 10px;
   letter-spacing: 0.06em;
@@ -190,7 +196,7 @@ body[data-mode="expanded"] #label {
 .muted {
   flex: none;
   color: var(--color-muted);
-  font-weight: 400;
+  font: 400 11px/1.2 var(--font-mono);
   white-space: pre;
 }
 
@@ -217,13 +223,13 @@ body[data-status="live"] #status {
 
 #toolbar {
   position: fixed;
-  top: 8px;
-  right: 8px;
+  top: 10px;
+  right: 10px;
   z-index: 30;
   display: flex;
   align-items: center;
   gap: 6px;
-  max-width: calc(100vw - 16px);
+  max-width: calc(100vw - 20px);
 }
 
 #toolbar[hidden] {
@@ -236,26 +242,31 @@ body[data-status="live"] #status {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 10px;
-  border: 1px solid var(--color-hairline-strong);
+  padding: 6px 12px;
+  border: 1px solid var(--color-hairline);
   border-radius: var(--radius-pill);
-  background: rgba(15, 15, 17, 0.88);
-  color: var(--color-text);
+  background: rgba(23, 23, 26, 0.92);
+  color: var(--color-ink);
   font: 500 11px/1.2 var(--font-mono);
-  letter-spacing: 0.1em;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
+  transition:
+    border-color var(--duration-state) var(--ease-forge),
+    color var(--duration-state) var(--ease-forge),
+    background-color var(--duration-press) var(--ease-forge);
 }
 
 /* The title, then the muted session id; only the caption shrinks. */
 #caption {
   display: flex;
+  align-items: baseline;
   min-width: 0;
   margin: 0;
-  padding: 5px 10px;
-  border: 1px solid var(--color-hairline-strong);
+  padding: 6px 12px;
+  border: 1px solid var(--color-hairline);
   border-radius: var(--radius-pill);
-  background: rgba(15, 15, 17, 0.88);
-  font: 500 11px/1.2 var(--font-mono);
+  background: rgba(23, 23, 26, 0.92);
+  font: 500 12px/1.2 var(--font-sans);
   white-space: nowrap;
 }
 
@@ -277,10 +288,18 @@ body:not([data-status="live"]) .live {
 }
 
 #collapse:hover {
-  border-color: rgba(255, 255, 255, 0.25);
+  border-color: var(--color-hairline-strong);
+  color: var(--color-marble);
 }
 
 #collapse:focus-visible {
-  outline: 1px solid var(--color-text);
+  outline: 1px solid var(--color-marble);
   outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live,
+  #collapse {
+    transition: none;
+  }
 }
