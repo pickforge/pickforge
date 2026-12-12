@@ -431,8 +431,9 @@ function setHidden(hidden) {
 /**
  * Pause VNC streaming while the browser window is hidden (for example on a
  * Hyprland special workspace or minimized) and reconnect immediately once it
- * becomes visible again (#227). The lightweight title poll stays active so the
- * bridge does not idle-shut-down while the window remains open.
+ * becomes visible again (#227). The title poll stays active when the page is
+ * not frozen, and the bridge also checks for live browser viewer launches so a
+ * frozen hidden page can reconnect when shown again.
  */
 function onVisibilityChange() {
   const hidden = document.visibilityState === "hidden";

@@ -488,6 +488,70 @@ export async function readViewerLaunchRecord(
   }
 }
 
+async function isLiveBrowserLaunch(
+  directoryHandle: DirHandle,
+  sessionId: string,
+  launchId: string,
+  registryEnv: EnvLike,
+): Promise<boolean> {
+  if (!VIEWER_LAUNCH_ID_PATTERN.test(launchId)) {
+    return false;
+  }
+  const record = await readRecord(
+    directoryHandle,
+    sessionId,
+    launchId,
+    registryEnv,
+  ).catch(() => undefined);
+  return (
+    record !== undefined &&
+    record.kind !== "native" &&
+    record.pid !== undefined &&
+    identityIsAlive(record.pid, record.startTicks)
+  );
+}
+
+/** True while any recorded browser viewer launch for the session still has a live process. */
+export async function hasLiveBrowserViewerLaunch(
+  sessionId: string,
+  registryEnv: EnvLike = process.env,
+): Promise<boolean> {
+  try {
+    return await withViewerDir(
+      sessionId,
+      registryEnv,
+      false,
+      async (directoryHandle) => {
+        let launches: DirHandle;
+        try {
+          launches = await privateChild(directoryHandle, "launches", false);
+        } catch {
+          return false;
+        }
+        try {
+          for (const name of await launches.readEntryNames()) {
+            if (
+              await isLiveBrowserLaunch(
+                directoryHandle,
+                sessionId,
+                name,
+                registryEnv,
+              )
+            ) {
+              return true;
+            }
+          }
+          return false;
+        } finally {
+          await launches.close();
+        }
+      },
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Validate and atomically write a launch record with mode 0600. */
 export async function writeViewerLaunchRecord(
   record: ViewerLaunchRecord,

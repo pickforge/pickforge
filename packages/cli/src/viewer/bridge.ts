@@ -7,6 +7,7 @@ import { timingSafeEqual } from "node:crypto";
 import { getSession, readProcessIdentity } from "@pickforge/lab-core";
 import {
   connectSessionVncReadOnly,
+  hasLiveBrowserViewerLaunch,
   readViewerLaunchRecord,
   ViewerVncUnavailableError,
   VIEWER_LAUNCH_ID_PATTERN,
@@ -777,8 +778,19 @@ function superviseViewerBridge(
         const idle =
           webSocketServer.clients.size === 0 &&
           Date.now() - activity.lastActivity > (options.idleMs ?? 600_000);
-        if (displaced || idle) {
+        if (displaced) {
           void close();
+          return;
+        }
+        if (idle) {
+          return hasLiveBrowserViewerLaunch(
+            options.sessionId,
+            options.registryEnv,
+          ).then((hasLiveBrowser) => {
+            if (!hasLiveBrowser) {
+              void close();
+            }
+          });
         }
       })
       .catch(() => {
