@@ -409,16 +409,28 @@ maestro --device "$SERIAL" test "$FLOW"
 
 Inside an isolated Pickforge browser session (`session_create` with `type: "browser"` and the DevTools MCP server), drive viewport, device pixel ratio (DPR), and color scheme with `emulate` and `resize_page`:
 
-1. **Record the baseline** window dimensions before mutating (default `1280x800`).
+1. **Record the baseline** window dimensions and root font size before mutating (via `evaluate_script`):
+
+```js
+() => ({
+  width: window.innerWidth,
+  height: window.innerHeight,
+  rootFontSize: getComputedStyle(document.documentElement).fontSize,
+  inlineRootFontSize: document.documentElement.style.fontSize,
+})
+```
+
+   Save `ORIG_WIDTH`, `ORIG_HEIGHT`, and `ORIG_INLINE_ROOT_FONT_SIZE` for the reset step.
 2. **Apply each matrix case**:
-   - **Phone (`390x844`, DPR 3, mobile touch, light)**:
+   - **Phone (`390x844`, DPR 3, mobile touch, light, 100% text)**:
      - Call `emulate` with `{"viewport": "390x844x3,mobile,touch", "colorScheme": "light"}`.
      - Note: Chromium desktop windows enforce a minimum window width, so use `emulate` (not `resize_page` alone) for narrow phone widths and DPR overrides. Use `resize_page` (`{"width": 1280, "height": 800}` or `{"width": 840, "height": 900}`) when resizing the top-level browser content area without mobile emulation.
-   - **Unfolded / tablet (`840x900`, DPR 2, touch, light)**:
+   - **Unfolded / tablet (`840x900`, DPR 2, touch, light, 100% text)**:
      - Call `resize_page` with `{"width": 840, "height": 900}` and `emulate` with `{"viewport": "840x900x2,touch", "colorScheme": "light"}`.
-   - **Dark + narrow / stress case (`390x844`, DPR 3, dark)**:
+   - **Stress phone (`390x844`, DPR 3, 200% text, dark, RTL)**:
      - Call `emulate` with `{"viewport": "390x844x3,mobile,touch", "colorScheme": "dark"}`.
-     - For RTL verification on the web, test an RTL route/locale supported by the app rather than assuming `navigator.language` alone flips page direction.
+     - Apply 200% root text scaling via `evaluate_script`: `() => { document.documentElement.style.fontSize = "200%"; return getComputedStyle(document.documentElement).fontSize; }` (Chrome DevTools MCP does not expose a native browser page-zoom tool; setting root `fontSize` to `200%` scales `rem`-based layouts to match a 200% browser font-size preference). Verify in step 3 that `rootFontSize` doubled and inspect the screenshot to confirm body text actually scaled; if the app uses fixed `px` typography or native browser zoom is unavailable, record this stress case as **partial** rather than claiming full 200% text-scale coverage.
+     - For RTL verification on the web, navigate to an RTL route/locale supported by the app rather than assuming `navigator.language` alone flips page direction (and record the case as **partial** if the app has no RTL route).
 3. **Observe the actual rendered settings** on the page before capturing screenshots (via `evaluate_script`):
 
 ```js
@@ -426,6 +438,7 @@ Inside an isolated Pickforge browser session (`session_create` with `type: "brow
   width: window.innerWidth,
   height: window.innerHeight,
   dpr: window.devicePixelRatio,
+  rootFontSize: getComputedStyle(document.documentElement).fontSize,
   darkMode: window.matchMedia("(prefers-color-scheme: dark)").matches,
   dir: document.documentElement.dir || getComputedStyle(document.documentElement).direction,
   locale: document.documentElement.lang || navigator.language,
@@ -433,7 +446,7 @@ Inside an isolated Pickforge browser session (`session_create` with `type: "brow
 ```
 
 4. **Always reset on completion or failure**:
-   - Call `emulate` with `{"colorScheme": "auto", "viewport": ""}` to clear color-scheme and viewport overrides, and `resize_page` with `{"width": 1280, "height": 800}` to restore the window size (even when a check fails), then finish with `session_destroy`.
+   - Restore the root font size override via `evaluate_script` (`() => { document.documentElement.style.fontSize = ORIG_INLINE_ROOT_FONT_SIZE; }`), call `emulate` with `{"colorScheme": "auto", "viewport": ""}` to clear color-scheme and viewport overrides, and call `resize_page` with `{"width": ORIG_WIDTH, "height": ORIG_HEIGHT}` using the baseline dimensions recorded in step 1 (even when a check fails), then finish with `session_destroy`.
 5. **Lighthouse caveat**:
    - `lighthouse_audit` runs in its own `navigation` (reload) or `snapshot` mode using its own `desktop` or `mobile` device preset, independent of the active `emulate` viewport, color scheme, or interactive journey state.
    - **Never present a Lighthouse report as proof of the journey's device state.** Store it only as a supplemental `report` artifact (`origin: "lighthouse"`) alongside the journey's own screenshots and observed state capture.
