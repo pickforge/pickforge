@@ -13,8 +13,40 @@ export interface UiHierarchy {
   nodeCount: number;
 }
 
+export interface UiBounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  widthPx: number;
+  heightPx: number;
+}
+
 const TAG_RE = /<(\/?)(hierarchy|node)\b((?:[^>"']|"[^"]*"|'[^']*')*?)(\/?)>/g;
 const ATTR_RE = /([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+const BOUNDS_RE = /^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$/;
+
+/** Parse a uiautomator bounds string `[left,top][right,bottom]` into pixel dimensions. */
+export function parseUiBounds(raw: string | undefined): UiBounds | null {
+  if (raw === undefined) return null;
+  const match = BOUNDS_RE.exec(raw.trim());
+  if (match === null) return null;
+  const left = Number.parseInt(match[1]!, 10);
+  const top = Number.parseInt(match[2]!, 10);
+  const right = Number.parseInt(match[3]!, 10);
+  const bottom = Number.parseInt(match[4]!, 10);
+  if (![left, top, right, bottom].every(Number.isSafeInteger)) return null;
+  const widthPx = right - left;
+  const heightPx = bottom - top;
+  if (!Number.isSafeInteger(widthPx) || !Number.isSafeInteger(heightPx)) return null;
+  if (widthPx < 0 || heightPx < 0) return null;
+  return { left, top, right, bottom, widthPx, heightPx };
+}
+
+/** Format parsed bounds into canonical `[left,top][right,bottom]` notation. */
+export function formatUiBounds(bounds: UiBounds): string {
+  return `[${bounds.left},${bounds.top}][${bounds.right},${bounds.bottom}]`;
+}
 
 const CONTENT_ATTRS = ["text", "content-desc", "resource-id"];
 const ACTION_FLAGS = ["clickable", "long-clickable", "scrollable", "checkable"];

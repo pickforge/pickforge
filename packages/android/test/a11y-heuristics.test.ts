@@ -197,8 +197,21 @@ describe("Android UI tree accessibility heuristics (#358)", () => {
     expect(compact.accessibility!.findings[0]!.bounds).toBe("[0,0][20,20]");
     expect(compact.accessibility!.findings[1]!.kind).toBe("unlabeled-clickable");
     expect(compact.accessibility!.findings[1]!.bounds).toBeUndefined();
+    expect(compact.tree).not.toContain(token);
+    expect(compact.tree).toContain("[0,0][20,20]");
+    expect(compact.tree).not.toContain(`bounds="token=`);
     expect(JSON.stringify(compact.accessibility)).not.toContain(token);
     expect(JSON.stringify(compact.accessibility)).toContain("[REDACTED]");
+
+    // Malformed bounds carrying arbitrary private text are omitted from BOTH tree and findings.
+    const privateBounds = compactUiTree(
+      hierarchy(
+        '<node class="android.widget.ImageButton" clickable="true" bounds="PRIVATE_BOUND_VALUE" />',
+      ),
+      { density: 160, accessibility: true },
+    );
+    expect(privateBounds.tree).not.toContain("PRIVATE_BOUND_VALUE");
+    expect(JSON.stringify(privateBounds.accessibility)).not.toContain("PRIVATE_BOUND_VALUE");
 
     const capped = compactUiTree(
       hierarchy(

@@ -10,11 +10,15 @@
 import {
   effectiveClass,
   flag,
+  formatUiBounds,
+  parseUiBounds,
   parseUiHierarchy,
   shortId,
   type UiHierarchy,
   type UiNode,
 } from "./ui-tree-parse.js";
+
+export { formatUiBounds, parseUiBounds, type UiBounds } from "./ui-tree-parse.js";
 
 export const MIN_TOUCH_TARGET_DP = 48;
 export const DEFAULT_MAX_A11Y_FINDINGS = 50;
@@ -41,15 +45,6 @@ export type AndroidAccessibilityUnknownCategory =
   | "clipping"
   | "overlap"
   | "contrast";
-
-export interface UiBounds {
-  left: number;
-  top: number;
-  right: number;
-  bottom: number;
-  widthPx: number;
-  heightPx: number;
-}
 
 export interface AndroidAccessibilityFinding {
   heuristic: true;
@@ -87,6 +82,7 @@ export interface AndroidAccessibilityReport {
   findings: AndroidAccessibilityFinding[];
   totalFindings: number;
   truncatedFindings: boolean;
+  notice?: string;
   counts: AndroidAccessibilityCounts;
   unknown: Record<AndroidAccessibilityUnknownCategory, "unknown">;
   checks: AndroidAccessibilityEvidenceCheck[];
@@ -101,7 +97,6 @@ export interface AnalyzeAccessibilityOptions {
   maxFindings?: number;
 }
 
-const BOUNDS_RE = /^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$/;
 const CONTROL_OR_BIDI_PATTERN =
   "[\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069]";
 const CONTROL_OR_BIDI_TEST_RE = new RegExp(CONTROL_OR_BIDI_PATTERN);
@@ -111,23 +106,6 @@ function sanitizeSingleLine(value: string, maxChars: number): string {
   const cleaned = value.replace(CONTROL_OR_BIDI_REPLACE_RE, " ").replace(/\s+/g, " ").trim();
   if (cleaned.length <= maxChars) return cleaned;
   return `${cleaned.slice(0, Math.max(0, maxChars - 1))}…`;
-}
-
-/** Parse a uiautomator bounds string `[left,top][right,bottom]` into pixel dimensions. */
-export function parseUiBounds(raw: string | undefined): UiBounds | null {
-  if (raw === undefined) return null;
-  const match = BOUNDS_RE.exec(raw.trim());
-  if (match === null) return null;
-  const left = Number.parseInt(match[1]!, 10);
-  const top = Number.parseInt(match[2]!, 10);
-  const right = Number.parseInt(match[3]!, 10);
-  const bottom = Number.parseInt(match[4]!, 10);
-  if (![left, top, right, bottom].every(Number.isSafeInteger)) return null;
-  const widthPx = right - left;
-  const heightPx = bottom - top;
-  if (!Number.isSafeInteger(widthPx) || !Number.isSafeInteger(heightPx)) return null;
-  if (widthPx < 0 || heightPx < 0) return null;
-  return { left, top, right, bottom, widthPx, heightPx };
 }
 
 function validDensity(density: number | null | undefined): number | null {
@@ -181,10 +159,6 @@ function firstOwnLabel(node: UiNode): string | undefined {
     if (value !== "") return value;
   }
   return undefined;
-}
-
-function formatUiBounds(bounds: UiBounds): string {
-  return `[${bounds.left},${bounds.top}][${bounds.right},${bounds.bottom}]`;
 }
 
 function describeNode(node: UiNode, redact: (value: string) => string): string {
@@ -255,8 +229,7 @@ function buildTouchTargetCheck(
       name,
       status: "failed",
       summary: sanitizeSingleLine(
-        `Heuristic flagged ${counts.smallTouchTarget} of ${clickableNodes} clickable ` +
-          `node(s) smaller than ${MIN_TOUCH_TARGET_DP}dp at ${density}dpi${unmeasured}.`,
+        `Heuristic: ${counts.smallTouchTarget}/${clickableNodes} clickable <${MIN_TOUCH_TARGET_DP}dp at ${density}dpi${unmeasured}.`,
         MAX_EVIDENCE_SUMMARY_CHARS,
       ),
     };
@@ -266,16 +239,14 @@ function buildTouchTargetCheck(
       name,
       status: "unknown",
       summary:
-        `Heuristic unknown: ${counts.unmeasuredBounds} of ${clickableNodes} clickable ` +
-        `node(s) had missing or invalid bounds; remaining targets met ${MIN_TOUCH_TARGET_DP}dp at ${density}dpi.`,
+        `Heuristic unknown: ${counts.unmeasuredBounds}/${clickableNodes} clickable lacked valid bounds at ${density}dpi.`,
     };
   }
   return {
     name,
     status: "passed",
     summary:
-      `Heuristic checked ${clickableNodes} clickable node(s) at ${density}dpi: ` +
-      `none smaller than ${MIN_TOUCH_TARGET_DP}dp (not a replacement for ATF).`,
+      `Heuristic: 0/${clickableNodes} clickable <${MIN_TOUCH_TARGET_DP}dp at ${density}dpi (not a replacement for ATF).`,
   };
 }
 
@@ -297,16 +268,14 @@ function buildUnlabeledCheck(
       name,
       status: "failed",
       summary:
-        `Heuristic flagged ${unlabeledCount} of ${clickableNodes} clickable node(s) ` +
-        "with no text, content-desc, or hint on the node or non-clickable descendants.",
+        `Heuristic: ${unlabeledCount}/${clickableNodes} clickable lacked text, content-desc, or hint.`,
     };
   }
   return {
     name,
     status: "passed",
     summary:
-      `Heuristic checked ${clickableNodes} clickable node(s): all had text, ` +
-      "content-desc, or hint on the node or a non-clickable descendant (not a replacement for ATF).",
+      `Heuristic: all ${clickableNodes} clickable node(s) had labels (not a replacement for ATF).`,
   };
 }
 
@@ -315,20 +284,17 @@ function unknownCategoryChecks(): AndroidAccessibilityEvidenceCheck[] {
     {
       name: ANDROID_A11Y_HEURISTIC_CHECKS.clipping,
       status: "unknown",
-      summary:
-        "Unknown from a uiautomator dump: text or view clipping requires visual review or Android Accessibility Test Framework.",
+      summary: "Unknown from uiautomator dump; use visual review or ATF.",
     },
     {
       name: ANDROID_A11Y_HEURISTIC_CHECKS.overlap,
       status: "unknown",
-      summary:
-        "Unknown from a uiautomator dump: visual overlap or occlusion requires visual review or Android Accessibility Test Framework.",
+      summary: "Unknown from uiautomator dump; use visual review or ATF.",
     },
     {
       name: ANDROID_A11Y_HEURISTIC_CHECKS.contrast,
       status: "unknown",
-      summary:
-        "Unknown from a uiautomator dump: color contrast cannot be measured without rendered pixels; use Android Accessibility Test Framework.",
+      summary: "Unknown from uiautomator dump; use ATF for color contrast.",
     },
   ];
 }
@@ -430,13 +396,19 @@ export function analyzeUiHierarchyAccessibility(
     ...unknownCategoryChecks(),
   ];
 
+  const truncatedFindings = totalFindings > findings.length;
   return {
     heuristic: true,
     density,
     clickableNodes: clickables.length,
     findings,
     totalFindings,
-    truncatedFindings: totalFindings > findings.length,
+    truncatedFindings,
+    ...(truncatedFindings
+      ? {
+          notice: `[truncated: ${findings.length} of ${totalFindings} accessibility findings shown]`,
+        }
+      : {}),
     counts,
     unknown: {
       clipping: "unknown",
@@ -444,6 +416,69 @@ export function analyzeUiHierarchyAccessibility(
       contrast: "unknown",
     },
     checks,
+  };
+}
+
+function findingsTruncationNotice(
+  shown: number,
+  total: number,
+  maxChars: number,
+): string {
+  return (
+    `[truncated: ${shown} of ${total} accessibility findings shown, ` +
+    `maxChars ${maxChars}. Raise maxChars to see the rest.]`
+  );
+}
+
+/**
+ * Trim `report.findings` so the serialized accessibility payload plus `treeChars`
+ * respects `maxChars`, attaching a truncation notice whenever findings are dropped.
+ */
+export function fitAccessibilityReportToBudget(
+  report: AndroidAccessibilityReport,
+  maxChars: number,
+  treeChars: number,
+): AndroidAccessibilityReport {
+  const fullChars = JSON.stringify({ accessibility: report }, null, 2).length;
+  if (fullChars + treeChars <= maxChars) {
+    return report.truncatedFindings
+      ? {
+          ...report,
+          notice: findingsTruncationNotice(
+            report.findings.length,
+            report.totalFindings,
+            maxChars,
+          ),
+        }
+      : report;
+  }
+  const kept: AndroidAccessibilityFinding[] = [];
+  for (const finding of report.findings) {
+    const candidateFindings = [...kept, finding];
+    const candidate: AndroidAccessibilityReport = {
+      ...report,
+      findings: candidateFindings,
+      truncatedFindings: true,
+      notice: findingsTruncationNotice(
+        candidateFindings.length,
+        report.totalFindings,
+        maxChars,
+      ),
+    };
+    const size = JSON.stringify({ accessibility: candidate }, null, 2).length;
+    if (size + treeChars > maxChars) break;
+    kept.push(finding);
+  }
+  const truncatedFindings = kept.length < report.totalFindings;
+  return {
+    ...report,
+    findings: kept,
+    truncatedFindings,
+    ...(truncatedFindings
+      ? {
+          notice: findingsTruncationNotice(kept.length, report.totalFindings, maxChars),
+        }
+      : {}),
   };
 }
 

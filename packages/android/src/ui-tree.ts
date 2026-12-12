@@ -10,13 +10,16 @@
 
 import {
   analyzeUiHierarchyAccessibility,
+  fitAccessibilityReportToBudget,
   type AndroidAccessibilityReport,
 } from "./a11y-heuristics.js";
 import {
   effectiveClass,
   flag,
+  formatUiBounds,
   isEditable,
   keepUiNode,
+  parseUiBounds,
   parseUiHierarchy,
   shortId,
   type UiHierarchy,
@@ -79,7 +82,8 @@ function formatNode(
   parentPackage: string | undefined,
   redact: (value: string) => string,
 ): string {
-  const bounds = node.attrs.bounds === undefined ? [] : [node.attrs.bounds];
+  const parsedBounds = parseUiBounds(node.attrs.bounds);
+  const bounds = parsedBounds === null ? [] : [formatUiBounds(parsedBounds)];
   const parts = [
     effectiveClass(node),
     ...labelParts(node, parentPackage, redact),
@@ -164,47 +168,18 @@ function truncationNotice(shown: number, kept: number, maxChars: number): string
   );
 }
 
-export function compactUiTree(
-  xml: string,
-  opts: CompactUiTreeOptions = {},
-): CompactUiTree {
-  const maxChars = opts.maxChars ?? DEFAULT_COMPACT_MAX_CHARS;
-  assertUiTreeMaxChars(maxChars);
-  const redact = opts.redact ?? ((line: string) => line);
-  const hierarchy = parseUiHierarchy(xml);
-  const lines = collectLines(hierarchy);
-  const accessibility =
-    opts.accessibility === true
-      ? analyzeUiHierarchyAccessibility(hierarchy, {
-          density: opts.density,
-          redact,
-          maxFindings: opts.maxAccessibilityFindings,
-        })
-      : undefined;
-  const base = {
-    keptNodes: lines.length,
-    totalNodes: hierarchy.nodeCount,
-    ...(hierarchy.rotation === undefined ? {} : { rotation: hierarchy.rotation }),
-    ...(accessibility === undefined ? {} : { accessibility }),
-  };
-  if (lines.length === 0) {
-    const tree =
-      hierarchy.nodeCount === 0
-        ? "[empty: the dump has no nodes]"
-        : `[empty: none of the ${hierarchy.nodeCount} nodes has text, a ` +
-          "label, a resource id or an action]";
-    return { ...base, tree, nodes: 0, truncated: false, empty: true };
-  }
-  const formatted = lines.map((line) =>
-    redact(formatNode(line.node, line.depth, line.parentPackage, redact)),
-  );
+function formatTreeWithBudget(
+  formatted: string[],
+  keptNodes: number,
+  treeBudget: number,
+  maxChars: number,
+): { tree: string; nodes: number; truncated: boolean } {
   const full = formatted.join("\n");
-  if (full.length <= maxChars) {
-    return { ...base, tree: full, nodes: lines.length, truncated: false, empty: false };
+  if (full.length <= treeBudget) {
+    return { tree: full, nodes: keptNodes, truncated: false };
   }
-  // Reserve room for the notice so a truncated tree still fits maxChars.
-  const budget =
-    maxChars - truncationNotice(lines.length, lines.length, maxChars).length - 1;
+  const notice = truncationNotice(keptNodes, keptNodes, maxChars);
+  const budget = Math.max(0, treeBudget - notice.length - 1);
   const out: string[] = [];
   let used = 0;
   for (const text of formatted) {
@@ -216,8 +191,123 @@ export function compactUiTree(
     used += cost;
   }
   const shown = out.length;
-  out.push(truncationNotice(shown, lines.length, maxChars));
-  return { ...base, tree: out.join("\n"), nodes: shown, truncated: true, empty: false };
+  out.push(truncationNotice(shown, keptNodes, maxChars));
+  return { tree: out.join("\n"), nodes: shown, truncated: true };
+}
+
+function finalizeCompactWithAccessibility(
+  formatted: string[],
+  keptNodes: number,
+  maxChars: number,
+  rawAccessibility: AndroidAccessibilityReport | undefined,
+): {
+  tree: string;
+  nodes: number;
+  truncated: boolean;
+  accessibility?: AndroidAccessibilityReport;
+} {
+  if (rawAccessibility === undefined) {
+    return formatTreeWithBudget(formatted, keptNodes, maxChars, maxChars);
+  }
+  const fullTree = formatted.join("\n");
+  const fullA11yChars = JSON.stringify({ accessibility: rawAccessibility }, null, 2).length;
+  if (fullTree.length + fullA11yChars <= maxChars) {
+    const accessibility = fitAccessibilityReportToBudget(
+      rawAccessibility,
+      maxChars,
+      fullTree.length,
+    );
+    return {
+      tree: fullTree,
+      nodes: keptNodes,
+      truncated: accessibility.truncatedFindings,
+      accessibility,
+    };
+  }
+  const emptyFindingsReport = fitAccessibilityReportToBudget(
+    { ...rawAccessibility, findings: [] },
+    maxChars,
+    maxChars,
+  );
+  const baseA11yChars = JSON.stringify(
+    { accessibility: emptyFindingsReport },
+    null,
+    2,
+  ).length;
+  const remainingForTree = maxChars - baseA11yChars;
+  let treeShare = maxChars;
+  if (remainingForTree >= 200) {
+    treeShare =
+      rawAccessibility.findings.length > 0
+        ? Math.max(200, Math.floor(remainingForTree * 0.6))
+        : remainingForTree;
+  } else if (rawAccessibility.findings.length > 0) {
+    treeShare = Math.floor(maxChars * 0.6);
+  }
+  const treeResult = formatTreeWithBudget(formatted, keptNodes, treeShare, maxChars);
+  const accessibility = fitAccessibilityReportToBudget(
+    rawAccessibility,
+    maxChars,
+    treeResult.tree.length,
+  );
+  return {
+    ...treeResult,
+    truncated: treeResult.truncated || accessibility.truncatedFindings,
+    accessibility,
+  };
+}
+
+export function compactUiTree(
+  xml: string,
+  opts: CompactUiTreeOptions = {},
+): CompactUiTree {
+  const maxChars = opts.maxChars ?? DEFAULT_COMPACT_MAX_CHARS;
+  assertUiTreeMaxChars(maxChars);
+  const redact = opts.redact ?? ((line: string) => line);
+  const hierarchy = parseUiHierarchy(xml);
+  const lines = collectLines(hierarchy);
+  const rawAccessibility =
+    opts.accessibility === true
+      ? analyzeUiHierarchyAccessibility(hierarchy, {
+          density: opts.density,
+          redact,
+          maxFindings: opts.maxAccessibilityFindings,
+        })
+      : undefined;
+  const base = {
+    keptNodes: lines.length,
+    totalNodes: hierarchy.nodeCount,
+    ...(hierarchy.rotation === undefined ? {} : { rotation: hierarchy.rotation }),
+  };
+  if (lines.length === 0) {
+    const tree =
+      hierarchy.nodeCount === 0
+        ? "[empty: the dump has no nodes]"
+        : `[empty: none of the ${hierarchy.nodeCount} nodes has text, a ` +
+          "label, a resource id or an action]";
+    const accessibility =
+      rawAccessibility === undefined
+        ? undefined
+        : fitAccessibilityReportToBudget(rawAccessibility, maxChars, tree.length);
+    return {
+      ...base,
+      ...(accessibility === undefined ? {} : { accessibility }),
+      tree,
+      nodes: 0,
+      truncated: accessibility?.truncatedFindings ?? false,
+      empty: true,
+    };
+  }
+  const formatted = lines.map((line) =>
+    redact(formatNode(line.node, line.depth, line.parentPackage, redact)),
+  );
+  const result = finalizeCompactWithAccessibility(
+    formatted,
+    lines.length,
+    maxChars,
+    rawAccessibility,
+  );
+  return { ...base, ...result, empty: false };
 }
 
 /** Cut raw XML to `maxChars` and say so; the result is no longer valid XML. */

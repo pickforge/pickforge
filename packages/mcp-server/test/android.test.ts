@@ -418,6 +418,64 @@ describe("android tools (fake adb)", () => {
     expect(JSON.stringify(report.accessibility)).not.toContain(PLANTED_TOKEN);
   });
 
+  it("applies maxChars across both the compact tree and accessibility findings", async () => {
+    const buttons = Array.from(
+      { length: 30 },
+      (_, i) =>
+        `<node class="android.widget.ImageButton" resource-id="a.b:id/btn_${i}" ` +
+        `package="a.b" clickable="true" bounds="[0,${i * 20}][20,${i * 20 + 20}]" />`,
+    ).join("");
+    const xmlFile = path.join(dirs.root, "many-findings.xml");
+    fs.writeFileSync(
+      xmlFile,
+      `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0">${buttons}</hierarchy>`,
+    );
+    writeScript(
+      path.join(dirs.root, "adb-sdk", "platform-tools", "adb"),
+      [
+        'PATH="/usr/bin:/bin:$PATH"',
+        `printf '%s\\n' "$*" >> "${adbLog}"`,
+        'case "$*" in',
+        '  *"uiautomator dump"*) echo dumped ;;',
+        `  *"cat /sdcard/pickforge-lab-ui.xml"*) cat '${xmlFile}' ;;`,
+        '  *"wm density"*) echo "Physical density: 160" ;;',
+        "esac",
+        "exit 0",
+      ].join("\n"),
+    );
+
+    const mid = await lab.client.callTool({
+      name: "android_get_ui_tree",
+      arguments: { maxChars: 2_500 },
+    });
+    const midReport = parseToolJson(mid);
+    const midTree = (mid as { content: Array<{ text: string }> }).content[1]!.text;
+    const midA11yChars = JSON.stringify(
+      { accessibility: midReport.accessibility },
+      null,
+      2,
+    ).length;
+    expect(midReport.ok).toBe(true);
+    expect(midReport.truncated).toBe(true);
+    expect(midReport.accessibility.totalFindings).toBe(60);
+    expect(midReport.accessibility.truncatedFindings).toBe(true);
+    expect(midReport.accessibility.notice).toContain("Raise maxChars");
+    expect(midA11yChars + midTree.length).toBeLessThanOrEqual(2_500);
+
+    const tiny = await lab.client.callTool({
+      name: "android_get_ui_tree",
+      arguments: { maxChars: 1_000 },
+    });
+    const tinyReport = parseToolJson(tiny);
+    const tinyTree = (tiny as { content: Array<{ text: string }> }).content[1]!.text;
+    expect(tinyReport.ok).toBe(true);
+    expect(tinyReport.truncated).toBe(true);
+    expect(tinyReport.accessibility.findings).toEqual([]);
+    expect(tinyReport.accessibility.truncatedFindings).toBe(true);
+    expect(tinyReport.accessibility.notice).toContain("0 of 60");
+    expect(tinyTree.length).toBeLessThanOrEqual(600);
+  });
+
   it("returns raw ui tree xml on request, redacted and size limited", async () => {
     const report = parseToolJson(
       await lab.client.callTool({
