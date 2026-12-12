@@ -3,8 +3,11 @@ import path from "node:path";
 import net from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
-  getSession, startDaemon, stopOwnedDaemonGroup, processIdentityMatches, checkHumanLeaseBusy,
-  HumanLeaseHeldError, readProcessIdentity, sessionDataDir, type DirHandle, type EnvLike, type ProcessIdentity,
+  acquireAgentPermit,
+  clearStaleHumanLease,
+  getSession, identityIsAlive, isHumanLeaseStale, startDaemon, stopOwnedDaemonGroup, processIdentityMatches, checkHumanLeaseBusy,
+  acquireHumanLease, readHumanLease, readHumanLeaseRaw, releaseAgentPermit, releaseHumanLease, HumanLeaseContentionError, HumanLeaseHeldError, StaleHumanLeaseError, readProcessIdentity, sessionDataDir,
+  type AgentPermit, type DesktopSessionInfo, type DirHandle, type EnvLike, type HumanLease, type ProcessIdentity,
 } from "@pickforge/lab-core";
 import { withSessionVncLock, recoverStaleTakeoverLocked, SESSION_VNC_LOCK_TIMEOUT_MS } from "./session.js";
 import { verifyOwnedDisplayTarget, type OwnedDisplayIdentity } from "./x11-target.js";
@@ -272,6 +275,239 @@ async function requireFreeLeaseLocked(sessionId: string, env: EnvLike): Promise<
   if (lease !== undefined) throw new HumanLeaseHeldError(lease);
 }
 
+async function liveViewerHostLocked(sessionId: string, env: EnvLike): Promise<NativeViewerHostIdentity | undefined> {
+  try {
+    const host = await readNativeViewerHost(sessionId, env);
+    if (host === undefined) return undefined;
+    const alive = processIdentityMatches({ pid: host.pid, startTicks: host.startTicks }) ||
+      processIdentityMatches({ pid: host.viewerPid, startTicks: host.viewerStartTicks });
+    return alive ? host : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function leaseOwnedByHost(lease: HumanLease, host: NativeViewerHostIdentity): boolean {
+  if (lease.ownerPid === host.pid &&
+      (lease.ownerStartTicks === undefined || lease.ownerStartTicks === host.startTicks)) {
+    return true;
+  }
+  return lease.inputTransport === "viewer" &&
+    lease.viewerPid === host.viewerPid &&
+    lease.viewerStartTicks === host.viewerStartTicks;
+}
+
+async function recoverReplacementLease(
+  sessionId: string,
+  record: Awaited<ReturnType<typeof getSession>>,
+  raw: string | undefined,
+  env: EnvLike,
+): Promise<boolean> {
+  if (record !== undefined) return (await recoverStaleTakeoverLocked(sessionId, record, env)).recovered;
+  if (raw !== undefined) return clearStaleHumanLease(sessionId, raw, env);
+  return false;
+}
+
+interface ReplacementGuard {
+  release: () => Promise<void>;
+}
+
+function leaseBlocksReplacement(lease: HumanLease, replacing: NativeViewerHostIdentity): boolean {
+  // Refuse when the host being replaced holds the lease, or when another live
+  // viewer lease is active (viewer leases release without holding
+  // `withSessionVncLock`, so another viewer could release mid-shutdown and let
+  // `replacing` claim control before it is stopped). A live non-viewer (VNC)
+  // lease cannot be released or recovered while we hold `withSessionVncLock`.
+  return leaseOwnedByHost(lease, replacing) || lease.inputTransport === "viewer";
+}
+
+async function tryAcquireReplacementReservation(
+  sessionId: string,
+  replacing: NativeViewerHostIdentity,
+  env: EnvLike,
+): Promise<{ lease?: HumanLease; staleRaw?: string; retry?: boolean }> {
+  try {
+    return {
+      lease: await acquireHumanLease(sessionId, env, { reservationOnly: true }),
+    };
+  } catch (error) {
+    if (error instanceof HumanLeaseHeldError) {
+      if (leaseBlocksReplacement(error.lease, replacing)) throw error;
+      return {};
+    }
+    if (error instanceof StaleHumanLeaseError) {
+      return { staleRaw: error.raw, retry: true };
+    }
+    if (error instanceof HumanLeaseContentionError) return { retry: true };
+    throw error;
+  }
+}
+
+function hasLiveWritableVnc(desktop: DesktopSessionInfo | undefined): boolean {
+  if (desktop?.vncPid === undefined || desktop.vncViewOnly === true) return false;
+  return identityIsAlive(desktop.vncPid, desktop.vncStartTimeTicks);
+}
+
+/**
+ * Guard replacement on a `--vnc-control` session (live unleased writable VNC)
+ * with an `AgentPermit` instead of `human.lease.json`:
+ * - Never writes `human.lease.json`, so a crash leaves nothing for an older CLI
+ *   to mistake for a stale VNC or viewer takeover (no VNC stop, no X11 cleanup).
+ * - Never drains other agent permits, so long `desktop_exec` calls never block it.
+ * - Dekker store-load ordering: publishing the permit before re-reading the
+ *   lease ensures the old host either already holds a live lease (observed here
+ *   -> throws `HumanLeaseHeldError`) or blocks in `drainAgentPermits` and cannot
+ *   grant control while we stop it (#371).
+ */
+async function acquireVncControlReplacementGuard(
+  sessionId: string,
+  replacing: NativeViewerHostIdentity,
+  record: Awaited<ReturnType<typeof getSession>>,
+  env: EnvLike,
+): Promise<ReplacementGuard | undefined> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const permit: AgentPermit = await acquireAgentPermit(sessionId, env);
+    try {
+      const snapshot = await readHumanLeaseRaw(sessionId, env);
+      if (snapshot === undefined) {
+        return {
+          release: async () => {
+            try {
+              const leftover = await readHumanLeaseRaw(sessionId, env);
+              if (
+                leftover?.lease !== undefined &&
+                leaseOwnedByHost(leftover.lease, replacing) &&
+                isHumanLeaseStale(leftover.lease)
+              ) {
+                await clearStaleHumanLease(sessionId, leftover.raw, env).catch(() => {});
+              }
+            } finally {
+              await releaseAgentPermit(permit).catch(() => {});
+            }
+          },
+        };
+      }
+      if (snapshot.lease === undefined) {
+        throw new Error(`Unreadable human lease blocks replacing viewer host for session ${sessionId}`);
+      }
+      if (!isHumanLeaseStale(snapshot.lease)) {
+        if (leaseBlocksReplacement(snapshot.lease, replacing)) throw new HumanLeaseHeldError(snapshot.lease);
+        await releaseAgentPermit(permit).catch(() => {});
+        return undefined;
+      }
+      await releaseAgentPermit(permit).catch(() => {});
+      const recovered = await recoverReplacementLease(sessionId, record, snapshot.raw, env);
+      if (!recovered) {
+        throw new Error(`Could not recover stale human lease while replacing viewer host for session ${sessionId}`);
+      }
+    } catch (error) {
+      await releaseAgentPermit(permit).catch(() => {});
+      throw error;
+    }
+  }
+  throw new HumanLeaseContentionError(sessionId);
+}
+
+async function acquireLeaseReplacementGuard(
+  sessionId: string,
+  replacing: NativeViewerHostIdentity,
+  refreshed: Awaited<ReturnType<typeof getSession>>,
+  env: EnvLike,
+): Promise<ReplacementGuard | undefined> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const result = await tryAcquireReplacementReservation(sessionId, replacing, env);
+    if (result.retry !== true) {
+      const lease = result.lease;
+      return lease === undefined
+        ? undefined
+        : { release: () => releaseHumanLease(sessionId, lease.leaseId, env).then(() => undefined, () => undefined) };
+    }
+    if (result.staleRaw !== undefined) {
+      const recovered = await recoverReplacementLease(sessionId, refreshed, result.staleRaw, env);
+      if (!recovered) {
+        throw new Error(`Could not recover stale human lease while replacing viewer host for session ${sessionId}`);
+      }
+    }
+  }
+  throw new HumanLeaseContentionError(sessionId);
+}
+
+async function acquireReplacementReservationLocked(
+  sessionId: string,
+  replacing: NativeViewerHostIdentity,
+  env: EnvLike,
+): Promise<ReplacementGuard | undefined> {
+  const existing = await readHumanLease(sessionId, env);
+  if (existing !== undefined && !isHumanLeaseStale(existing)) {
+    if (leaseBlocksReplacement(existing, replacing)) {
+      throw new HumanLeaseHeldError(existing);
+    }
+    // Another live non-viewer (writable VNC) lease cannot be released or
+    // recovered while we hold `withSessionVncLock`, so it stays in place
+    // throughout shutdown and blocks the old host.
+    return undefined;
+  }
+  const record = await getSession(sessionId, env);
+  await recoverReplacementLease(sessionId, record, undefined, env);
+  const refreshed = await getSession(sessionId, env);
+  if (hasLiveWritableVnc(refreshed?.desktop)) {
+    return acquireVncControlReplacementGuard(sessionId, replacing, refreshed, env);
+  }
+  return acquireLeaseReplacementGuard(sessionId, replacing, refreshed, env);
+}
+
+/**
+ * Guard stopping a version-mismatched host so the old host cannot grant human
+ * control mid-shutdown (#371). If the old host already owns a live lease,
+ * refuse with `HumanLeaseHeldError`. If an unrelated live lease is held, it
+ * already blocks the old host so replacement may proceed safely.
+ */
+async function withReplacementReservationLocked<T>(
+  sessionId: string,
+  replacing: NativeViewerHostIdentity | undefined,
+  env: EnvLike,
+  action: () => Promise<T>,
+): Promise<T> {
+  if (replacing === undefined) return action();
+  const guard = await acquireReplacementReservationLocked(sessionId, replacing, env);
+  if (guard === undefined) return action();
+  try {
+    return await action();
+  } finally {
+    await guard.release();
+  }
+}
+
+async function clearStaleViewerFilesLocked(sessionId: string, env: EnvLike): Promise<void> {
+  await withViewerDir(sessionId, env, true, async (directory) => {
+    // A stale readiness file still identifies an unresponsive owned host.
+    if (await readViewerPrivateFile(directory, "host.json") !== undefined) {
+      await stopNativeViewerHostLocked(sessionId, env);
+      await directory.unlinkChild("host.json");
+    }
+    const socket = await directory.lstatChild("host.sock");
+    if (socket !== undefined) {
+      if (!socket.isSocket() || socket.uid !== process.getuid?.()) throw new Error("Unsafe stale viewer socket");
+      await directory.unlinkChild("host.sock");
+    }
+  });
+}
+
+async function prepareHostReplacementLocked(
+  sessionId: string, version: string, control: boolean, env: EnvLike,
+): Promise<{ reusable?: NativeViewerHostIdentity; replacing?: NativeViewerHostIdentity }> {
+  const previous = await findNativeViewerHost(sessionId, env);
+  if (control) {
+    await requireFreeLeaseLocked(sessionId, env);
+    // Hold the replacement guard through stopping any existing host so it cannot
+    // take control between the free-lease check and shutdown, then release it
+    // before spawning the new `--control` host (#371).
+    return { replacing: previous ?? await liveViewerHostLocked(sessionId, env) };
+  }
+  if (previous?.version === version) return { reusable: previous };
+  return { replacing: previous ?? await liveViewerHostLocked(sessionId, env) };
+}
+
 /** Start one detached host per session, using the caller's graphical environment. */
 export async function startNativeViewerHost(options: {
   sessionId: string; cliEntry: string; binary: string; version: string;
@@ -281,23 +517,13 @@ export async function startNativeViewerHost(options: {
   sessionViewerDir(options.sessionId, env);
   return withSessionVncLock(options.sessionId, env, async () => {
     await requireViewerDisplay(options.sessionId, env);
-    if (options.control === true) await requireFreeLeaseLocked(options.sessionId, env);
-    const previous = await findNativeViewerHost(options.sessionId, env);
-    if (options.control !== true) {
-      if (previous?.version === options.version) return previous;
-    }
-    await withViewerDir(options.sessionId, env, true, async (directory) => {
-      // A stale readiness file still identifies an unresponsive owned host.
-      if (await readViewerPrivateFile(directory, "host.json") !== undefined) {
-        await stopNativeViewerHostLocked(options.sessionId, env);
-        await directory.unlinkChild("host.json");
-      }
-      const socket = await directory.lstatChild("host.sock");
-      if (socket !== undefined) {
-        if (!socket.isSocket() || socket.uid !== process.getuid?.()) throw new Error("Unsafe stale viewer socket");
-        await directory.unlinkChild("host.sock");
-      }
-    });
+    const { reusable, replacing } = await prepareHostReplacementLocked(
+      options.sessionId, options.version, options.control === true, env,
+    );
+    if (reusable !== undefined) return reusable;
+    await withReplacementReservationLocked(options.sessionId, replacing, env, () =>
+      clearStaleViewerFilesLocked(options.sessionId, env),
+    );
     const daemon = await startDaemon(process.execPath, [options.cliEntry, "internal", "viewer-host",
       "--session", options.sessionId, "--binary", options.binary, "--viewer-version", options.version,
       ...(options.control === true ? ["--control"] : [])], {

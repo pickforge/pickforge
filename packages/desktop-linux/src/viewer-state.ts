@@ -193,6 +193,41 @@ export async function withViewerDir<T>(
   }
 }
 
+/**
+ * Read `viewer/host.json` using descriptor-bound checks, returning `undefined`
+ * when the session's `viewer/` directory or `host.json` is verified absent.
+ * Throws on symlinks, bad ownership/permissions, FIFOs, or unreadable entries (#371).
+ */
+export async function readViewerHostFileIfPresent(
+  sessionId: string,
+  registryEnv: EnvLike,
+): Promise<string | undefined> {
+  const viewer = sessionViewerDir(sessionId, registryEnv);
+  const registryRoot = await DirHandle.open(path.dirname(path.dirname(viewer)), {
+    followFinal: true,
+  });
+  let sessionDirectory: DirHandle | undefined;
+  let viewerDirectory: DirHandle | undefined;
+  try {
+    if (registryRoot.stat.uid !== process.getuid?.()) {
+      throw new Error("Wrong session directory owner");
+    }
+    sessionDirectory = await registryRoot.openChild(sessionId);
+    if (sessionDirectory.stat.uid !== process.getuid?.()) {
+      throw new Error("Wrong session data owner");
+    }
+    if ((await sessionDirectory.lstatChild("viewer")) === undefined) {
+      return undefined;
+    }
+    viewerDirectory = await privateChild(sessionDirectory, "viewer", false);
+    return await readViewerPrivateFile(viewerDirectory, "host.json");
+  } finally {
+    await viewerDirectory?.close();
+    await sessionDirectory?.close();
+    await registryRoot.close();
+  }
+}
+
 /** Reject special files before open; O_NOFOLLOW also closes the symlink race. */
 export async function readViewerPrivateFile(
   directoryHandle: DirHandle,

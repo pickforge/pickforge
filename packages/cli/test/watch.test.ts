@@ -34,6 +34,7 @@ import {
   stopPid,
 } from "@pickforge/lab-core";
 import { runWatch, watchDesktopSession } from "../src/commands/watch.js";
+import { nativeViewerVersion } from "../src/viewer/native.js";
 import { createViewerFakes, type ViewerFakes } from "./viewer-fakes.js";
 
 const BRIDGE_PORT = 47_123;
@@ -221,11 +222,26 @@ describe("watch command in process", () => {
     process.env.DISPLAY = ":45678";
     const id = await createDesktop(syntheticDisplay());
     startNativeViewerHost.mockRejectedValueOnce(new Error("startup timed out"));
-    findNativeViewerHost.mockResolvedValueOnce({ pid: 100, viewerPid: 300, launchId: LAUNCH_ID });
+    findNativeViewerHost.mockResolvedValueOnce({ pid: 100, viewerPid: 300, launchId: LAUNCH_ID, version: nativeViewerVersion });
     vi.spyOn(console, "error").mockImplementation(() => {});
     const result = await watchDesktopSession({ session: id, projectDir: root, waitForViewerExit: false });
     expect(result.data).toMatchObject({ viewer: "native", hostPid: 100 });
     expect(ensureViewerBridge).not.toHaveBeenCalled();
+  });
+
+  it("does not reuse a version-mismatched native host after startup failure (#371)", async () => {
+    await installVnc();
+    fakes.installViewer();
+    fakes.installBrowser("chromium");
+    fakes.setBrowser({ exitAfterMs: 20 });
+    process.env.DISPLAY = ":45678";
+    const id = await createDesktop(syntheticDisplay());
+    startNativeViewerHost.mockRejectedValueOnce(new Error("transient contention"));
+    findNativeViewerHost.mockResolvedValueOnce({ pid: 100, viewerPid: 300, launchId: LAUNCH_ID, version: "0.0.0" });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const result = await watchDesktopSession({ session: id, projectDir: root });
+    expect(result.data).toMatchObject({ browser: "chromium", opened: true });
+    expect(ensureViewerBridge).toHaveBeenCalledWith(id);
   });
 
   it("fails closed when desktop sessions are ambiguous", async () => {

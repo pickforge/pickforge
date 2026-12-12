@@ -2,7 +2,7 @@ import { holdHumanLease, defaultSpawnWatchdog, type SpawnWatchdogFn } from "./ta
 export type { SpawnWatchdogFn, TakeoverWatchdogHandle } from "./takeover-hold.js";
 import { randomBytes } from "node:crypto";
 import { enterPlainBrowser, restoreCdpBrowser } from "@pickforge/lab-browser";
-import { getSession, resolveDesktopCapableSession, type DesktopSessionInfo } from "@pickforge/lab-core";
+import { getSession, HumanLeaseHeldError, resolveDesktopCapableSession, type DesktopSessionInfo } from "@pickforge/lab-core";
 import {
   startNativeViewerHost,
   findNativeViewerHost,
@@ -305,9 +305,10 @@ async function tryNativeViewer(sessionId: string, binary: string, control = fals
     if (cliEntry === undefined) throw new Error("CLI entry point unavailable");
     return await startNativeViewerHost({ sessionId, cliEntry, binary, version: nativeViewerVersion, control });
   } catch (error) {
-    if (control) throw error;
+    if (control || error instanceof HumanLeaseHeldError) throw error;
     console.error(`Native viewer unavailable: ${error instanceof Error ? error.message : String(error)}`);
-    return findNativeViewerHost(sessionId);
+    const existing = await findNativeViewerHost(sessionId);
+    return existing?.version === nativeViewerVersion ? existing : undefined;
   }
 }
 

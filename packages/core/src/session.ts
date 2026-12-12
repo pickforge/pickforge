@@ -31,6 +31,8 @@ export interface DesktopSessionInfo {
   vncStartTimeTicks?: number;
   vncPort?: number;
   vncViewOnly?: boolean;
+  /** True when the session was created with persistent writable `--vnc-control`. */
+  vncControl?: boolean;
   viewerBridgePid?: number;
   viewerBridgeStartTimeTicks?: number;
   viewerBridgePort?: number;
