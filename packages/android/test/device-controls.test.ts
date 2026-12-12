@@ -68,6 +68,7 @@ interface FakeEmulatorState {
   rotateCount?: number;
   freezeState?: boolean;
   hideRotation?: boolean;
+  hideRotationAfterPosture?: boolean;
   hideDeviceStateAfterFold?: boolean;
   postureChangesRotationTo?: 0 | 90 | 180 | 270;
   dropReplyOn?: Partial<Record<"fold" | "unfold" | "posture" | "resize-display" | "rotate", boolean>>;
@@ -166,12 +167,18 @@ if (cmd[0] === "emu") {
     if (state.postureChangesRotationTo !== undefined && next === "HALF_OPENED") {
       state.rotation = state.postureChangesRotationTo;
     }
+    if (state.hideRotationAfterPosture && next === "HALF_OPENED") {
+      state.hideRotation = true;
+    }
     if (next === "CLOSED") {
       state.width = 1080;
       state.height = 2092;
     } else {
       state.width = 2208;
       state.height = 1840;
+      if (state.hideRotationAfterPosture && next === "OPENED") {
+        state.hideRotation = false;
+      }
     }
     save();
     process.stdout.write("OK\\n");
@@ -947,5 +954,31 @@ describe("android device-controls live fake-adb behavior (#355)", () => {
     expect(wrapRes.after.deviceState).toBe("HALF_OPENED");
     expect(wrapRes.after.rotation).toBe(0);
     expect(wrapRes.defaults).toEqual({ posture: "opened", rotation: 0 });
+
+    // If rotation becomes unreadable after posture, relative rotate must fail without issuing rotate
+    // and roll back both posture and pre-batch rotation.
+    const blindRotFake = makeFakeSdk({
+      profile: "foldable",
+      width: 2208,
+      height: 1840,
+      density: 420,
+      rotation: 0,
+      deviceState: "OPENED",
+      formDraft: "draft",
+      history: [],
+      postureChangesRotationTo: 270,
+      hideRotationAfterPosture: true,
+    });
+    await expect(
+      applyDeviceStateChange({
+        serial: "emulator-5554",
+        sdk: blindRotFake.sdk,
+        change: { posture: "half-opened", rotate: true },
+        settleTimeoutMs: 80,
+        pollIntervalMs: 10,
+      }),
+    ).rejects.toThrow(UnsupportedDeviceControlError);
+    expect(blindRotFake.readState().deviceState).toBe("OPENED");
+    expect(blindRotFake.readState().rotation).toBe(0);
   });
 });

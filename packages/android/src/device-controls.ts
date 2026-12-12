@@ -924,7 +924,17 @@ async function applyRelativeRotateStep(
   applied: DeviceStateDefaults,
   priorMutated: boolean,
 ): Promise<DeviceDisplayState> {
+  if (priorMutated && before.rotation !== null) {
+    applied.rotation = before.rotation;
+  }
   const current = priorMutated ? await getDeviceDisplayState(opts) : before;
+  if (current.rotation === null) {
+    throw new UnsupportedDeviceControlError(
+      "rotate",
+      opts.serial,
+      "current display rotation could not be read from dumpsys window displays before rotating",
+    );
+  }
   if (before.rotation !== null) applied.rotation = before.rotation;
   try {
     await runEmuControl(opts, "rotate", buildEmuRotateArgs(opts.serial));
