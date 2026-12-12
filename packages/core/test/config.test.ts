@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   loadConfig,
+  loadGlobalConfig,
   saveGlobalConfig,
   saveProjectConfig,
 } from "../src/config.js";
@@ -68,6 +69,16 @@ describe("loadConfig", () => {
     const config = await loadConfig(project, env);
     expect(config.custom).toEqual({ nested: { value: 42 } });
     expect(config.flag).toBe(true);
+  });
+});
+
+describe("loadGlobalConfig", () => {
+  it("reads only the global config layer and ignores project config (#370)", async () => {
+    await saveProjectConfig(project, { viewer: { mode: "auto" } });
+    expect((await loadGlobalConfig(env)).viewer?.mode).toBeUndefined();
+
+    await saveGlobalConfig({ viewer: { mode: "auto" } }, env);
+    expect((await loadGlobalConfig(env)).viewer?.mode).toBe("auto");
   });
 });
 

@@ -17,6 +17,7 @@ import {
   getSession,
   listSessions,
   loadConfig,
+  loadGlobalConfig,
   localSessionStatusEntry,
   parseSessionTitle,
   reapDeadRunningSessions,
@@ -164,8 +165,9 @@ async function sessionCreateSettings(opts: SessionCreateOptions): Promise<{ proj
     throw new Error("--profile requires --type browser");
   }
   const projectDir = resolveProjectDir(opts);
-  const config = await loadConfig(projectDir);
-  const viewerMode = config.viewer?.mode ?? "manual";
+  // Only the user-owned global config may enable automatic viewer launch (#370).
+  const globalConfig = await loadGlobalConfig();
+  const viewerMode = globalConfig.viewer?.mode ?? "manual";
   if (viewerMode !== "manual" && viewerMode !== "auto") {
     throw new Error(
       `Invalid viewer.mode "${String(viewerMode)}": expected "manual" or "auto"`,

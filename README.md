@@ -625,7 +625,7 @@ and the DevTools relay fail closed with a stable busy error.
 help with a message of at most 500 characters, without control, formatting or line separator characters.
 It expands the viewer, shows the message, and sends a desktop notification
 without taking focus. Never include secrets in the message.
-Only `viewer.mode: "auto"` lets MCP open a missing viewer, with a matching
+Only `viewer.mode: "auto"` in the global config lets MCP open a missing viewer, with a matching
 native binary and a graphical session. Otherwise the tool returns
 `viewer_not_open` and `pickforge-lab watch --session <id>` for the user.
 
@@ -991,7 +991,7 @@ Firefox cannot resize its window from the page. Closing a browser viewer leaves 
 The bridge exits after 10 minutes without a viewer or request.
 Its URL contains a capability token in the fragment and appears on the browser command line. Keep it private.
 
-Viewer launch defaults to manual. Set the global or project `.picklab/config.json` value to enable automatic launch:
+Viewer launch defaults to manual. Set `viewer.mode` in the global config (`~/.pickforge/lab/config.json` or `$PICKFORGE_HOME/config.json`) to enable automatic launch; a repository `.picklab/config.json` cannot turn on automatic launch:
 
 ```json
 { "viewer": { "mode": "auto" } }
@@ -1026,7 +1026,7 @@ Resources, addressable as `pickforge://` URIs:
 - `pickforge://runs/{runId}/report` — linked HTML viewer; its local path is `artifact_report.reportPath`. The larger share report is available by local path only, through `shareReportPath` and `shareReportBytes`.
 - `pickforge://sessions/{sessionId}/status` — session liveness
   The status includes a read-only viewer endpoint/readiness report when VNC is
-  present. MCP may open the native viewer only with `viewer.mode: "auto"`, a matching binary, and a graphical session.
+  present. MCP may open the native viewer only with global `viewer.mode: "auto"`, a matching binary, and a graphical session.
 
 Prompts: `test-flutter-desktop-visually`, `debug-android-apk`, `run-visual-regression-check`, `device_pass`, and `preview-flutter-component`.
 

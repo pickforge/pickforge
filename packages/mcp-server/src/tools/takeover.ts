@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { checkHumanLeaseBusy, getTakeoverStatus, loadConfig } from "@pickforge/lab-core";
+import { checkHumanLeaseBusy, getTakeoverStatus, loadGlobalConfig } from "@pickforge/lab-core";
 import {
   findNativeViewerHost, requestNativeViewerHost, followNativeViewerRequest, validTakeoverMessage,
   type NativeViewerHostIdentity, type ViewerRequestOutcome,
@@ -97,8 +97,8 @@ function registerWaitTool(server: McpServer, ctx: ServerContext): void {
 async function resolveViewer(ctx: ServerContext, id: string): Promise<NativeViewerHostIdentity | undefined> {
   const host = await findNativeViewerHost(id, ctx.env);
   if (host !== undefined) return host;
-  const config = await loadConfig(ctx.projectDir, ctx.env);
-  if (config.viewer?.mode !== "auto" || ctx.viewerLauncher === undefined || !await ctx.viewerLauncher.available(ctx.env)) return undefined;
+  const globalConfig = await loadGlobalConfig(ctx.env);
+  if (globalConfig.viewer?.mode !== "auto" || ctx.viewerLauncher === undefined || !await ctx.viewerLauncher.available(ctx.env)) return undefined;
   return ctx.viewerLauncher.launch(id, ctx.env);
 }
 

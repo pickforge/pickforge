@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { globalConfigPath } from "@pickforge/lab-core";
 import { cliSpawnTimeout } from "./spawn-timeout.js";
 import { holdTestPortLock } from "../../android/test/port-lock.js";
 import {
@@ -216,7 +217,25 @@ describe("pickforge-lab session (desktop)", () => {
         extra: { DISPLAY: ":0" },
       });
       const projectDir = makeProjectDir();
-      const configPath = path.join(projectDir, ".picklab", "config.json");
+      // A repository `.picklab/config.json` setting `viewer.mode: "auto"` must
+      // never turn on automatic viewer launch (#370).
+      const projectConfig = path.join(projectDir, ".picklab", "config.json");
+      fs.mkdirSync(path.dirname(projectConfig), { recursive: true });
+      fs.writeFileSync(projectConfig, JSON.stringify({ viewer: { mode: "auto" } }));
+      const projectAutoOnly = parseJson(
+        await runCli(
+          ["session", "create", "--type", "desktop", "--json"],
+          env,
+          projectDir,
+        ),
+      );
+      expect(projectAutoOnly.ok).toBe(true);
+      expect(projectAutoOnly.viewer).toBeUndefined();
+      expect(fs.existsSync(opens)).toBe(false);
+      await runCli(["session", "destroy", projectAutoOnly.sessions[0].id, "--json"], env, projectDir);
+
+      // Setting `viewer.mode: "auto"` in the user-owned global config enables auto launch.
+      const configPath = globalConfigPath(env);
       fs.mkdirSync(path.dirname(configPath), { recursive: true });
       fs.writeFileSync(configPath, JSON.stringify({ viewer: { mode: "auto" } }));
 

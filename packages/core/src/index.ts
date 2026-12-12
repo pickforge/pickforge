@@ -63,6 +63,7 @@ export {
   deepMerge,
   isEvidenceEnabled,
   loadConfig,
+  loadGlobalConfig,
   readConfigFile,
   resolvedDefaults,
   saveGlobalConfig,
