@@ -68,6 +68,8 @@ interface FakeEmulatorState {
   rotateCount?: number;
   freezeState?: boolean;
   hideRotation?: boolean;
+  hideDeviceStateAfterFold?: boolean;
+  postureChangesRotationTo?: 0 | 90 | 180 | 270;
   dropReplyOn?: Partial<Record<"fold" | "unfold" | "posture" | "resize-display" | "rotate", boolean>>;
 }
 
@@ -123,7 +125,7 @@ if (cmd[0] === "emu") {
     state.width = 1080;
     state.height = 2092;
     state.density = 420;
-    state.deviceState = "CLOSED";
+    state.deviceState = state.hideDeviceStateAfterFold ? null : "CLOSED";
     save();
     if (state.dropReplyOn && state.dropReplyOn.fold) {
       process.stderr.write("error: device offline\\n");
@@ -156,7 +158,14 @@ if (cmd[0] === "emu") {
       process.stdout.write("KO: invalid posture\\n");
       process.exit(0);
     }
-    state.deviceState = next;
+    if (state.hideDeviceStateAfterFold) {
+      state.deviceState = null;
+    } else {
+      state.deviceState = next;
+    }
+    if (state.postureChangesRotationTo !== undefined && next === "HALF_OPENED") {
+      state.rotation = state.postureChangesRotationTo;
+    }
     if (next === "CLOSED") {
       state.width = 1080;
       state.height = 2092;
@@ -837,5 +846,82 @@ describe("android device-controls live fake-adb behavior (#355)", () => {
     expect(await getAndroidSessionDeviceDefaults(rec.id, registryEnv)).toEqual({
       posture: "opened",
     });
+  });
+
+  it("requires observed posture during rollback/reset and restores side-effect rotation (#355 R3)", async () => {
+    // If cmd device_state disappears after fold reply drops, rollback must NOT claim restored.
+    const blindFake = makeFakeSdk({
+      profile: "foldable",
+      width: 2208,
+      height: 1840,
+      density: 420,
+      rotation: 0,
+      deviceState: "OPENED",
+      formDraft: "draft",
+      history: [],
+      dropReplyOn: { fold: true },
+      hideDeviceStateAfterFold: true,
+    });
+    const stateHome = makeTempDir("pickforge-devctrl-blind-");
+    const registryEnv = { PICKFORGE_HOME: stateHome };
+    const rec = await createSession(
+      {
+        type: "android",
+        projectDir: stateHome,
+        status: "running",
+        android: {
+          avdName: "pixel-fold",
+          serial: "emulator-5554",
+          consolePort: 5554,
+        },
+      },
+      registryEnv,
+    );
+    await expect(
+      mutateAndroidSessionDeviceState(
+        rec.id,
+        { fold: "folded" },
+        registryEnv,
+        { sdk: blindFake.sdk, settleTimeoutMs: 40, pollIntervalMs: 10 },
+      ),
+    ).rejects.toThrow(/rollback to prior device state also failed/);
+    expect(await getAndroidSessionDeviceDefaults(rec.id, registryEnv)).toEqual({
+      posture: "opened",
+    });
+    await expect(
+      resetDeviceState({
+        serial: "emulator-5554",
+        sdk: blindFake.sdk,
+        defaults: { posture: "opened" },
+        settleTimeoutMs: 40,
+        pollIntervalMs: 10,
+      }),
+    ).rejects.toThrow(/Timed out waiting for Android device state to settle/);
+
+    // Combined posture + rotation: posture changes rotation to 270, then first rotate gets KO.
+    // Rollback must restore BOTH posture (OPENED) and rotation (0).
+    const sideEffectFake = makeFakeSdk({
+      profile: "foldable",
+      width: 2208,
+      height: 1840,
+      density: 420,
+      rotation: 0,
+      deviceState: "OPENED",
+      formDraft: "draft",
+      history: [],
+      postureChangesRotationTo: 270,
+      failRotateOnStep: 1,
+    });
+    await expect(
+      applyDeviceStateChange({
+        serial: "emulator-5554",
+        sdk: sideEffectFake.sdk,
+        change: { posture: "half-opened", rotation: 90 },
+        settleTimeoutMs: 80,
+        pollIntervalMs: 10,
+      }),
+    ).rejects.toThrow(UnsupportedDeviceControlError);
+    expect(sideEffectFake.readState().deviceState).toBe("OPENED");
+    expect(sideEffectFake.readState().rotation).toBe(0);
   });
 });

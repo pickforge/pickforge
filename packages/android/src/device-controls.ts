@@ -659,18 +659,15 @@ function expectedPostureFor(change: DeviceStateChange): DevicePosture | undefine
 }
 
 function postureTargetSatisfied(
-  before: DeviceDisplayState,
   current: DeviceDisplayState,
   change: DeviceStateChange,
 ): boolean {
   const expected = expectedPostureFor(change);
   if (expected === undefined) return true;
-  if (current.deviceState !== null) {
-    return deviceStateToPosture(current.deviceState) === expected;
-  }
-  // If the guest does not expose `cmd device_state`, rely on the successful
-  // `adb emu` console acknowledgement rather than hanging forever.
-  return before.deviceState === null;
+  return (
+    current.deviceState !== null &&
+    deviceStateToPosture(current.deviceState) === expected
+  );
 }
 
 function rotationTargetSatisfied(
@@ -699,7 +696,7 @@ function allTargetsSatisfied(
     return false;
   }
   return (
-    postureTargetSatisfied(before, current, change) &&
+    postureTargetSatisfied(current, change) &&
     rotationTargetSatisfied(before, current, change)
   );
 }
@@ -928,16 +925,18 @@ async function applyRotationStep(
   applied: DeviceStateDefaults,
   timing: ApplyTiming,
 ): Promise<void> {
+  const priorMutated = hasDeviceStateDefaults(applied);
   if (change.rotation !== undefined) {
-    const current = hasDeviceStateDefaults(applied)
-      ? await getDeviceDisplayState(opts)
-      : before;
+    if (priorMutated && before.rotation !== null) {
+      applied.rotation = before.rotation;
+    }
+    const current = priorMutated ? await getDeviceDisplayState(opts) : before;
     await applyTargetRotation(opts, change.rotation, current.rotation, timing, {
       onBeforeFirstRotate: () => {
         if (before.rotation !== null) applied.rotation = before.rotation;
       },
       onFirstRotateRejected: () => {
-        delete applied.rotation;
+        if (!priorMutated) delete applied.rotation;
       },
     });
   } else if (change.rotate === true) {
@@ -945,7 +944,7 @@ async function applyRotationStep(
     try {
       await runEmuControl(opts, "rotate", buildEmuRotateArgs(opts.serial));
     } catch (error) {
-      if (error instanceof UnsupportedDeviceControlError) {
+      if (!priorMutated && error instanceof UnsupportedDeviceControlError) {
         delete applied.rotation;
       }
       throw error;
