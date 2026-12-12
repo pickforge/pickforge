@@ -35,11 +35,11 @@ When verifying UI layout, run the journey across three default cases unless scop
 2. Unfolded foldable (use android_device_state / pickforge-lab android device-state --fold unfolded or --display-preset unfolded on Android, or a wide touch viewport on browser).
 3. Stress phone (200% font scale, dark mode, and an RTL locale such as ar-EG).
 
-Android state recipes use plain adb commands and always reset even after a failure:
-- Font scale: adb -s <serial> shell settings put system font_scale 2.0 (live config change; relaunch if text metrics are cached; reset to saved baseline or 1.0).
-- Dark mode: adb -s <serial> shell cmd uimode night yes (live uiMode config change; reset to saved baseline or no).
-- RTL locale: adb -s <serial> shell cmd locale set-app-locales <pkg> --locales ar-EG on API 33+ (restarts/recreates the app; reset with --locales empty) or settings put global debug.force_rtl 1 with an app relaunch (reset to 0).
-- Fold/posture/display preset/rotation: use android_device_state and always call reset: true (--reset) on completion or failure.
+Android state recipes pin an explicit Pickforge session (--session <id>) whose serial matches adb/maestro, save baselines before mutating, and restore only changed settings even after a failure:
+- Font scale: adb -s <serial> shell settings put system font_scale 2.0 (live config change; relaunch if text metrics are cached; restore saved baseline).
+- Dark mode: adb -s <serial> shell cmd uimode night yes (live uiMode config change; restore saved baseline).
+- RTL locale: adb -s <serial> shell cmd locale set-app-locales <pkg> --locales ar-EG on API 33+ (restarts/recreates the app; restore saved app locales) or settings put global debug.force_rtl 1 with an app relaunch (restore saved value).
+- Fold/posture/display preset/rotation: use android_device_state / pickforge-lab android device-state --session <id> and always call reset: true (--reset) on completion or failure.
 - Replay an existing Maestro flow across states with maestro --device <serial> test <flow.yaml> inside a reset-on-failure wrapper. Note: Android CLI Journeys are agent-interpreted tests, not deterministic replay.
 
 Browser sessions:

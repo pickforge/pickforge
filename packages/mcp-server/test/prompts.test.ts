@@ -102,7 +102,7 @@ describe("prompts", () => {
     expect(text).toContain("resize_page");
     expect(text).toContain("never present a Lighthouse report as proof of the journey's interactive device state");
     expect(text).toContain("LANG alone does not guarantee RTL");
-    expect(text).toContain("always reset even after a failure");
+    expect(text).toContain("restore only changed settings even after a failure");
     await expect(lab.client.getPrompt({ name: "device_pass" })).rejects.toThrow();
   });
 

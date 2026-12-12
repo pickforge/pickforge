@@ -1,6 +1,6 @@
 # Adaptive Layout Recipes for the Device Pass
 
-A single default phone or desktop capture misses regressions that show up under large text, dark themes, right-to-left (RTL) scripts, unfolded foldables, narrow browser viewports, or high-DPI desktops. Extend any `device_pass` run with the three-case matrix below, reset every mutated setting even after a failure, and record both requested and observed device state on each capture (`#352`).
+A single default phone or desktop capture misses regressions that show up under large text, dark themes, right-to-left (RTL) scripts, unfolded foldables, narrow browser viewports, or high-DPI desktops. Extend any `device_pass` run with the three-case matrix below, reset every setting you changed even after a failure, and record both requested and observed device state on each capture (`#352`).
 
 ## Default adaptive matrix
 
@@ -9,7 +9,7 @@ Run the same scoped user journey across three default cases unless the change ex
 | Case | Target | Key settings |
 | --- | --- | --- |
 | 1. Phone | Portrait phone (Android emulator or mobile browser emulation) | Default font scale (`1.0`), light theme, default LTR locale |
-| 2. Unfolded foldable | Unfolded foldable / tablet width (`android_device_state --fold unfolded` or `--display-preset unfolded`; wide touch viewport on browser) | Inner wide screen; check two-pane continuity, rotation, and reflow |
+| 2. Unfolded foldable | Unfolded foldable / tablet width (`android_device_state --session <id> --fold unfolded` or `--display-preset unfolded`; wide touch viewport on browser) | Inner wide screen; check two-pane continuity, rotation, and reflow |
 | 3. Stress phone | Portrait phone | `200%` font scale (`2.0`), dark mode, RTL locale (for example `ar-EG`) |
 
 Always inspect the saved screenshots for clipped text, truncated buttons, horizontal overflow, overlapping elements, wrong reading order, and unreadable contrast.
@@ -18,13 +18,15 @@ Always inspect the saved screenshots for clipped text, truncated buttons, horizo
 
 ## Android emulator recipes (plain `adb` + `#355` device controls)
 
-Use Pickforge's `#355` controls (`android_device_state` MCP tool or `pickforge-lab android device-state`) for fold, posture, Resizable display preset, and rotation. Use plain `adb` commands for font scale, dark mode, and locale.
+Use Pickforge's `#355` controls (`android_device_state` MCP tool or `pickforge-lab android device-state --session <id>`) for fold, posture, Resizable display preset, and rotation. Use plain `adb` commands for font scale, dark mode, and locale.
+
+Always bind every command to an explicit Pickforge `--session` and verify that the session's serial matches `ANDROID_SERIAL` (if set) before changing anything, so multiple running Android sessions can never interfere with each other.
 
 ### What restarts the app
 
 | Setting | Command (`adb -s "$SERIAL" shell ...`) | Observe command | Restarts app? |
 | --- | --- | --- | --- |
-| Fold / posture / preset / rotation | `pickforge-lab android device-state --fold unfolded` (or `--display-preset unfolded`, `--rotation 90`) | `pickforge-lab android device-state --json` | Live via `adb emu` (configuration change; no process kill) |
+| Fold / posture / preset / rotation | `pickforge-lab android device-state --session "$SESSION" --fold unfolded` (or `--display-preset unfolded`, `--rotation 90`) | `pickforge-lab android device-state --session "$SESSION" --json` | Live via `adb emu` (configuration change; no process kill) |
 | Font scale (`200%`) | `settings put system font_scale 2.0` | `settings get system font_scale` | Live configuration change (`fontScale`); activities that do not handle `fontScale` are recreated. Force-stop and relaunch if the app caches text metrics at startup. |
 | Dark mode | `cmd uimode night yes` | `cmd uimode night` | Live configuration change (`uiMode`); recreates activities unless handled in-place. No full process restart required. |
 | Per-app RTL locale (API 33+) | `cmd locale set-app-locales "$PKG" --locales ar-EG` | `cmd locale get-app-locales "$PKG"` | **Yes** — recreates/restarts the target app's activities so resources and layout direction reload. |
@@ -32,53 +34,117 @@ Use Pickforge's `#355` controls (`android_device_state` MCP tool or `pickforge-l
 
 > **System-wide locale fallback (older or userdebug emulators):** `cmd locale set-app-locales` requires Android 13+ (API 33+) and app-declared locales (`android:localeConfig` or `AppCompatDelegate`). On older userdebug emulators where per-app locales are unavailable, `debug.force_rtl 1` previews RTL layout without changing strings; changing `persist.sys.locale` requires broadcasting `LOCALE_CHANGED` and restarting the app. Never assume RTL applied without checking the observed screenshot and UI tree.
 
-### Runnable Android recipe with reset on failure
+### Runnable Android recipe with baseline tracking and reset on failure
 
-Always read baselines before mutating and restore them in an `EXIT` trap so a failed check never leaves mutated state in the emulator or its Quick Boot snapshot:
+Read baselines before mutating, track which settings this run actually changed, restore only those settings in an `EXIT` trap, and report cleanup failures so a failed check never silently leaves mutated state in the emulator or its Quick Boot snapshot:
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
 
-SERIAL="${ANDROID_SERIAL:?set ANDROID_SERIAL to the Pickforge emulator serial}"
+SESSION="${PICKFORGE_SESSION:?set PICKFORGE_SESSION to the Pickforge Android session id}"
 PKG="${APP_PACKAGE:?set APP_PACKAGE, e.g. com.example.app}"
+
+STATE_JSON="$(pickforge-lab android device-state --session "$SESSION" --json)"
+SERIAL="$(printf '%s' "$STATE_JSON" | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")); if (!d.serial) process.exit(1); process.stdout.write(d.serial);')"
+if [[ -n "${ANDROID_SERIAL:-}" && "$ANDROID_SERIAL" != "$SERIAL" ]]; then
+  echo "error: ANDROID_SERIAL ($ANDROID_SERIAL) does not match session $SESSION ($SERIAL)" >&2
+  exit 1
+fi
+
+read_app_locales() {
+  local raw
+  raw="$(adb -s "$SERIAL" shell cmd locale get-app-locales "$PKG" 2>/dev/null | tr -d '\r')" || return 1
+  printf '%s' "$raw" | sed -n 's/.*\[\([^]]*\)\].*/\1/p' | tr -d ' '
+}
 
 ORIG_FONT_SCALE="$(adb -s "$SERIAL" shell settings get system font_scale | tr -d '\r')"
 ORIG_NIGHT="$(adb -s "$SERIAL" shell cmd uimode night | awk '{print $NF}' | tr -d '\r')"
 ORIG_FORCE_RTL="$(adb -s "$SERIAL" shell settings get global debug.force_rtl | tr -d '\r')"
+ORIG_APP_LOCALES="$(read_app_locales || true)"
+
+CHANGED_DEVICE_STATE=0
+CHANGED_FONT_SCALE=0
+CHANGED_NIGHT=0
+CHANGED_APP_LOCALES=0
+CHANGED_FORCE_RTL=0
 
 reset_android_state() {
+  local rc=$?
+  local cleanup_failed=0
   set +e
-  pickforge-lab android device-state --reset >/dev/null 2>&1 || true
-  adb -s "$SERIAL" shell settings put system font_scale "${ORIG_FONT_SCALE:-1.0}" >/dev/null 2>&1
-  case "${ORIG_NIGHT:-no}" in
-    yes|no|auto) adb -s "$SERIAL" shell cmd uimode night "$ORIG_NIGHT" >/dev/null 2>&1 ;;
-    *) adb -s "$SERIAL" shell cmd uimode night no >/dev/null 2>&1 ;;
-  esac
-  adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" --locales empty >/dev/null 2>&1 || true
-  if [[ -n "$ORIG_FORCE_RTL" && "$ORIG_FORCE_RTL" != "null" ]]; then
-    adb -s "$SERIAL" shell settings put global debug.force_rtl "$ORIG_FORCE_RTL" >/dev/null 2>&1
-  else
-    adb -s "$SERIAL" shell settings put global debug.force_rtl 0 >/dev/null 2>&1
+
+  if [[ "$CHANGED_DEVICE_STATE" -eq 1 ]]; then
+    if ! pickforge-lab android device-state --session "$SESSION" --reset >/dev/null; then
+      echo "cleanup error: failed to reset device-state for session $SESSION" >&2
+      cleanup_failed=1
+    fi
   fi
+  if [[ "$CHANGED_FONT_SCALE" -eq 1 ]]; then
+    local target_scale="${ORIG_FONT_SCALE:-1.0}"
+    [[ "$target_scale" == "null" || -z "$target_scale" ]] && target_scale="1.0"
+    if ! adb -s "$SERIAL" shell settings put system font_scale "$target_scale" >/dev/null; then
+      echo "cleanup error: failed to restore font_scale=$target_scale on $SERIAL" >&2
+      cleanup_failed=1
+    fi
+  fi
+  if [[ "$CHANGED_NIGHT" -eq 1 ]]; then
+    local target_night="no"
+    case "$ORIG_NIGHT" in
+      yes|no|auto) target_night="$ORIG_NIGHT" ;;
+    esac
+    if ! adb -s "$SERIAL" shell cmd uimode night "$target_night" >/dev/null; then
+      echo "cleanup error: failed to restore uimode night=$target_night on $SERIAL" >&2
+      cleanup_failed=1
+    fi
+  fi
+  if [[ "$CHANGED_APP_LOCALES" -eq 1 ]]; then
+    local target_locales="${ORIG_APP_LOCALES:-empty}"
+    [[ -z "$target_locales" ]] && target_locales="empty"
+    if ! adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" --locales "$target_locales" >/dev/null; then
+      echo "cleanup error: failed to restore app locales ($target_locales) for $PKG on $SERIAL" >&2
+      cleanup_failed=1
+    fi
+  fi
+  if [[ "$CHANGED_FORCE_RTL" -eq 1 ]]; then
+    local target_rtl="${ORIG_FORCE_RTL:-0}"
+    [[ "$target_rtl" == "null" || -z "$target_rtl" ]] && target_rtl="0"
+    if ! adb -s "$SERIAL" shell settings put global debug.force_rtl "$target_rtl" >/dev/null; then
+      echo "cleanup error: failed to restore debug.force_rtl=$target_rtl on $SERIAL" >&2
+      cleanup_failed=1
+    fi
+  fi
+
+  if [[ "$rc" -eq 0 && "$cleanup_failed" -ne 0 ]]; then
+    exit 1
+  fi
+  exit "$rc"
 }
 trap reset_android_state EXIT
 
 # Case 1: Phone baseline
-pickforge-lab android device-state --json
+pickforge-lab android device-state --session "$SESSION" --json
 # ... run journey, capture screenshot + UI tree + logcat ...
 
 # Case 2: Unfolded foldable (or --display-preset unfolded on a Resizable AVD)
-pickforge-lab android device-state --fold unfolded
-pickforge-lab android device-state --json
+CHANGED_DEVICE_STATE=1
+pickforge-lab android device-state --session "$SESSION" --fold unfolded
+pickforge-lab android device-state --session "$SESSION" --json
 # ... run journey, capture screenshot + UI tree + logcat ...
-pickforge-lab android device-state --reset
+pickforge-lab android device-state --session "$SESSION" --reset
+CHANGED_DEVICE_STATE=0
 
 # Case 3: Phone with 200% font, dark mode, and RTL locale
+CHANGED_FONT_SCALE=1
 adb -s "$SERIAL" shell settings put system font_scale 2.0
+CHANGED_NIGHT=1
 adb -s "$SERIAL" shell cmd uimode night yes
-adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" --locales ar-EG || \
+if adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" --locales ar-EG; then
+  CHANGED_APP_LOCALES=1
+else
+  CHANGED_FORCE_RTL=1
   adb -s "$SERIAL" shell settings put global debug.force_rtl 1
+fi
 adb -s "$SERIAL" shell am force-stop "$PKG"
 adb -s "$SERIAL" shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 >/dev/null
 
@@ -93,23 +159,90 @@ adb -s "$SERIAL" shell cmd locale get-app-locales "$PKG" || true
 
 ## Replaying a Maestro flow across the matrix
 
-When the repository already has a deterministic Maestro YAML flow (for example `flows/checkout.yaml`), replay that same flow in each matrix state against the Pickforge emulator serial, capturing screenshots and observed state after each case:
+When the repository already has a deterministic Maestro YAML flow (for example `flows/checkout.yaml`), resolve the emulator serial from the explicit Pickforge session, replay that same flow in each matrix state, and restore only settings modified by this run:
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
 
-SERIAL="${ANDROID_SERIAL:?set ANDROID_SERIAL to the Pickforge emulator serial}"
+SESSION="${PICKFORGE_SESSION:?set PICKFORGE_SESSION to the Pickforge Android session id}"
 PKG="${APP_PACKAGE:?set APP_PACKAGE}"
 FLOW="${MAESTRO_FLOW:-flows/checkout.yaml}"
 
+STATE_JSON="$(pickforge-lab android device-state --session "$SESSION" --json)"
+SERIAL="$(printf '%s' "$STATE_JSON" | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")); if (!d.serial) process.exit(1); process.stdout.write(d.serial);')"
+if [[ -n "${ANDROID_SERIAL:-}" && "$ANDROID_SERIAL" != "$SERIAL" ]]; then
+  echo "error: ANDROID_SERIAL ($ANDROID_SERIAL) does not match session $SESSION ($SERIAL)" >&2
+  exit 1
+fi
+
+read_app_locales() {
+  local raw
+  raw="$(adb -s "$SERIAL" shell cmd locale get-app-locales "$PKG" 2>/dev/null | tr -d '\r')" || return 1
+  printf '%s' "$raw" | sed -n 's/.*\[\([^]]*\)\].*/\1/p' | tr -d ' '
+}
+
+ORIG_FONT_SCALE="$(adb -s "$SERIAL" shell settings get system font_scale | tr -d '\r')"
+ORIG_NIGHT="$(adb -s "$SERIAL" shell cmd uimode night | awk '{print $NF}' | tr -d '\r')"
+ORIG_FORCE_RTL="$(adb -s "$SERIAL" shell settings get global debug.force_rtl | tr -d '\r')"
+ORIG_APP_LOCALES="$(read_app_locales || true)"
+
+CHANGED_DEVICE_STATE=0
+CHANGED_FONT_SCALE=0
+CHANGED_NIGHT=0
+CHANGED_APP_LOCALES=0
+CHANGED_FORCE_RTL=0
+
 reset_state() {
+  local rc=$?
+  local cleanup_failed=0
   set +e
-  pickforge-lab android device-state --reset >/dev/null 2>&1 || true
-  adb -s "$SERIAL" shell settings put system font_scale 1.0 >/dev/null 2>&1
-  adb -s "$SERIAL" shell cmd uimode night no >/dev/null 2>&1
-  adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" --locales empty >/dev/null 2>&1 || true
-  adb -s "$SERIAL" shell settings put global debug.force_rtl 0 >/dev/null 2>&1
+
+  if [[ "$CHANGED_DEVICE_STATE" -eq 1 ]]; then
+    pickforge-lab android device-state --session "$SESSION" --reset >/dev/null || {
+      echo "cleanup error: failed to reset device-state for session $SESSION" >&2
+      cleanup_failed=1
+    }
+  fi
+  if [[ "$CHANGED_FONT_SCALE" -eq 1 ]]; then
+    local target_scale="${ORIG_FONT_SCALE:-1.0}"
+    [[ "$target_scale" == "null" || -z "$target_scale" ]] && target_scale="1.0"
+    adb -s "$SERIAL" shell settings put system font_scale "$target_scale" >/dev/null || {
+      echo "cleanup error: failed to restore font_scale=$target_scale on $SERIAL" >&2
+      cleanup_failed=1
+    }
+  fi
+  if [[ "$CHANGED_NIGHT" -eq 1 ]]; then
+    local target_night="no"
+    case "$ORIG_NIGHT" in
+      yes|no|auto) target_night="$ORIG_NIGHT" ;;
+    esac
+    adb -s "$SERIAL" shell cmd uimode night "$target_night" >/dev/null || {
+      echo "cleanup error: failed to restore uimode night=$target_night on $SERIAL" >&2
+      cleanup_failed=1
+    }
+  fi
+  if [[ "$CHANGED_APP_LOCALES" -eq 1 ]]; then
+    local target_locales="${ORIG_APP_LOCALES:-empty}"
+    [[ -z "$target_locales" ]] && target_locales="empty"
+    adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" --locales "$target_locales" >/dev/null || {
+      echo "cleanup error: failed to restore app locales ($target_locales) for $PKG on $SERIAL" >&2
+      cleanup_failed=1
+    }
+  fi
+  if [[ "$CHANGED_FORCE_RTL" -eq 1 ]]; then
+    local target_rtl="${ORIG_FORCE_RTL:-0}"
+    [[ "$target_rtl" == "null" || -z "$target_rtl" ]] && target_rtl="0"
+    adb -s "$SERIAL" shell settings put global debug.force_rtl "$target_rtl" >/dev/null || {
+      echo "cleanup error: failed to restore debug.force_rtl=$target_rtl on $SERIAL" >&2
+      cleanup_failed=1
+    }
+  fi
+
+  if [[ "$rc" -eq 0 && "$cleanup_failed" -ne 0 ]]; then
+    exit 1
+  fi
+  exit "$rc"
 }
 trap reset_state EXIT
 
@@ -117,15 +250,23 @@ trap reset_state EXIT
 maestro --device "$SERIAL" test "$FLOW"
 
 # 2. Unfolded foldable
-pickforge-lab android device-state --fold unfolded
+CHANGED_DEVICE_STATE=1
+pickforge-lab android device-state --session "$SESSION" --fold unfolded
 maestro --device "$SERIAL" test "$FLOW"
-pickforge-lab android device-state --reset
+pickforge-lab android device-state --session "$SESSION" --reset
+CHANGED_DEVICE_STATE=0
 
 # 3. Stress phone (200% font, dark mode, RTL)
+CHANGED_FONT_SCALE=1
 adb -s "$SERIAL" shell settings put system font_scale 2.0
+CHANGED_NIGHT=1
 adb -s "$SERIAL" shell cmd uimode night yes
-adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" --locales ar-EG || \
+if adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" --locales ar-EG; then
+  CHANGED_APP_LOCALES=1
+else
+  CHANGED_FORCE_RTL=1
   adb -s "$SERIAL" shell settings put global debug.force_rtl 1
+fi
 adb -s "$SERIAL" shell am force-stop "$PKG"
 maestro --device "$SERIAL" test "$FLOW"
 ```
@@ -187,34 +328,77 @@ Inside an isolated Pickforge Linux desktop session (`session_create` with `type:
 
 ### Runnable desktop session recipe with reset on failure
 
+Always check the exit status of `pickforge-lab desktop env` before running `eval`, so a failed session lookup can never fall through and modify the host desktop's `xrdb` or `gsettings`. Keep the journey execution and screenshot capture inside the trap's lifetime before exiting:
+
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
 
 SESSION="${PICKFORGE_SESSION:?set PICKFORGE_SESSION to the desktop session id}"
 APP_CMD="${DESKTOP_APP_CMD:?set DESKTOP_APP_CMD, e.g. ./build/linux/x64/release/bundle/app}"
+APP_WINDOW="${DESKTOP_APP_WINDOW:?set DESKTOP_APP_WINDOW to the app window title fragment}"
 
-eval "$(pickforge-lab desktop env --session "$SESSION")"
+# Capture first so `set -e` aborts immediately if `desktop env` fails.
+ENV_SCRIPT="$(pickforge-lab desktop env --session "$SESSION")"
+if [[ -z "$ENV_SCRIPT" ]]; then
+  echo "error: empty environment from pickforge-lab desktop env --session $SESSION" >&2
+  exit 1
+fi
+eval "$ENV_SCRIPT"
+if [[ -z "${DISPLAY:-}" || -z "${XDG_CONFIG_HOME:-}" ]]; then
+  echo "error: isolated desktop DISPLAY/XDG_CONFIG_HOME not exported" >&2
+  exit 1
+fi
 
 ORIG_XRDB="$(xrdb -query 2>/dev/null || true)"
 ORIG_COLOR_SCHEME="$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null || true)"
+CHANGED_XRDB=0
+CHANGED_COLOR_SCHEME=0
+APP_PID=""
 
 reset_desktop_state() {
+  local rc=$?
+  local cleanup_failed=0
   set +e
-  if [[ -n "$ORIG_XRDB" ]]; then
-    printf '%s\n' "$ORIG_XRDB" | xrdb -load 2>/dev/null
-  else
-    xrdb -remove 2>/dev/null
+
+  if [[ -n "$APP_PID" ]]; then
+    kill "$APP_PID" 2>/dev/null || true
+    wait "$APP_PID" 2>/dev/null || true
   fi
-  if [[ -n "$ORIG_COLOR_SCHEME" ]]; then
-    gsettings set org.gnome.desktop.interface color-scheme "$ORIG_COLOR_SCHEME" 2>/dev/null
+  if [[ "$CHANGED_XRDB" -eq 1 ]]; then
+    if [[ -n "$ORIG_XRDB" ]]; then
+      printf '%s\n' "$ORIG_XRDB" | xrdb -load || {
+        echo "cleanup error: failed to restore xrdb on $DISPLAY" >&2
+        cleanup_failed=1
+      }
+    else
+      xrdb -remove || {
+        echo "cleanup error: failed to clear xrdb on $DISPLAY" >&2
+        cleanup_failed=1
+      }
+    fi
   fi
+  if [[ "$CHANGED_COLOR_SCHEME" -eq 1 && -n "$ORIG_COLOR_SCHEME" ]]; then
+    gsettings set org.gnome.desktop.interface color-scheme "$ORIG_COLOR_SCHEME" || {
+      echo "cleanup error: failed to restore color-scheme=$ORIG_COLOR_SCHEME" >&2
+      cleanup_failed=1
+    }
+  fi
+
+  if [[ "$rc" -eq 0 && "$cleanup_failed" -ne 0 ]]; then
+    exit 1
+  fi
+  exit "$rc"
 }
 trap reset_desktop_state EXIT
 
 # Stress launch: 2x scale, dark theme, RTL locale (requires launching a fresh app process)
-printf 'Xft.dpi: 192\n' | xrdb -merge 2>/dev/null || true
-gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' 2>/dev/null || true
+if printf 'Xft.dpi: 192\n' | xrdb -merge; then
+  CHANGED_XRDB=1
+fi
+if gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' 2>/dev/null; then
+  CHANGED_COLOR_SCHEME=1
+fi
 
 env \
   GDK_SCALE=2 \
@@ -226,9 +410,11 @@ env \
   LANGUAGE=ar \
   "$APP_CMD" &
 APP_PID=$!
-trap 'kill "$APP_PID" 2>/dev/null || true; reset_desktop_state' EXIT
 
-# Capture and inspect with desktop_screenshot; verify scale, dark theme, and RTL visually.
+# Wait for the window and capture inside the trap's lifetime before exiting.
+pickforge-lab desktop wait --session "$SESSION" --window "$APP_WINDOW"
+pickforge-lab desktop screenshot --session "$SESSION"
+# ... run the remaining journey steps and inspect every saved screenshot ...
 ```
 
 Prefer launching the app via `desktop_launch` with an explicit `env` map when driving through MCP, and always finish with `session_destroy` so the isolated `HOME` and Xvfb display are torn down cleanly.
