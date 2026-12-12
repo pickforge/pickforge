@@ -687,6 +687,11 @@ function scanPrimitiveEnd(text: string, start: number, escaped: boolean): number
   return i;
 }
 
+function findNextConsoleArgOrEnd(text: string, start: number): number {
+  const match = /\r?\nArg #\d+:/.exec(text.slice(start));
+  return match === null ? text.length : start + match.index;
+}
+
 function scanRawJsonValueEnd(
   text: string,
   start: number,
@@ -695,11 +700,13 @@ function scanRawJsonValueEnd(
   const ch = text[start];
   if (ch === '"') {
     const end = skipJsonString(text, start, budget);
-    return end < 0 ? text.length : end + 1;
+    if (budget.remaining < 0) return -1;
+    return end < 0 ? findControlCharOrEnd(text, start + 1, budget) : end + 1;
   }
   if (ch === "{" || ch === "[") {
     const end = findBalancedJsonEnd(text, start, budget);
-    return end < 0 ? text.length : end + 1;
+    if (budget.remaining < 0) return -1;
+    return end < 0 ? findNextConsoleArgOrEnd(text, start + 1) : end + 1;
   }
   return scanPrimitiveEnd(text, start, false);
 }
@@ -798,6 +805,7 @@ function skipEscapedJsonString(
 ): number {
   for (let i = start + openLen; i < text.length; i += 1) {
     if (--budget.remaining < 0) return -1;
+    if (text.charCodeAt(i) < 0x20) return i;
     const closed = escapedStringCloseAt(text, i, budget);
     if (closed !== undefined) return closed;
   }
@@ -827,6 +835,18 @@ function skipEscapedContainerString(
   return skipEscapedJsonString(text, pos, qLen, budget);
 }
 
+function stepEscapedContainerChar(
+  text: string,
+  pos: number,
+  stack: string[],
+  budget: ScanBudget,
+): number | undefined {
+  if (text.charCodeAt(pos) < 0x20 || text[pos] === '"') return pos;
+  const step = stepBalancedDelimiter(stack, text[pos]!);
+  if (step === "done") return pos + 1;
+  return step === "mismatch" ? findControlCharOrEnd(text, pos, budget) : undefined;
+}
+
 function scanEscapedContainerEnd(
   text: string,
   start: number,
@@ -841,10 +861,8 @@ function scanEscapedContainerEnd(
       i = skipped - 1;
       continue;
     }
-    if (text[i] === '"') return i;
-    const step = stepBalancedDelimiter(stack, text[i]!);
-    if (step === "done") return i + 1;
-    if (step === "mismatch") return text.length;
+    const done = stepEscapedContainerChar(text, i, stack, budget);
+    if (done !== undefined) return done;
   }
   return text.length;
 }
