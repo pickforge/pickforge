@@ -307,12 +307,25 @@ describe("app wait cleanup", () => {
     const scope = createContainmentScope({ id: "desk-stuck-supervisor", useCgroup: false });
     process.execPath = stuckNode;
     try {
+      for (const badTimeout of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 10_001]) {
+        await expect(
+          launchApp({
+            display: DISPLAY,
+            command,
+            logDir: path.join(root, "stuck-supervisor-logs"),
+            containment: scope,
+            supervisorSpawnTimeoutMs: badTimeout,
+          }),
+        ).rejects.toThrow(RangeError);
+      }
+      expect(fs.existsSync(`${stuckNode}.pid`)).toBe(false);
       await expect(
         launchApp({
           display: DISPLAY,
           command,
           logDir: path.join(root, "stuck-supervisor-logs"),
           containment: scope,
+          supervisorSpawnTimeoutMs: 400,
         }),
       ).rejects.toThrow(/containment supervisor did not start .*never-started/);
       expect(fs.existsSync(`${command}.ran`)).toBe(false);

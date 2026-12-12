@@ -210,25 +210,28 @@ describe.skipIf(!available)("native viewer host", () => {
     await expect(stopNativeViewerHost(sessionId, env)).rejects.toThrow("identity differs");
   }, 20_000);
 
-  it.each(["prune", "missing-record"])("recovers dead readiness after %s without blocking the next native launch", async (cleanup) => {
-    const previous = await start();
+  it("recovers dead readiness after prune and missing-record without blocking the next native launch", async () => {
+    const first = await start();
     await stopNativeViewerHost(sessionId, env);
-    expect(processIdentityMatches({ pid: previous.pid, startTicks: previous.startTicks })).toBe(false);
-    if (cleanup === "prune") {
-      await prepareViewerLaunch(sessionId, env);
-      expect(fs.existsSync(path.join(sessionViewerDir(sessionId, env), "host.json"))).toBe(false);
-      expect(fs.existsSync(previous.socket)).toBe(false);
-    } else {
-      // Reproduce readiness left after the browser fallback pruned the launch.
-      await withViewerDir(sessionId, env, false, (directory) => directory.unlinkChild("host.json"));
-      await removeViewerLaunch(sessionId, previous.launchId, env);
-      await withViewerDir(sessionId, env, false, (directory) => writeViewerPrivateFile(directory, "host.json", JSON.stringify(previous)));
-      await stopNativeViewerHost(sessionId, env);
-      expect(fs.existsSync(path.join(sessionViewerDir(sessionId, env), "host.json"))).toBe(false);
-      expect(fs.existsSync(previous.socket)).toBe(false);
-    }
-    const next = await start();
-    expect(next.launchId).not.toBe(previous.launchId);
+    expect(processIdentityMatches({ pid: first.pid, startTicks: first.startTicks })).toBe(false);
+    await prepareViewerLaunch(sessionId, env);
+    expect(fs.existsSync(path.join(sessionViewerDir(sessionId, env), "host.json"))).toBe(false);
+    expect(fs.existsSync(first.socket)).toBe(false);
+
+    // Reproduce readiness left after the browser fallback pruned the launch.
+    const second = await start();
+    expect(second.launchId).not.toBe(first.launchId);
+    await stopNativeViewerHost(sessionId, env);
+    expect(processIdentityMatches({ pid: second.pid, startTicks: second.startTicks })).toBe(false);
+    await withViewerDir(sessionId, env, false, (directory) => directory.unlinkChild("host.json"));
+    await removeViewerLaunch(sessionId, second.launchId, env);
+    await withViewerDir(sessionId, env, false, (directory) => writeViewerPrivateFile(directory, "host.json", JSON.stringify(second)));
+    await stopNativeViewerHost(sessionId, env);
+    expect(fs.existsSync(path.join(sessionViewerDir(sessionId, env), "host.json"))).toBe(false);
+    expect(fs.existsSync(second.socket)).toBe(false);
+
+    const third = await start();
+    expect(third.launchId).not.toBe(second.launchId);
   }, 20_000);
 
   it("waits for the session lock before removing dead readiness", async () => {

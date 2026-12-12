@@ -538,7 +538,9 @@ describe("android_start (fake sdk)", () => {
 
   it("starts and destroys an emulator session", async () => {
     const startDirs = makeLabDirs();
-    const { sdk, pidFile, avdHome } = makeFakeAndroidSdk(startDirs.root);
+    const { sdk, pidFile, avdHome } = makeFakeAndroidSdk(startDirs.root, {
+      bootAfterPolls: 2,
+    });
     const startLab = await connectLab({
       projectDir: startDirs.projectDir,
       env: {
@@ -548,14 +550,28 @@ describe("android_start (fake sdk)", () => {
         ANDROID_AVD_HOME: avdHome,
       },
     });
+    const progress: Array<{ progress: number; message?: string }> = [];
     try {
       const started = parseToolJson(
-        await startLab.client.callTool({
-          name: "android_start",
-          arguments: {},
-        }),
+        await startLab.client.callTool(
+          {
+            name: "android_start",
+            arguments: {},
+          },
+          {
+            timeout: 9_000,
+            resetTimeoutOnProgress: true,
+            onprogress: (notification) => {
+              progress.push(notification);
+            },
+          },
+        ),
       );
       expect(started.ok).toBe(true);
+      expect(progress.length).toBeGreaterThanOrEqual(1);
+      expect(
+        progress.some((entry) => /boot|emulator/i.test(entry.message ?? "")),
+      ).toBe(true);
       const session = started.sessions[0];
       expect(session.id).toMatch(/^andr-[0-9a-f]+$/);
       expect(session.avdName).toBe("pickforge-avd");
@@ -634,44 +650,4 @@ describe("android_start (fake sdk)", () => {
       removeLabDirs(startDirs);
     }
   }, 60_000);
-
-  it("emits progress notifications while the emulator boots", async () => {
-    const startDirs = makeLabDirs();
-    const { sdk, pidFile, avdHome } = makeFakeAndroidSdk(startDirs.root, {
-      bootAfterPolls: 2,
-    });
-    const startLab = await connectLab({
-      projectDir: startDirs.projectDir,
-      env: {
-        PICKFORGE_HOME: startDirs.home,
-        PATH: startDirs.binDir,
-        ANDROID_HOME: sdk,
-        ANDROID_AVD_HOME: avdHome,
-      },
-    });
-    const progress: Array<{ progress: number; message?: string }> = [];
-    try {
-      const started = parseToolJson(
-        await startLab.client.callTool(
-          { name: "android_start", arguments: {} },
-          {
-            timeout: 9_000,
-            resetTimeoutOnProgress: true,
-            onprogress: (notification) => {
-              progress.push(notification);
-            },
-          },
-        ),
-      );
-      expect(started.ok).toBe(true);
-      expect(progress.length).toBeGreaterThanOrEqual(1);
-      expect(
-        progress.some((entry) => /boot|emulator/i.test(entry.message ?? "")),
-      ).toBe(true);
-    } finally {
-      killFakeEmulator(pidFile);
-      await startLab.close();
-      removeLabDirs(startDirs);
-    }
-  }, 10_000);
 });

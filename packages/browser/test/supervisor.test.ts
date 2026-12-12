@@ -732,16 +732,13 @@ describe("browser supervisor plain handoff", { timeout: 20_000 }, () => {
     expect(bridge.child.exitCode).toBeNull();
   });
 
-  it("keeps the plain browser while the lease owner lives and the lease has not expired", async () => {
+  it("keeps the plain browser while the lease lives, then returns to CDP once lab-core calls it stale or gone", async () => {
     const bridge = await startHandoffBridge();
-    await requestCdpSupervisorMode(bridge.endpoint.socketPath, "plain");
     expect(isHumanLeaseStale(holdHumanLease(bridge, { expiresInMs: 10_000 }))).toBe(false);
+    expect(await requestCdpSupervisorMode(bridge.endpoint.socketPath, "plain")).toBe("plain");
     await delay(2_500);
     expect(await publishedMode(bridge)).toBe("plain");
-  });
 
-  it("returns to CDP by itself the moment lab-core calls the lease stale, or once it is gone", async () => {
-    const bridge = await startHandoffBridge();
     const startTicks = readProcessIdentity(process.pid)!.startTicks;
     const stale: Array<[string, LeaseOwner]> = [
       ["an expired lease", { expiresInMs: -1 }],

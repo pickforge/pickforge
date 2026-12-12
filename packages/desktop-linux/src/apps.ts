@@ -58,6 +58,8 @@ export interface LaunchAppOptions {
    * leave.
    */
   containment?: ContainmentScope;
+  /** @internal Override the supervisor-spawn wait bound in timeout tests. */
+  supervisorSpawnTimeoutMs?: number;
 }
 
 export interface AppHandle {
@@ -188,13 +190,24 @@ function hasAppExited(opts: LaunchAppOptions, leader: number): boolean {
  * within the bound is a failed launch, which the caller cleans up. Without a
  * supervisor the leader is the app itself and there is nothing to wait for.
  */
+function resolveSupervisorSpawnTimeoutMs(opts: LaunchAppOptions): number {
+  const timeoutMs = opts.supervisorSpawnTimeoutMs ?? SUPERVISOR_SPAWN_TIMEOUT_MS;
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > SUPERVISOR_SPAWN_TIMEOUT_MS) {
+    throw new RangeError(
+      `Invalid supervisorSpawnTimeoutMs: expected a finite number between 1 and ${SUPERVISOR_SPAWN_TIMEOUT_MS}`,
+    );
+  }
+  return timeoutMs;
+}
+
 async function waitForSupervisedSpawn(
   opts: LaunchAppOptions,
   leader: number,
   logPath: string,
 ): Promise<void> {
   if (opts.containment === undefined) return;
-  const deadline = Date.now() + SUPERVISOR_SPAWN_TIMEOUT_MS;
+  const timeoutMs = resolveSupervisorSpawnTimeoutMs(opts);
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (!isProcessGroupAlive(leader)) return;
     if (hasSupervisedMember(leader)) return;
@@ -202,12 +215,15 @@ async function waitForSupervisedSpawn(
   }
   throw new Error(
     `The containment supervisor did not start ${opts.command} on ${opts.display} ` +
-      `within ${SUPERVISOR_SPAWN_TIMEOUT_MS}ms. Log: ${logPath}`,
+      `within ${timeoutMs}ms. Log: ${logPath}`,
   );
 }
 
 async function startApp(opts: LaunchAppOptions): Promise<StartedApp> {
   parseDisplayNumber(opts.display);
+  if (opts.supervisorSpawnTimeoutMs !== undefined) {
+    resolveSupervisorSpawnTimeoutMs(opts);
+  }
   const target = resolveSpawnTarget(opts);
   const daemon = await startDaemon(target.command, target.args, {
     logDir: opts.logDir,

@@ -380,8 +380,10 @@ describe.skipIf(!ready)("real headed Chrome under Xvfb", () => {
   );
 
   it(
-    "starts from a deeply nested home without exceeding Chrome socket limits",
-    { timeout: TEST_TIMEOUT_MS },
+    "launches an isolated session from a deeply nested home, serves CDP only on its private socket, and scrubs secrets",
+    // Real Xvfb + real Chrome startup is timing-sensitive on a saturated host;
+    // retry absorbs transient display/startup nondeterminism.
+    { timeout: TEST_TIMEOUT_MS, retry: 2 },
     async () => {
       const longHome = path.join(
         tmp,
@@ -395,45 +397,12 @@ describe.skipIf(!ready)("real headed Chrome under Xvfb", () => {
         projectDir,
         registryEnv: longEnv,
         env: spawnEnv,
-      });
-      const layout = browserRuntimeLayout(session.logDir);
-      try {
-        const environ = fs.readFileSync(
-          `/proc/${session.browserPid}/environ`,
-          "utf8",
-        );
-        expect(environ.split("\0")).toContain(`TMPDIR=${layout.chromeTmpDir}`);
-        expect(fs.realpathSync(layout.chromeTmpDir)).toBe(layout.tmpDir);
-        // Chrome's process singleton directory (com.google.Chrome.* or
-        // org.chromium.Chromium.*) must land physically inside the session's
-        // own temp directory, not loose under /tmp.
-        expect(
-          fs.readdirSync(layout.tmpDir).filter((name) => /Chrom/i.test(name)),
-        ).not.toHaveLength(0);
-      } finally {
-        await destroyBrowserSession(session.id, longEnv).catch(() => {});
-      }
-      expect(fs.existsSync(layout.chromeTmpDir)).toBe(false);
-      expect(fs.existsSync(path.join(session.logDir, "chrome.log"))).toBe(true);
-      expect(fs.existsSync(path.join(session.logDir, "stopped.json"))).toBe(true);
-    },
-  );
-
-  it(
-    "launches an isolated session, serves CDP only on its private socket, and scrubs secrets",
-    // Real Xvfb + real Chrome startup is timing-sensitive on a saturated host;
-    // retry absorbs transient display/startup nondeterminism.
-    { timeout: TEST_TIMEOUT_MS, retry: 2 },
-    async () => {
-      const session = await createBrowserSession({
-        projectDir,
-        registryEnv,
-        env: spawnEnv,
         width: 1024,
         height: 768,
       });
+      const layout = browserRuntimeLayout(session.logDir);
       try {
-        const status = await getBrowserSessionStatus(session.id, registryEnv);
+        const status = await getBrowserSessionStatus(session.id, longEnv);
         expect(status.xvfbAlive).toBe(true);
         expect(status.displayAlive).toBe(true);
         expect(status.browserAlive).toBe(true);
@@ -442,7 +411,6 @@ describe.skipIf(!ready)("real headed Chrome under Xvfb", () => {
         // CDP answers only on the supervisor's 0600 socket in the 0700
         // session temp directory, and Chrome itself listens on no TCP port
         // that answers DevTools.
-        const layout = browserRuntimeLayout(session.logDir);
         expect(fs.statSync(layout.cdpSocketPath).mode & 0o777).toBe(0o600);
         expect(fs.statSync(layout.cdpEndpointFile).mode & 0o777).toBe(0o600);
         expect(fs.statSync(layout.tmpDir).mode & 0o777).toBe(0o700);
@@ -455,7 +423,7 @@ describe.skipIf(!ready)("real headed Chrome under Xvfb", () => {
 
         // The capability websocket URL must never be persisted.
         const raw = fs.readFileSync(
-          path.join(home, "sessions", `${session.id}.json`),
+          path.join(longHome, "sessions", `${session.id}.json`),
           "utf8",
         );
         expect(raw).not.toContain("/devtools/browser/");
@@ -463,11 +431,11 @@ describe.skipIf(!ready)("real headed Chrome under Xvfb", () => {
 
         // The browser build is captured once at startup so evidence runs can
         // record it without touching the network.
-        const record = await getSession(session.id, registryEnv);
+        const record = await getSession(session.id, longEnv);
         expect(record?.browser?.browserVersion).toMatch(/^[\w.]+\/[\d.]+$/);
 
         // The planted secret must not be in the browser's own environment,
-        // while the isolated display and HOME must be.
+        // while the isolated display, HOME, and Chrome TMPDIR alias must be.
         const environ = fs.readFileSync(
           `/proc/${session.browserPid}/environ`,
           "utf8",
@@ -476,18 +444,29 @@ describe.skipIf(!ready)("real headed Chrome under Xvfb", () => {
         expect(vars.some((v) => v.includes(SECRET))).toBe(false);
         expect(vars).toContain(`DISPLAY=${session.display}`);
         expect(vars).toContain(`HOME=${path.join(session.logDir, "home")}`);
+        expect(vars).toContain(`TMPDIR=${layout.chromeTmpDir}`);
+        expect(fs.realpathSync(layout.chromeTmpDir)).toBe(layout.tmpDir);
+        // Chrome's process singleton directory (com.google.Chrome.* or
+        // org.chromium.Chromium.*) must land physically inside the session's
+        // own temp directory, not loose under /tmp.
+        expect(
+          fs.readdirSync(layout.tmpDir).filter((name) => /Chrom/i.test(name)),
+        ).not.toHaveLength(0);
 
         expect(fs.existsSync(session.profileDir)).toBe(true);
       } finally {
-        await destroyBrowserSession(session.id, registryEnv).catch(() => {});
+        await destroyBrowserSession(session.id, longEnv).catch(() => {});
       }
 
-      // Destroy left nothing behind.
+      // Destroy left nothing behind, while retaining logs and stopped marker.
       expect(listProcessGroupMembers(session.browserPid)).toEqual([]);
       expect(isPidAlive(session.browserPid)).toBe(false);
       expect(isPidAlive(session.xvfbPid)).toBe(false);
       expect(fs.existsSync(session.profileDir)).toBe(false);
-      expect(await getSession(session.id, registryEnv)).toBeUndefined();
+      expect(fs.existsSync(layout.chromeTmpDir)).toBe(false);
+      expect(fs.existsSync(path.join(session.logDir, "chrome.log"))).toBe(true);
+      expect(fs.existsSync(path.join(session.logDir, "stopped.json"))).toBe(true);
+      expect(await getSession(session.id, longEnv)).toBeUndefined();
     },
   );
 
