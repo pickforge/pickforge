@@ -18,10 +18,12 @@ description: >-
    - Use `android` CLI and `./gradlew` for project inspection, builds, and unit
      or instrumentation tests.
 3. Drive the running APK through Pickforge Lab on an isolated emulator session:
-   - `pickforge-lab android install-apk <path/to/app.apk> --wait-ready`
-   - `pickforge-lab android launch-app <package.name> --wait-ready`
+   - `pickforge-lab android install-apk <path/to/app.apk> --wait-ready 60`
+   - `pickforge-lab android launch-app <package.name> --wait-ready 60`
    - `pickforge-lab android screenshot`, `pickforge-lab android ui-tree`,
-     `pickforge-lab android logcat`, `pickforge-lab android device-state`, and
+     `pickforge-lab android logcat`, `pickforge-lab android tap`,
+     `pickforge-lab android swipe`, `pickforge-lab android type`,
+     `pickforge-lab android back`, `pickforge-lab android home`, and
      `pickforge-lab android adb` for runtime observation and interaction.
    - Remember that Android CLI Journeys are agent-interpreted rather than
      deterministic replay; verify UI state directly from screenshots, compact UI

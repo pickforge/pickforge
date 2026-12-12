@@ -343,8 +343,21 @@ pub enum ProjectDetection {
     None,
 }
 
+fn open_regular_nonblocking(path: &Path) -> Option<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    metadata.is_file().then_some(file)
+}
+
 fn file_contains_android_plugin(path: &Path) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
+    let Some(file) = open_regular_nonblocking(path) else {
         return false;
     };
     let mut raw = Vec::new();
@@ -396,13 +409,18 @@ pub fn detect_android(project_dir: &Path) -> bool {
 
 fn root_frameworks(project_dir: &Path) -> Result<Vec<Framework>, FrameworkError> {
     let mut found = Vec::new();
+    let mut non_flutter_pubspec = false;
     match detect_flutter(project_dir) {
         Ok(()) => found.push(Framework::Flutter),
-        Err(FrameworkError::PubspecMissing | FrameworkError::NotFlutter) => {}
+        Err(FrameworkError::PubspecMissing) => {}
+        Err(FrameworkError::NotFlutter) => non_flutter_pubspec = true,
         Err(error) => return Err(error),
     }
     if detect_android(project_dir) {
         found.push(Framework::Android);
+    }
+    if found.is_empty() && non_flutter_pubspec {
+        return Err(FrameworkError::NotFlutter);
     }
     Ok(found)
 }

@@ -172,18 +172,15 @@ fn auto_framework_check(canonical: &Path) -> (Option<String>, Check, &'static [&
             );
             (None, check, &[])
         }
-        Ok(ProjectDetection::None) => {
-            let check = Check::new(
+        Ok(ProjectDetection::None) => (
+            Some("base".to_string()),
+            Check::new(
                 "project.framework",
-                CheckStatus::Fail,
-                "no Flutter or native Android project detected",
-            )
-            .with_detail(format!("{}: no supported framework marker", canonical.display()))
-            .with_remediation(
-                "run against a Flutter or native Android project, or pass --pack base for another APK/project",
-            );
-            (None, check, &FLUTTER_TOOLS)
-        }
+                CheckStatus::Pass,
+                "framework-neutral base pack selected (no Flutter or native Android markers detected)",
+            ),
+            &[],
+        ),
         Err(error) => (None, flutter_error_check(canonical, &error), &FLUTTER_TOOLS),
     }
 }

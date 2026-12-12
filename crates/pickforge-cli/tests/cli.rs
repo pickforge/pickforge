@@ -542,6 +542,17 @@ fn non_flutter_apk_and_react_native_projects_use_base_pack_and_record_evidence()
     assert_eq!(init_json["plan"]["pack"]["name"], "pickforge-base");
     assert_eq!(init_json["outcome"]["outcome"], "success");
 
+    // Doctor without --pack ALSO selects base automatically (matching init).
+    let auto_doc = pickforge(temp.path(), &["claude"])
+        .args(["doctor", "--json", "--project-dir"])
+        .arg(&rn_project)
+        .assert()
+        .success();
+    let auto_doc_json: serde_json::Value =
+        serde_json::from_slice(&auto_doc.get_output().stdout).unwrap();
+    assert_eq!(auto_doc_json["ready"], true);
+    assert_eq!(auto_doc_json["project"]["framework"], "base");
+
     // Doctor with --pack base succeeds when at least one harness is present.
     let doc = pickforge(temp.path(), &["claude"])
         .args(["doctor", "--pack", "base", "--json", "--project-dir"])
@@ -723,4 +734,30 @@ fn monorepo_and_hybrid_projects_require_explicit_pack_while_flutter_android_subd
         .as_str()
         .unwrap()
         .contains("multiple frameworks detected"));
+}
+
+#[cfg(unix)]
+#[test]
+fn android_detection_does_not_block_on_named_pipe_gradle_file() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::Duration;
+
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join("fifo-gradle");
+    std::fs::create_dir_all(dir.join("app")).unwrap();
+    std::fs::write(dir.join("settings.gradle"), "include ':app'\n").unwrap();
+    let fifo = dir.join("app/build.gradle");
+    let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed");
+
+    let out = pickforge(temp.path(), &[])
+        .args(["init", "--dry-run", "--json", "--project-dir"])
+        .arg(&dir)
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .success();
+    let json: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(json["plan"]["pack"]["name"], "pickforge-base");
 }
