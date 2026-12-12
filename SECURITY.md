@@ -230,15 +230,17 @@ than assumed:
   changed belongs to an unrelated process and is refused instead of killed; the
   same process whose token is momentarily unreadable (dying, mid-exec) is
   neither killed nor refused but decided on a later pass. A
-  recorded cgroup path is only used when it is a `pickforge-*` directory on
-  the cgroup v2 filesystem, so a tampered session record cannot aim
-  `cgroup.kill` at the lab's own cgroup or at any other directory.
+  recorded cgroup path is only used when it is named `pickforge-<scope id>` on
+  the cgroup v2 filesystem, matching the stored scope ID, so a tampered session
+  record cannot aim cgroup freeze or member cleanup at an unrelated directory
+  name or outside cgroup v2.
 - **The caller is never killed.** The process performing the cleanup and its
   ancestors are excluded from every signal. When `session destroy` runs from
   inside a contained shell (for example one started with `desktop exec xterm`),
   that chain is a member of the session cgroup; cleanup first moves it into the
   parent cgroup, confirms from `cgroup.procs` that it is no longer a member,
-  and only then writes `cgroup.kill`. If the chain cannot be moved out, cleanup
+  and only then freezes the cgroup (where supported) and sends SIGKILL to
+  proven member identities. If the chain cannot be moved out, cleanup
   refuses with a reason that says to run the command from outside the session,
   rather than terminating the caller.
 - **Confirmed cleanup.** `session destroy` reports success only once the scope

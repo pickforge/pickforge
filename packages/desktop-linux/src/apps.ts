@@ -347,7 +347,7 @@ export function noClientWindowsWarning(
     `No client windows are visible on ${display}. If the screenshot is black, ` +
     "the app may have escaped the lab and opened on your real desktop. " +
     `Start it with \`pickforge-lab desktop exec --session ${sessionId} -- <command>\` ` +
-    `or run \`eval "$(pickforge-lab desktop env --session ${sessionId})"\` before launching it.`
+    `or run \`recipe="$(pickforge-lab desktop env --session ${sessionId})" && eval "$recipe" && <command>\`.`
   );
 }
 

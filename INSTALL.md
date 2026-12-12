@@ -219,8 +219,7 @@ because libwayland falls back to `wayland-0` when `WAYLAND_DISPLAY` is unset:
 ```sh
 pickforge-lab desktop exec --session <id> -- flutter run -d linux
 # Or, when the current shell must be the parent:
-eval "$(pickforge-lab desktop env --session <id>)"
-flutter run -d linux
+recipe="$(pickforge-lab desktop env --session <id>)" && eval "$recipe" && flutter run -d linux
 ```
 
 `desktop exec` waits a bounded time for a client window. If none appears while
