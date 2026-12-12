@@ -639,6 +639,12 @@ describe("DevTools evidence recorder", () => {
       'Console says "payload: [] and {"otp":887766,"sessionId":554433}';
     const quotedPrefixEscapedJsonText =
       'ID: 9\n### Arguments\nArg #0: "payload: {\\"otp\\":776655,\\"sessionId\\":443322}"';
+    const proseQuoteBeforeArgText =
+      'Console said "a \\"b\\" before Arg #0: "payload: {\\"otp\\":665511,\\"sessionId\\":332211}"';
+    const unicodeEscapedQuoteText =
+      'Arg #0: "payload: {\\u0022otp\\u0022:554411,\\u0022sessionId\\u0022:221100}"';
+    const sharedQuoteBothRedactedText =
+      'Console said "a {\\"otp\\":119988} before Arg #0: "payload: {\\"otp\\":889911}"';
 
     await evidence.beforeForward(call(1, "get_console_message", { msgid: 3 }));
     await evidence.afterResponse(
@@ -671,17 +677,31 @@ describe("DevTools evidence recorder", () => {
     await evidence.afterResponse(
       response(7, { content: [{ type: "text", text: quotedPrefixEscapedJsonText }] }),
     );
+    await evidence.beforeForward(call(8, "get_console_message", { msgid: 10 }));
+    await evidence.afterResponse(
+      response(8, { content: [{ type: "text", text: proseQuoteBeforeArgText }] }),
+    );
+    await evidence.beforeForward(call(9, "get_console_message", { msgid: 11 }));
+    await evidence.afterResponse(
+      response(9, { content: [{ type: "text", text: unicodeEscapedQuoteText }] }),
+    );
+    await evidence.beforeForward(call(10, "get_console_message", { msgid: 12 }));
+    await evidence.afterResponse(
+      response(10, { content: [{ type: "text", text: sharedQuoteBothRedactedText }] }),
+    );
 
     const records = await actions();
     const [manifest] = await listRuns(projectDir);
     const runDir = path.join(projectDir, ".picklab", "runs", manifest!.runId);
     const detailed = records.filter((r) => r.tool === "chrome_devtools/get_console_message");
-    expect(detailed).toHaveLength(7);
+    expect(detailed).toHaveLength(10);
     const bodies = detailed.map((r) =>
       fs.readFileSync(path.join(runDir, r.textArtifacts![0]!.path!), "utf8"),
     );
     for (const leaked of [
-      "112233", "445566", "223344", "556677", "334455", "667788", "778899", "998877", "665544", "887766", "554433", "776655", "443322",
+      "112233", "445566", "223344", "556677", "334455", "667788", "778899",
+      "998877", "665544", "887766", "554433", "776655", "443322",
+      "665511", "332211", "554411", "221100", "119988", "889911",
     ]) {
       for (const body of bodies) {
         expect(body).not.toContain(leaked);

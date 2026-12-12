@@ -498,12 +498,47 @@ function redactRawJsonContainers(
   return cursor === 0 ? value : out + value.slice(cursor);
 }
 
+const ESCAPED_QUOTE_RE = /\\["u]/i;
+const AFTER_QUOTED_DELIM_RE = /^[\s,}\]);:]/;
+
+function tryRedactQuotedCandidate(
+  value: string,
+  start: number,
+  end: number,
+  depth: number,
+): string | undefined {
+  const slice = value.slice(start, end + 1);
+  if (!ESCAPED_QUOTE_RE.test(slice)) return undefined;
+  const replaced = tryRedactJsonSlice(slice, depth);
+  return replaced === undefined || replaced === slice ? undefined : replaced;
+}
+
+function isSharedOpeningQuote(nextChar: string | undefined): boolean {
+  return nextChar !== undefined && !AFTER_QUOTED_DELIM_RE.test(nextChar);
+}
+
+function appendQuotedReplacement(
+  value: string,
+  cursor: number,
+  start: number,
+  end: number,
+  replaced: string,
+): { chunk: string; nextCursor: number; nextIndex: number } {
+  const shared = isSharedOpeningQuote(value[end + 1]);
+  const text = shared ? replaced.slice(0, -1) : replaced;
+  return {
+    chunk: value.slice(cursor, start) + text,
+    nextCursor: shared ? end : end + 1,
+    nextIndex: shared ? end - 1 : end,
+  };
+}
+
 function redactQuotedJsonStrings(
   value: string,
   depth: number,
   budget: ScanBudget,
 ): string {
-  if (!value.includes('\\"')) return value;
+  if (!ESCAPED_QUOTE_RE.test(value)) return value;
   let out = "";
   let cursor = 0;
   for (let i = 0; i < value.length; i += 1) {
@@ -511,13 +546,12 @@ function redactQuotedJsonStrings(
     const end = skipJsonString(value, i, budget);
     if (budget.remaining < 0) return `${out}${value.slice(cursor, i)}[REDACTED]`;
     if (end < 0) continue;
-    const slice = value.slice(i, end + 1);
-    if (!slice.includes('\\"')) continue;
-    const replaced = tryRedactJsonSlice(slice, depth);
+    const replaced = tryRedactQuotedCandidate(value, i, end, depth);
     if (replaced === undefined) continue;
-    out += value.slice(cursor, i) + replaced;
-    cursor = end + 1;
-    i = end;
+    const step = appendQuotedReplacement(value, cursor, i, end, replaced);
+    out += step.chunk;
+    cursor = step.nextCursor;
+    i = step.nextIndex;
   }
   return cursor === 0 ? value : out + value.slice(cursor);
 }
