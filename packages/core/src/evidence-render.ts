@@ -95,8 +95,8 @@ export function renderEvidenceSessionIndex(
 <html lang="en"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pickforge session ${escapeHtml(sessionId)}</title></head>
-<body><h1>Pickforge session ${escapeHtml(sessionId)}</h1>
+<title>Pickforge Brontes session ${escapeHtml(sessionId)}</title></head>
+<body><h1>Pickforge Brontes session ${escapeHtml(sessionId)}</h1>
 <p>Recovery snapshot. Runs remain in place, ordered by run id. Orphaned means the owner was unavailable, not successful completion. Journals are unchanged.</p>
 <ul>${rows}</ul></body></html>\n`;
 }
@@ -154,7 +154,7 @@ export function renderRunReport(
   records: readonly EvidenceRecord[] = [],
 ): string[] {
   const lines = [
-    `# Pickforge run ${safeText(manifest.runId)}`,
+    `# Pickforge Brontes run ${safeText(manifest.runId)}`,
     "",
     `- Slug: ${safeText(manifest.slug)}`,
     `- Status: ${safeText(manifest.status)}`,
@@ -1095,7 +1095,7 @@ export function renderEvidenceHtml(
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${reportContentSecurityPolicy(script, share !== undefined)}">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pickforge run ${escapeHtml(manifest.runId)}</title>
+<title>Pickforge Brontes run ${escapeHtml(manifest.runId)}</title>
 <style>
 ${REPORT_STYLE}
 ${share === undefined ? "" : "body.js .no-js{display:none}\n"}${marked ? MARKER_STYLE + activeRules("markers") : ""}${lensRules()}${scenarioRules(outcomes.length < 2 ? 0 : outcomes.length)}
@@ -1104,7 +1104,7 @@ ${share === undefined ? "" : "body.js .no-js{display:none}\n"}${marked ? MARKER_
 <body>
 ${lensRadios()}${scenarioRadios(outcomes)}${marked ? `<input type="checkbox" class="marker-input" id="markers" checked>` : ""}
 <div class="shell">
-<header class="topbar">${REPORT_MARK_SVG}<span class="brand">PICKFORGE <span>/ EVIDENCE</span></span></header>
+<header class="topbar">${REPORT_MARK_SVG}<span class="brand">PICKFORGE BRONTES <span>/ EVIDENCE</span></span></header>
 <div class="cols">
 <nav class="sidebar" aria-label="Capture filters">
 <span class="eyebrow">Device</span>

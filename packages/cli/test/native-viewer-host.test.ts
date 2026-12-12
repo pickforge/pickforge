@@ -668,7 +668,7 @@ describe.skipIf(!available)("native host request socket", () => {
     expect(response.ok && response.requestId).toBeTruthy();
     await until(() => fs.existsSync(notification));
     expect(JSON.parse(fs.readFileSync(notification, "utf8"))).toEqual([
-      "--app-name=Pickforge", "--urgency=normal", "Pickforge needs your help", message.replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
+      "--app-name=Pickforge Brontes", "--urgency=normal", "Pickforge Brontes needs your help", message.replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
     ]);
     expect(fakes.calls()).toContainEqual(expect.objectContaining({ cmd: "attention", message }));
     expect(fakes.calls().filter((entry) => entry.tool === "hyprctl").every((entry) => !JSON.stringify(entry.args).includes("focuswindow"))).toBe(true);

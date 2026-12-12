@@ -1,12 +1,10 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/pickforge/pickforge/main/assets/brand/pickforge-lockup-horizontal.svg" alt="Pickforge" width="560">
+  <img src="https://raw.githubusercontent.com/pickforge/pickforge/main/assets/brand/pickforge-lockup-horizontal.svg" alt="Pickforge Brontes" width="100%">
 </p>
 
-# Pickforge
+# Pickforge Brontes
 
-A Playwright-style lab for Flutter Linux desktop and Android APKs. Pickforge connects coding agents to Flutter through a Rust integration CLI and generated Dart MCP configuration, with a Linux-only lab CLI and MCP server for Xvfb desktop sessions and Android emulators. macOS arm64 supports the Rust integration CLI only, not the lab; see the [support matrix](#support-matrix) for verified boundaries.
-
-Pickforge lets agents see, run, and test the app. PickArena measures the results.
+A Playwright-style lab for Linux desktops, Android emulators, browsers, and Flutter apps — part of **Pickforge Studio** (formerly named Pickforge; short name **Brontes**). Pickforge Brontes connects coding agents to Flutter through a Rust integration CLI and generated Dart MCP configuration, with a Linux-only lab CLI (`brontes-lab` / `pickforge-lab`) and MCP server (`brontes-mcp` / `pickforge-mcp`) for Xvfb desktop sessions, Chromium DevTools, and Android emulators. macOS arm64 supports the Rust integration CLI only, not the lab; see the [support matrix](#support-matrix) for verified boundaries.
 
 Local-first. Open source. Built for people who ship.
 
@@ -43,7 +41,8 @@ The Chrome DevTools relay requires Node.js `^20.19.0`, `^22.12.0`, or `>=23.0.0`
 ### Update
 
 ```sh
-pickforge-lab update
+brontes-lab update
+# or: pickforge update / pickforge-lab update
 ```
 
 This installs the latest published release: the npm package with the package
@@ -1085,6 +1084,6 @@ MIT — see [LICENSE](LICENSE).
 
 <p align="center">
   <a href="https://pickforge.dev">
-    <img src="https://raw.githubusercontent.com/pickforge/pickforge/main/assets/brand/pickforge-studio-footer.svg" alt="Pickforge Studio — local-first, open source, built for people who ship" width="560">
+    <img src="https://raw.githubusercontent.com/pickforge/pickforge/main/assets/brand/pickforge-studio-footer.svg" alt="Pickforge Studio" width="100%">
   </a>
 </p>
