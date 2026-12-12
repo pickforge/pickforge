@@ -96,6 +96,7 @@ describe.skipIf(!available)("native host source behavior", () => {
     const lock = withSessionVncLock(sessionId, process.env, async () => { acquired(); await released; });
     try {
       await held;
+      await updateSession(sessionId, { title: "closing" });
       const sentinels = (): number => fs.readdirSync(path.join(root, "sessions")).filter((name) => name.includes(".ensure-vnc.lock.")).length;
       await until(() => sentinels() === 2);
       await requestNativeViewerHost(host, { op: "shutdown" });

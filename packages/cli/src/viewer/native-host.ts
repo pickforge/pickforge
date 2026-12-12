@@ -4,7 +4,7 @@ import net from "node:net";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
-import { getSession, readProcessIdentity, processIdentityMatches, sanitizeSessionTitle, SESSION_TITLE_MAX_CHARS } from "@pickforge/lab-core";
+import { getSession, sessionDataDir, readProcessIdentity, processIdentityMatches, sanitizeSessionTitle, SESSION_TITLE_MAX_CHARS } from "@pickforge/lab-core";
 import {
   prepareViewerLaunch, writeViewerLaunchRecord, verifyOwnedDisplayTarget,
   withViewerDir, writeViewerPrivateFile, sessionViewerDir, withSessionVncLock, lstatViewerSocket, viewerSocketIdentity,
@@ -97,6 +97,10 @@ interface ShownSession {
   title: string;
 }
 
+const SESSION_WATCH_DEBOUNCE_MS = 30;
+const SESSION_FALLBACK_POLL_MS = 4_000;
+const SESSION_UNWATCHED_POLL_MS = 500;
+
 class NativeHost {
   private readonly control: NativeControl;
   private readonly requests: NativeRequests;
@@ -108,6 +112,8 @@ class NativeHost {
   private placedMode: NativeViewerMode = "thumbnail";
   private receivedReady = false;
   private timer?: NodeJS.Timeout;
+  private sessionWatchDebounce?: NodeJS.Timeout;
+  private sessionWatcher?: fs.FSWatcher;
   private readonly sessionMonitor = new AbortController();
   private server?: net.Server;
   private readonly sockets = new Set<net.Socket>();
@@ -456,16 +462,51 @@ class NativeHost {
 
   private monitorSession(): void {
     let polling = false;
-    this.timer = setInterval(() => {
-      if (polling || this.ended || this.stopped) return;
+    let pending = false;
+    const check = (): void => {
+      if (this.ended || this.stopped) return;
+      if (polling) { pending = true; return; }
       polling = true;
       const read = (): ReturnType<typeof getSession> => getSession(this.record.sessionId, this.env);
       void withSessionVncLock(this.record.sessionId, this.env, read, { signal: this.sessionMonitor.signal }).catch(read).then((current) => {
         if (!this.stopped && current?.status !== "running") { this.endSession(); return; }
         if (!this.stopped) this.syncTitle(current?.title);
-      }).catch(() => {}).finally(() => { polling = false; });
-    }, 500);
-    this.timer.unref();
+      }).catch(() => {}).finally(() => {
+        polling = false;
+        if (pending && !this.ended && !this.stopped) { pending = false; check(); }
+      });
+    };
+    const sessionFile = `${this.record.sessionId}.json`;
+    const schedule = (filename: string | Buffer | null): void => {
+      if (this.ended || this.stopped) return;
+      const name = filename === null ? null : String(filename);
+      if (name !== null && name !== sessionFile) return;
+      if (this.sessionWatchDebounce !== undefined) return;
+      this.sessionWatchDebounce = setTimeout(() => {
+        this.sessionWatchDebounce = undefined;
+        check();
+      }, SESSION_WATCH_DEBOUNCE_MS);
+      this.sessionWatchDebounce.unref();
+    };
+    const startPoll = (ms: number): void => {
+      if (this.timer !== undefined) clearInterval(this.timer);
+      if (this.ended || this.stopped) return;
+      this.timer = setInterval(check, ms);
+      this.timer.unref();
+    };
+    try {
+      const watchDir = path.dirname(sessionDataDir(this.record.sessionId, this.env));
+      this.sessionWatcher = fs.watch(watchDir, { persistent: false }, (_event, filename) => schedule(filename));
+      this.sessionWatcher.on("error", () => {
+        this.sessionWatcher?.close();
+        this.sessionWatcher = undefined;
+        startPoll(SESSION_UNWATCHED_POLL_MS);
+      });
+    } catch {
+      this.sessionWatcher = undefined;
+    }
+    startPoll(this.sessionWatcher === undefined ? SESSION_UNWATCHED_POLL_MS : SESSION_FALLBACK_POLL_MS);
+    check();
   }
 
   private stop(): Promise<void> {
@@ -473,6 +514,9 @@ class NativeHost {
       this.stopped = true;
       this.requests.beginClose();
       this.sessionMonitor.abort();
+      this.sessionWatcher?.close();
+      this.sessionWatcher = undefined;
+      if (this.sessionWatchDebounce !== undefined) clearTimeout(this.sessionWatchDebounce);
       if (this.timer !== undefined) clearInterval(this.timer);
       this.unwatchStack?.();
       if (this.hoverTimer !== undefined) clearTimeout(this.hoverTimer);

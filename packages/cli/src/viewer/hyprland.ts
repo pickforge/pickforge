@@ -1,6 +1,7 @@
+import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { runCommand, type EnvLike } from "@pickforge/lab-core";
+import { readPickforgeEnv, runCommand, type EnvLike } from "@pickforge/lab-core";
 import {
   findOnPath,
   type ViewerHyprlandLaunch,
@@ -8,6 +9,7 @@ import {
   type ViewerWindowSize,
 } from "@pickforge/lab-desktop-linux";
 import type { ViewerWindowMode } from "./contract.js";
+import { hyprlandSocketPath, tryHyprlandBatch, tryHyprlandIpc } from "./hyprland-ipc.js";
 
 /**
  * Hyprland adapter for the passive viewer window (pickforge/pickforge#207).
@@ -25,7 +27,10 @@ import type { ViewerWindowMode } from "./contract.js";
  */
 
 /** The compositor that owns the window, as the launcher found it. */
-export type HyprlandContext = Pick<ViewerHyprlandLaunch, "hyprctl" | "instance" | "xdgRuntimeDir" | "provider">;
+export type HyprlandContext = Pick<
+  ViewerHyprlandLaunch,
+  "hyprctl" | "instance" | "xdgRuntimeDir" | "provider" | "transport"
+>;
 
 export interface HyprlandClient {
   address: string;
@@ -95,8 +100,12 @@ export function luaInt(value: number): string {
   return String(value);
 }
 
-/** Run hyprctl against one instance, as an argv array without a shell. */
+/** Run one Hyprland request via direct Unix IPC socket, falling back to `hyprctl` argv. */
 export async function runHyprctl(ctx: HyprlandContext, args: string[]): Promise<string> {
+  if (ctx.transport !== "subprocess") {
+    const direct = await tryHyprlandIpc(ctx, args, HYPRCTL_TIMEOUT_MS, HYPRCTL_MAX_OUTPUT);
+    if (direct !== undefined) return direct;
+  }
   const result = await runCommand(ctx.hyprctl, ["--instance", ctx.instance, ...args], {
     env: { XDG_RUNTIME_DIR: ctx.xdgRuntimeDir, HYPRLAND_INSTANCE_SIGNATURE: ctx.instance },
     timeoutMs: HYPRCTL_TIMEOUT_MS,
@@ -149,6 +158,25 @@ async function configProvider(ctx: HyprlandContext): Promise<"lua" | "hyprlang" 
  * hyprctl is on PATH, and the instance uses the Lua or the hyprlang config
  * provider. Anything else gets an ordinary window.
  */
+function isScriptShim(binaryPath: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(binaryPath, "r");
+    const header = Buffer.allocUnsafe(2);
+    return fs.readSync(fd, header, 0, 2, 0) === 2 && header[0] === 0x23 && header[1] === 0x21;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors on read-only header probes.
+      }
+    }
+  }
+}
+
 export async function detectHyprland(env: EnvLike = process.env): Promise<HyprlandContext | undefined> {
   const instance = env.HYPRLAND_INSTANCE_SIGNATURE;
   const xdgRuntimeDir = env.XDG_RUNTIME_DIR;
@@ -156,7 +184,12 @@ export async function detectHyprland(env: EnvLike = process.env): Promise<Hyprla
   if (xdgRuntimeDir === undefined || !path.isAbsolute(xdgRuntimeDir)) return undefined;
   const hyprctl = findOnPath("hyprctl", env);
   if (hyprctl === null || !path.isAbsolute(hyprctl)) return undefined;
-  const ctx = { hyprctl, instance, xdgRuntimeDir };
+  const forceSubprocess =
+    readPickforgeEnv(env, "HYPRLAND_TRANSPORT") === "subprocess" ||
+    (fs.existsSync(hyprlandSocketPath({ instance, xdgRuntimeDir })) && isScriptShim(hyprctl));
+  const ctx: HyprlandContext = forceSubprocess
+    ? { hyprctl, instance, xdgRuntimeDir, transport: "subprocess" }
+    : { hyprctl, instance, xdgRuntimeDir };
   const provider = await configProvider(ctx);
   if (provider === undefined) return undefined;
   return provider === "hyprlang" ? { ...ctx, provider } : ctx;
@@ -441,6 +474,19 @@ export function buildPlacementDispatches(address: string, rect: Rect): Array<[st
  * disabled again, so a failed install leaves no enabled rule.
  */
 async function applyKeywords(ctx: HyprlandContext, ruleName: string, keywords: HyprlangKeyword[]): Promise<boolean> {
+  if (ctx.transport !== "subprocess") {
+    const batched = await tryHyprlandBatch(
+      ctx,
+      keywords.map(([key, value]) => `keyword ${key} ${value}`),
+      HYPRCTL_TIMEOUT_MS,
+      HYPRCTL_MAX_OUTPUT,
+    );
+    if (batched === true) return true;
+    if (batched === false) {
+      await hyprctlOk(ctx, ["keyword", ...buildRuleDisableKeyword(ruleName)]);
+      return false;
+    }
+  }
   for (const keyword of keywords) {
     if (!await hyprctlOk(ctx, ["keyword", ...keyword])) {
       await hyprctlOk(ctx, ["keyword", ...buildRuleDisableKeyword(ruleName)]);
