@@ -51,6 +51,7 @@ const EXPECTED_TOOLS = [
   "android_get_ui_tree",
   "android_logcat",
   "android_run_adb",
+  "android_device_state",
   "artifact_list",
   "artifact_report",
   "evidence_outcome",

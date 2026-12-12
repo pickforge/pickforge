@@ -1,10 +1,16 @@
 import path from "node:path";
 import {
+  applyDeviceStateChange,
   assertUiTreeMaxChars,
   back,
   clearLogcat,
   compactUiTree,
   DEFAULT_RAW_MAX_CHARS,
+  DEVICE_POSTURES,
+  DISPLAY_PRESETS,
+  FOLD_ACTIONS,
+  getDeviceDisplayState,
+  hasDeviceStateChange,
   getScreenDensity,
   getUiTree,
   home,
@@ -13,11 +19,21 @@ import {
   limitRawUiTree,
   logcat,
   maybeWaitForGuestReady,
+  mutateAndroidSessionDeviceState,
+  resetAndroidSessionDeviceState,
+  resetDeviceState,
+  ROTATION_DEGREES,
   runAdb,
   screenshot,
   swipe,
   tap,
   typeText,
+  type DeviceDisplayState,
+  type DevicePosture,
+  type DeviceStateChange,
+  type DisplayPreset,
+  type FoldAction,
+  type RotationDegrees,
 } from "@pickforge/lab-android";
 import { listSessions, redactSecrets } from "@pickforge/lab-core";
 import fs from "node:fs";
@@ -475,6 +491,132 @@ function writeAdbFailure(message: string, opts: AndroidTargetOptions): void {
     return;
   }
   console.error(`error: ${message}`);
+}
+
+export interface AndroidDeviceStateOptions extends AndroidTargetOptions {
+  fold?: string;
+  posture?: string;
+  displayPreset?: string;
+  rotation?: string;
+  rotate?: boolean;
+  reset?: boolean;
+}
+
+function parseChoice<T extends string>(
+  raw: string | undefined,
+  allowed: readonly T[],
+  flag: string,
+): T | undefined {
+  if (raw === undefined) return undefined;
+  if (!(allowed as readonly string[]).includes(raw)) {
+    throw new Error(
+      `Invalid ${flag} "${raw}": expected one of ${allowed.join(", ")}`,
+    );
+  }
+  return raw as T;
+}
+
+function parseRotationOption(raw: string | undefined): RotationDegrees | undefined {
+  if (raw === undefined) return undefined;
+  const parsed = parseIntArg(raw, "--rotation");
+  if (!(ROTATION_DEGREES as readonly number[]).includes(parsed)) {
+    throw new Error(
+      `Invalid --rotation "${raw}": expected one of ${ROTATION_DEGREES.join(", ")}`,
+    );
+  }
+  return parsed as RotationDegrees;
+}
+
+function describeDisplayState(serial: string, state: DeviceDisplayState): string {
+  const size =
+    state.width !== null && state.height !== null
+      ? `${state.width}x${state.height}`
+      : "unknown size";
+  const parts = [size];
+  if (state.density !== null) parts.push(`${state.density}dpi`);
+  if (state.rotation !== null) parts.push(`rotation=${state.rotation}`);
+  if (state.deviceState !== null) parts.push(`state=${state.deviceState}`);
+  if (state.displayPreset !== null) parts.push(`preset=${state.displayPreset}`);
+  return `${serial}: ${parts.join(" ")}`;
+}
+
+function buildCliDeviceStateChange(
+  opts: AndroidDeviceStateOptions,
+): DeviceStateChange | undefined {
+  const fold = parseChoice<FoldAction>(opts.fold, FOLD_ACTIONS, "--fold");
+  const posture = parseChoice<DevicePosture>(
+    opts.posture,
+    DEVICE_POSTURES,
+    "--posture",
+  );
+  const displayPreset = parseChoice<DisplayPreset>(
+    opts.displayPreset,
+    DISPLAY_PRESETS,
+    "--display-preset",
+  );
+  const rotation = parseRotationOption(opts.rotation);
+  const rotate = opts.rotate === true;
+  const change: DeviceStateChange = {
+    ...(fold === undefined ? {} : { fold }),
+    ...(posture === undefined ? {} : { posture }),
+    ...(displayPreset === undefined ? {} : { displayPreset }),
+    ...(rotation === undefined ? {} : { rotation }),
+    ...(rotate ? { rotate: true } : {}),
+  };
+  return hasDeviceStateChange(change) ? change : undefined;
+}
+
+export async function runAndroidDeviceState(
+  opts: AndroidDeviceStateOptions,
+): Promise<number> {
+  return runReported(opts, async () => {
+    const target = await resolveAndroidTarget(opts);
+    const change = buildCliDeviceStateChange(opts);
+    if (opts.reset === true && change !== undefined) {
+      throw new Error("Pass --reset alone, not combined with state mutations");
+    }
+    if (opts.reset === true) {
+      const result =
+        target.sessionId === undefined
+          ? await resetDeviceState({ serial: target.serial })
+          : await resetAndroidSessionDeviceState(target.sessionId);
+      return {
+        data: {
+          ...targetData(target),
+          reset: true,
+          restored: result.restored,
+          state: result.state,
+        },
+        lines: [
+          `reset device state (${result.restored.length > 0 ? result.restored.join(", ") : "already default"})`,
+          describeDisplayState(target.serial, result.state),
+        ],
+      };
+    }
+    if (change === undefined) {
+      const state = await getDeviceDisplayState({ serial: target.serial });
+      return {
+        data: { ...targetData(target), state },
+        lines: [describeDisplayState(target.serial, state)],
+      };
+    }
+    const applied =
+      target.sessionId === undefined
+        ? await applyDeviceStateChange({
+            serial: target.serial,
+            change,
+          })
+        : await mutateAndroidSessionDeviceState(target.sessionId, change);
+    return {
+      data: {
+        ...targetData(target),
+        before: applied.before,
+        state: applied.after,
+        defaults: applied.defaults,
+      },
+      lines: [describeDisplayState(target.serial, applied.after)],
+    };
+  });
 }
 
 export async function runAndroidAdb(

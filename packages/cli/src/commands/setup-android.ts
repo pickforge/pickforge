@@ -16,6 +16,7 @@ export interface SetupAndroidCliOptions {
   createAvd?: boolean;
   avdName?: string;
   systemImage?: string;
+  device?: string;
   yes?: boolean;
   dryRun?: boolean;
   json?: boolean;
@@ -113,6 +114,7 @@ export async function runSetupAndroid(
   const result = planCreateAvd({
     avdName: android.avdName,
     systemImage: opts.systemImage,
+    device: opts.device,
     sdkRoot: android.sdkRoot,
     avdmanagerPath: android.tools.avdmanager,
     installedImages: android.systemImages,

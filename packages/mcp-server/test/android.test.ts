@@ -899,4 +899,185 @@ describe("android_start (fake sdk)", () => {
       removeLabDirs(startDirs);
     }
   }, 60_000);
+
+  it("drives fold, posture, Resizable preset, error handling, and reset via android_device_state (#355)", async () => {
+    const devDirs = makeLabDirs();
+    const sdk = path.join(devDirs.root, "fake-sdk");
+    const platformTools = path.join(sdk, "platform-tools");
+    fs.mkdirSync(platformTools, { recursive: true });
+    const statePath = path.join(sdk, "state.json");
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        profile: "foldable",
+        width: 2208,
+        height: 1840,
+        density: 420,
+        rotation: 0,
+        deviceState: "OPENED",
+        draft: "checkout-note",
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(platformTools, "adb"),
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const statePath = ${JSON.stringify(statePath)};
+const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+const save = () => {
+  const tmp = statePath + "." + process.pid + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(state), "utf8");
+  fs.renameSync(tmp, statePath);
+};
+const args = process.argv.slice(2);
+const cmd = args[0] === "-s" ? args.slice(2) : args;
+if (cmd[0] === "emu") {
+  if (cmd[1] === "fold") {
+    if (state.profile !== "foldable") { console.log("KO: Failed to set posture"); process.exit(0); }
+    state.width = 1080; state.height = 2092; state.deviceState = "CLOSED"; save(); console.log("OK"); process.exit(0);
+  }
+  if (cmd[1] === "unfold") {
+    if (state.profile !== "foldable") { console.log("KO: Failed to set posture"); process.exit(0); }
+    state.width = 2208; state.height = 1840; state.deviceState = "OPENED"; save(); console.log("OK"); process.exit(0);
+  }
+  if (cmd[1] === "posture") {
+    if (state.profile !== "foldable") { console.log("KO: Failed to set posture"); process.exit(0); }
+    const names = { "1": "CLOSED", "2": "HALF_OPENED", "3": "OPENED", "4": "FLIPPED", "5": "TENT" };
+    state.deviceState = names[cmd[2]] || "OPENED";
+    state.width = state.deviceState === "CLOSED" ? 1080 : 2208;
+    state.height = state.deviceState === "CLOSED" ? 2092 : 1840;
+    save(); console.log("OK"); process.exit(0);
+  }
+  if (cmd[1] === "resize-display") {
+    if (state.profile !== "resizable") { console.log("KO: Failed to resize display"); process.exit(0); }
+    const presets = { "0": [1080, 2400, 420], "1": [2208, 1840, 420], "2": [1920, 1200, 320], "3": [1920, 1080, 320] };
+    [state.width, state.height, state.density] = presets[cmd[2]];
+    save(); console.log("OK"); process.exit(0);
+  }
+  if (cmd[1] === "rotate") {
+    state.rotation = [0, 90, 180, 270][([0, 90, 180, 270].indexOf(state.rotation) + 1) % 4];
+    save(); console.log("OK"); process.exit(0);
+  }
+}
+if (cmd[0] === "exec-out" && cmd[1] === "cat") {
+  const pane = state.width >= 1800 ? "two-pane" : "single-pane";
+  console.log('<hierarchy><node class="android.widget.TextView" text="' + pane + '" bounds="[0,0][200,100]"/><node class="android.widget.EditText" text="' + state.draft + '" bounds="[0,120][400,220]"/></hierarchy>');
+  process.exit(0);
+}
+if (cmd[0] === "shell") {
+  const joined = cmd.slice(1).join(" ");
+  if (joined === "wm size") { console.log("Physical size: " + state.width + "x" + state.height); process.exit(0); }
+  if (joined === "wm density") { console.log("Physical density: " + state.density); process.exit(0); }
+  if (joined === "dumpsys window displays") { console.log("mCurrentRotation=ROTATION_" + state.rotation); process.exit(0); }
+  if (joined === "cmd device_state state") {
+    if (state.deviceState === null) process.exit(1);
+    console.log("Committed state: 3:" + state.deviceState);
+    process.exit(0);
+  }
+  if (joined.startsWith("uiautomator dump")) { process.exit(0); }
+}
+process.exit(0);
+`,
+      { mode: 0o755 },
+    );
+
+    const devSessionId = writeAndroidSessionRecord(
+      devDirs.home,
+      devDirs.projectDir,
+    );
+    const devLab = await connectLab({
+      projectDir: devDirs.projectDir,
+      env: {
+        ...process.env,
+        HOME: devDirs.home,
+        PICKFORGE_HOME: devDirs.home,
+        ANDROID_HOME: sdk,
+        ANDROID_SDK_ROOT: sdk,
+        PATH: `${platformTools}:${process.env.PATH ?? ""}`,
+      },
+    });
+    try {
+      const folded = parseToolJson(
+        await devLab.client.callTool({
+          name: "android_device_state",
+          arguments: { session: devSessionId, fold: "folded" },
+        }),
+      );
+      expect(folded.ok).toBe(true);
+      expect(folded.state).toMatchObject({ width: 1080, height: 2092, deviceState: "CLOSED" });
+
+      // UI tree reflects single-pane folded layout while preserving form draft.
+      const foldedTreeRes = await devLab.client.callTool({
+        name: "android_get_ui_tree",
+        arguments: { session: devSessionId },
+      });
+      const foldedTree = (foldedTreeRes as { content: Array<{ text: string }> }).content[1]!.text;
+      expect(foldedTree).toContain("single-pane");
+      expect(foldedTree).toContain("checkout-note");
+
+      // Unsupported displayPreset on foldable fails explicitly as isError.
+      const unsupported = await devLab.client.callTool({
+        name: "android_device_state",
+        arguments: { session: devSessionId, displayPreset: "tablet" },
+      });
+      expect((unsupported as { isError?: boolean }).isError).toBe(true);
+      expect(parseToolJson(unsupported).errors[0]).toMatch(
+        /Unsupported Android device control "displayPreset"/i,
+      );
+
+      // Reset returns to recorded OPENED state without losing form draft.
+      const resetRes = parseToolJson(
+        await devLab.client.callTool({
+          name: "android_device_state",
+          arguments: { session: devSessionId, reset: true },
+        }),
+      );
+      expect(resetRes.ok).toBe(true);
+      expect(resetRes.reset).toBe(true);
+      expect(resetRes.state).toMatchObject({ width: 2208, height: 1840, deviceState: "OPENED" });
+
+      // Switch fake device to Resizable AVD and test displayPreset + reset.
+      fs.writeFileSync(
+        statePath,
+        JSON.stringify({
+          profile: "resizable",
+          width: 1080,
+          height: 2400,
+          density: 420,
+          rotation: 0,
+          deviceState: null,
+          draft: "checkout-note",
+        }),
+        "utf8",
+      );
+      const tablet = parseToolJson(
+        await devLab.client.callTool({
+          name: "android_device_state",
+          arguments: { session: devSessionId, displayPreset: "tablet" },
+        }),
+      );
+      expect(tablet.ok).toBe(true);
+      expect(tablet.state).toMatchObject({
+        width: 1920,
+        height: 1200,
+        density: 320,
+        displayPreset: "tablet",
+      });
+      const resetTablet = parseToolJson(
+        await devLab.client.callTool({
+          name: "android_device_state",
+          arguments: { session: devSessionId, reset: true },
+        }),
+      );
+      expect(resetTablet.state).toMatchObject({
+        width: 1080,
+        height: 2400,
+        displayPreset: "phone",
+      });
+    } finally {
+      await devLab.close();
+      removeLabDirs(devDirs);
+    }
+  }, 30_000);
 });

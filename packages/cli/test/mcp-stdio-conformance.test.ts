@@ -36,6 +36,7 @@ const LEGACY_PROTOCOL_REVISIONS = [
 
 const EXPECTED_TOOLS = [
   "android_back",
+  "android_device_state",
   "android_get_ui_tree",
   "android_home",
   "android_install_apk",

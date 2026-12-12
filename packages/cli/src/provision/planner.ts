@@ -163,6 +163,7 @@ export function chooseSystemImage(
 export interface AvdPlanInput {
   avdName: string;
   systemImage?: string;
+  device?: string;
   sdkRoot: string | null;
   avdmanagerPath: string | null;
   installedImages: readonly SystemImage[];
@@ -235,7 +236,11 @@ export function planCreateAvd(input: AvdPlanInput): PlanResult {
 
   let args: string[];
   try {
-    args = buildCreateAvdArgs({ name: input.avdName, systemImage });
+    args = buildCreateAvdArgs({
+      name: input.avdName,
+      systemImage,
+      ...(input.device === undefined ? {} : { device: input.device }),
+    });
   } catch (error) {
     return { ok: false, error: (error as Error).message };
   }
@@ -246,7 +251,10 @@ export function planCreateAvd(input: AvdPlanInput): PlanResult {
       steps: [
         {
           id: "create-avd",
-          title: `Create AVD ${input.avdName} (${systemImage})`,
+          title:
+            input.device === undefined
+              ? `Create AVD ${input.avdName} (${systemImage})`
+              : `Create AVD ${input.avdName} (${systemImage}, device ${input.device})`,
           kind: "command",
           privileged: false,
           command: {

@@ -125,6 +125,7 @@ function registerProvisioningCommands(program: Command): void {
     .option("--create-avd", "create the dedicated AVD")
     .option("--avd-name <name>", "AVD name")
     .option("--system-image <id>", 'system image id, e.g. "system-images;android-35;google_apis;x86_64"')
+    .option("--device <profile>", 'AVD hardware profile, e.g. "pixel_fold", "resizable", or "pixel_tablet"')
     .option("--yes", "do not prompt for confirmation")
     .option("--dry-run", "print the provisioning plan without executing it")
     .option("--json", "machine-readable output")
@@ -603,6 +604,49 @@ function registerAndroidDiagnosticCommands(android: Command): void {
         .option("--clear", "clear the log buffer instead of dumping it"),
     ),
   ).action(lazy(() => import("./commands/android.js").then((m) => m.runAndroidLogcat)));
+
+  withJson(
+    withAndroidTarget(
+      android
+        .command("device-state")
+        .description(
+          "Inspect or change emulator fold, posture, Resizable display preset, or rotation (or --reset)",
+        )
+        .addOption(
+          new Option("--fold <state>", "foldable hinge state").choices([
+            "folded",
+            "unfolded",
+          ]),
+        )
+        .addOption(
+          new Option("--posture <posture>", "foldable posture").choices([
+            "closed",
+            "half-opened",
+            "opened",
+            "flipped",
+            "tent",
+          ]),
+        )
+        .addOption(
+          new Option(
+            "--display-preset <preset>",
+            "Resizable AVD display preset",
+          ).choices(["phone", "unfolded", "tablet", "desktop"]),
+        )
+        .addOption(
+          new Option("--rotation <degrees>", "target rotation in degrees").choices([
+            "0",
+            "90",
+            "180",
+            "270",
+          ]),
+        )
+        .option("--rotate", "rotate the emulator screen by one 90-degree step")
+        .option("--reset", "restore recorded pre-mutation defaults (or upright/unfolded)"),
+    ),
+  ).action(
+    lazy(() => import("./commands/android.js").then((m) => m.runAndroidDeviceState)),
+  );
 
   withJson(
     withAndroidTarget(

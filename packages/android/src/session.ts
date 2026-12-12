@@ -27,6 +27,19 @@ import {
   type AndroidBackendSelection,
 } from "./backend.js";
 import { startFailureRecord, type EmulatorBootMode } from "./diagnostics.js";
+import {
+  applyDeviceStateChange,
+  DeviceStateMutationError,
+  hasDeviceStateDefaults,
+  isDeviceStateDefaults,
+  isEmulatorSerial,
+  mergeDefaultsRecords,
+  resetDeviceState,
+  type ApplyDeviceStateResult,
+  type DeviceStateChange,
+  type DeviceStateDefaults,
+  type ResetDeviceStateResult,
+} from "./device-controls.js";
 import { startEmulator, stopEmulator, waitForBoot } from "./emulator.js";
 import {
   GenymotionStartError,
@@ -39,6 +52,8 @@ import {
 export const ANDROID_START_FAILURE_META_KEY = "androidStartFailure";
 /** Session record `meta` key for the Genymotion device UUID that the player names. */
 export const GENYMOTION_UUID_META_KEY = "genymotionUuid";
+/** Session record `meta` key storing pre-mutation device defaults for teardown reset. */
+export const ANDROID_DEVICE_DEFAULTS_META_KEY = "androidDeviceDefaults";
 
 export interface CreateAndroidSessionOptions {
   projectDir: string;
@@ -445,6 +460,238 @@ function hasRecordedDevice(record: SessionRecord): boolean {
   );
 }
 
+/** Read any recorded pre-mutation device state defaults for an Android session. */
+export async function getAndroidSessionDeviceDefaults(
+  id: string,
+  registryEnv: EnvLike = process.env,
+): Promise<DeviceStateDefaults | undefined> {
+  const record = await getSession(id, registryEnv);
+  const raw = record?.meta?.[ANDROID_DEVICE_DEFAULTS_META_KEY];
+  return isDeviceStateDefaults(raw) && hasDeviceStateDefaults(raw) ? raw : undefined;
+}
+
+/**
+ * Persist original pre-mutation device defaults on the session record so both
+ * explicit reset and session teardown restore the AVD before quickboot save.
+ */
+export async function recordAndroidSessionDeviceDefaults(
+  id: string,
+  defaults: DeviceStateDefaults,
+  registryEnv: EnvLike = process.env,
+): Promise<DeviceStateDefaults | undefined> {
+  if (!hasDeviceStateDefaults(defaults)) return undefined;
+  const record = await getSession(id, registryEnv);
+  if (record === undefined) return undefined;
+  const raw = record.meta?.[ANDROID_DEVICE_DEFAULTS_META_KEY];
+  const existing = isDeviceStateDefaults(raw) ? raw : undefined;
+  const merged = mergeDefaultsRecords(existing, defaults);
+  await updateSession(
+    id,
+    { meta: { ...record.meta, [ANDROID_DEVICE_DEFAULTS_META_KEY]: merged } },
+    registryEnv,
+  );
+  return merged;
+}
+
+/** Clear recorded device defaults once the session has been explicitly reset. */
+export async function clearAndroidSessionDeviceDefaults(
+  id: string,
+  registryEnv: EnvLike = process.env,
+): Promise<void> {
+  const record = await getSession(id, registryEnv);
+  if (record === undefined || record.meta?.[ANDROID_DEVICE_DEFAULTS_META_KEY] === undefined) {
+    return;
+  }
+  const meta = { ...record.meta };
+  delete meta[ANDROID_DEVICE_DEFAULTS_META_KEY];
+  await updateSession(id, { meta }, registryEnv);
+}
+
+async function restoreSessionDefaultsMeta(
+  id: string,
+  previous: DeviceStateDefaults | undefined,
+  registryEnv: EnvLike,
+): Promise<void> {
+  const latest = await getSession(id, registryEnv);
+  if (latest === undefined) return;
+  const meta = { ...latest.meta };
+  if (previous === undefined) {
+    delete meta[ANDROID_DEVICE_DEFAULTS_META_KEY];
+  } else {
+    meta[ANDROID_DEVICE_DEFAULTS_META_KEY] = previous;
+  }
+  await updateSession(id, { meta }, registryEnv);
+}
+
+export interface SessionDeviceStateOptions extends AndroidSessionOpOptions {
+  settleTimeoutMs?: number;
+  pollIntervalMs?: number;
+  lockOptions?: SessionVncLockOptions;
+}
+
+/**
+ * Serialize a device-state mutation against concurrent mutations, resets, and
+ * session teardown, persisting pre-mutation defaults before the first `adb emu`
+ * write.
+ */
+export async function mutateAndroidSessionDeviceState(
+  id: string,
+  change: DeviceStateChange,
+  registryEnv: EnvLike = process.env,
+  opts: SessionDeviceStateOptions = {},
+): Promise<ApplyDeviceStateResult> {
+  return withSessionVncLock(
+    id,
+    registryEnv,
+    async () => {
+      const record = await getSession(id, registryEnv);
+      if (record === undefined) {
+        throw new Error(`Android session not found: ${id}`);
+      }
+      const serial = record.android?.serial;
+      if (serial === undefined) {
+        throw new Error(`Session ${id} has no device serial recorded`);
+      }
+      const raw = record.meta?.[ANDROID_DEVICE_DEFAULTS_META_KEY];
+      const existing =
+        isDeviceStateDefaults(raw) && hasDeviceStateDefaults(raw) ? raw : undefined;
+      let persisted = false;
+      try {
+        return await applyDeviceStateChange({
+          serial,
+          avdName: record.android?.avdName,
+          sdk: opts.sdk,
+          env: opts.env,
+          timeoutMs: opts.timeoutMs,
+          settleTimeoutMs: opts.settleTimeoutMs,
+          pollIntervalMs: opts.pollIntervalMs,
+          change,
+          onBeforeMutate: async (_before, defaults) => {
+            const merged = mergeDefaultsRecords(existing, defaults);
+            if (hasDeviceStateDefaults(merged)) {
+              await updateSession(
+                id,
+                { meta: { ...record.meta, [ANDROID_DEVICE_DEFAULTS_META_KEY]: merged } },
+                registryEnv,
+              );
+              persisted = true;
+            }
+          },
+        });
+      } catch (error) {
+        const rollbackFailed =
+          error instanceof DeviceStateMutationError && !error.rolledBack;
+        if (persisted && !rollbackFailed) {
+          await restoreSessionDefaultsMeta(id, existing, registryEnv).catch(() => {});
+        }
+        throw error;
+      }
+    },
+    opts.lockOptions,
+  );
+}
+
+/**
+ * Serialize a device-state reset against concurrent mutations and session
+ * teardown, clearing recorded defaults only after the reset settles.
+ */
+export async function resetAndroidSessionDeviceState(
+  id: string,
+  registryEnv: EnvLike = process.env,
+  opts: SessionDeviceStateOptions = {},
+): Promise<ResetDeviceStateResult> {
+  return withSessionVncLock(
+    id,
+    registryEnv,
+    async () => {
+      const record = await getSession(id, registryEnv);
+      if (record === undefined) {
+        throw new Error(`Android session not found: ${id}`);
+      }
+      const serial = record.android?.serial;
+      if (serial === undefined) {
+        throw new Error(`Session ${id} has no device serial recorded`);
+      }
+      const raw = record.meta?.[ANDROID_DEVICE_DEFAULTS_META_KEY];
+      const defaults =
+        isDeviceStateDefaults(raw) && hasDeviceStateDefaults(raw) ? raw : undefined;
+      const result = await resetDeviceState({
+        serial,
+        avdName: record.android?.avdName,
+        sdk: opts.sdk,
+        env: opts.env,
+        timeoutMs: opts.timeoutMs,
+        settleTimeoutMs: opts.settleTimeoutMs,
+        pollIntervalMs: opts.pollIntervalMs,
+        defaults,
+      });
+      await clearAndroidSessionDeviceDefaults(id, registryEnv);
+      return result;
+    },
+    opts.lockOptions,
+  );
+}
+
+function pendingResetTarget(record: SessionRecord):
+  | { serial: string; avdName?: string; readOnly: boolean; defaults: DeviceStateDefaults }
+  | undefined {
+  if (androidSessionBackend(record) !== "avd") return undefined;
+  const android = record.android;
+  const serial = android?.serial;
+  if (serial === undefined || !isEmulatorSerial(serial)) return undefined;
+  const raw = record.meta?.[ANDROID_DEVICE_DEFAULTS_META_KEY];
+  if (!isDeviceStateDefaults(raw) || !hasDeviceStateDefaults(raw)) return undefined;
+  // A dead emulator cannot save a quickboot snapshot, so skip reset.
+  if (android?.emulatorPid !== undefined && !isPidAlive(android.emulatorPid)) {
+    return undefined;
+  }
+  return {
+    serial,
+    avdName: android?.avdName,
+    readOnly: android?.readOnly === true,
+    defaults: raw,
+  };
+}
+
+async function resetBeforeStop(
+  record: SessionRecord,
+  registryEnv: EnvLike,
+  opts: AndroidSessionOpOptions,
+): Promise<void> {
+  const target = pendingResetTarget(record);
+  if (target === undefined) return;
+  try {
+    await resetDeviceState({
+      serial: target.serial,
+      avdName: target.avdName,
+      sdk: opts.sdk,
+      env: opts.env,
+      timeoutMs: opts.timeoutMs,
+      defaults: target.defaults,
+    });
+  } catch (error) {
+    // A read-only emulator never writes quickboot snapshots; do not block stop.
+    if (target.readOnly) return;
+    await updateSession(
+      record.id,
+      {
+        status: "error",
+        meta: {
+          ...record.meta,
+          [REAPER_CLEANUP_PENDING_META_KEY]: true,
+        },
+      },
+      registryEnv,
+    ).catch(() => {});
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Failed to reset device state of android session ${record.id} ` +
+        `before stop (preserving session to avoid saving mutated quickboot state): ${message}`,
+      { cause: error },
+    );
+  }
+}
+
 async function stopAndroidEmulator(
   record: SessionRecord,
   registryEnv: EnvLike,
@@ -453,6 +700,7 @@ async function stopAndroidEmulator(
   const id = record.id;
   const android = record.android;
   if (hasRecordedDevice(record)) {
+    await resetBeforeStop(record, registryEnv, opts);
     let stopped: boolean;
     let failure: Error | undefined;
     try {
