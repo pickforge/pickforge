@@ -2,6 +2,7 @@ import { desktopHomePolicy, getSession } from "./session.js";
 import { withJournalLock, claimBackoff, unlinkIfMatchesIn, CLAIM_TOTAL_DEADLINE_MS, EMPTY_CLAIM_GRACE_ATTEMPTS, MAX_CLAIM_ATTEMPTS } from "./journal-lock.js";
 export { withJournalLock } from "./journal-lock.js";
 import { isOutcomeRecord, sanitizeOutcome, validateOutcomeIn, validOutcomeFields, type EvidenceOutcomeRecord } from "./evidence-outcome.js";
+import { validTextArtifactList, type EvidenceTextArtifactRecord } from "./evidence-text.js";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -103,6 +104,8 @@ export interface EvidenceAction {
   inputState?: EvidenceInputState;
   /** Captures this action took, with phase and dimensions. */
   captures?: EvidenceCaptureLink[];
+  /** Captured or unavailable UI tree, log, or report artifacts (#388). */
+  textArtifacts?: EvidenceTextArtifactRecord[];
 }
 
 /** The single, deterministic marker appended when the evidence cap is reached. */
@@ -1939,6 +1942,7 @@ function validActionFields(record: Record<string, unknown>): boolean {
   // Ordinary reads keep unknown status strings so future producers do not break reports.
   if (typeof record.status !== "string") return false;
   if (record.artifacts !== undefined && !validStringList(record.artifacts)) return false;
+  if (record.textArtifacts !== undefined && !validTextArtifactList(record.textArtifacts)) return false;
   if (record.durationMs !== undefined && (typeof record.durationMs !== "number" || !Number.isFinite(record.durationMs))) return false;
   return [record.sessionId, record.error].every((field) => field === undefined || typeof field === "string");
 }

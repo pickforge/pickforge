@@ -25,7 +25,13 @@ import {
   tap,
   typeText,
 } from "@pickforge/lab-android";
-import { redactSecrets } from "@pickforge/lab-core";
+import {
+  redactSecrets,
+  saveTextEvidenceArtifact,
+  unavailableTextArtifact,
+  type EvidenceTextArtifactRecord,
+  type SavedTextEvidenceArtifact,
+} from "@pickforge/lab-core";
 import {
   captureRunArtifact,
   captureToTarget,
@@ -36,7 +42,10 @@ import {
   type ServerContext,
   type ToolReport,
 } from "../context.js";
-import { withMcpEvidence } from "../evidence.js";
+import {
+  withMcpEvidence,
+  type EvidenceOperationContext,
+} from "../evidence.js";
 import {
   createSessions,
   progressReporter,
@@ -513,20 +522,96 @@ function registerAndroidTool8(server: McpServer, ctx: ServerContext): void {
   );
 }
 
+function formatToolTextArtifact(
+  runId: string,
+  saved: SavedTextEvidenceArtifact,
+): Record<string, unknown> {
+  const { record, absolutePath } = saved;
+  if (record.status === "captured") {
+    return {
+      runId,
+      origin: record.origin,
+      kind: record.kind,
+      status: record.status,
+      path: absolutePath,
+      relativePath: record.path,
+      format: record.format,
+      bytes: record.bytes,
+    };
+  }
+  return {
+    runId,
+    origin: record.origin,
+    kind: record.kind,
+    status: record.status,
+    reason: record.reason,
+  };
+}
+
+async function captureAndroidTextArtifact(
+  evidence: EvidenceOperationContext,
+  origin: "android-ui-tree" | "android-logcat",
+  content: string,
+  opts: { format: "text" | "xml"; preserveXmlPasswordFlags?: boolean },
+): Promise<Record<string, unknown> | undefined> {
+  if (evidence.run === undefined) return undefined;
+  const saved = await saveTextEvidenceArtifact(evidence.run, {
+    actionId: evidence.actionId,
+    origin,
+    content,
+    format: opts.format,
+    preserveXmlPasswordFlags: opts.preserveXmlPasswordFlags,
+  });
+  evidence.record.textArtifacts.push(saved.record);
+  return formatToolTextArtifact(evidence.run.runId, saved);
+}
+
+function recordUnavailableAndroidArtifact(
+  evidence: EvidenceOperationContext,
+  origin: "android-ui-tree" | "android-logcat",
+  error: unknown,
+): void {
+  if (evidence.run === undefined) return;
+  const entry: EvidenceTextArtifactRecord = unavailableTextArtifact(
+    origin,
+    error instanceof Error ? error.message : String(error),
+  );
+  evidence.record.textArtifacts.push(entry);
+}
+
 async function readUiTree(
   target: AndroidTarget,
   ctx: ServerContext,
   args: { raw?: boolean; maxChars?: number; accessibility?: boolean },
+  evidence: EvidenceOperationContext,
 ): Promise<ToolReport> {
-  const xml = await getUiTree({ serial: target.serial, env: ctx.env });
+  let xml: string;
+  try {
+    xml = await getUiTree({ serial: target.serial, env: ctx.env });
+  } catch (error) {
+    recordUnavailableAndroidArtifact(evidence, "android-ui-tree", error);
+    throw error;
+  }
   const density = await getScreenDensity({ serial: target.serial, env: ctx.env });
   if (args.raw === true) {
     const limited = limitRawUiTree(
       redactSecrets(xml, { preserveXmlPasswordFlags: true }),
       args.maxChars,
     );
+    const evidenceArtifact = await captureAndroidTextArtifact(
+      evidence,
+      "android-ui-tree",
+      limited.xml,
+      { format: "xml", preserveXmlPasswordFlags: true },
+    );
     return {
-      data: { ...targetData(target), format: "raw", density, ...limited },
+      data: {
+        ...targetData(target),
+        format: "raw",
+        density,
+        ...limited,
+        ...(evidenceArtifact === undefined ? {} : { evidenceArtifact }),
+      },
     };
   }
   // Compact from the unredacted XML: redaction rewrites attributes such as
@@ -537,8 +622,20 @@ async function readUiTree(
     density,
     accessibility: args.accessibility ?? true,
   });
+  const evidenceArtifact = await captureAndroidTextArtifact(
+    evidence,
+    "android-ui-tree",
+    tree,
+    { format: "text" },
+  );
   return {
-    data: { ...targetData(target), format: "compact", density, ...compact },
+    data: {
+      ...targetData(target),
+      format: "compact",
+      density,
+      ...compact,
+      ...(evidenceArtifact === undefined ? {} : { evidenceArtifact }),
+    },
     extraContent: [{ type: "text", text: tree }],
   };
 }
@@ -591,7 +688,7 @@ function registerAndroidTool9(server: McpServer, ctx: ServerContext): void {
         return withMcpEvidence(
           ctx,
           { sessionId: target.sessionId, tool: "android_get_ui_tree" },
-          () => readUiTree(target, ctx, args),
+          (evidence) => readUiTree(target, ctx, args, evidence),
         );
       }),
   );
@@ -634,20 +731,37 @@ function registerAndroidTool10(server: McpServer, ctx: ServerContext): void {
             tool: "android_logcat",
             target: args.filter === undefined ? undefined : { name: args.filter },
           },
-          async () => {
+          async (evidence) => {
             if (args.clear === true) {
               await clearLogcat({ serial: target.serial, env: ctx.env });
               return { data: { ...targetData(target), cleared: true } };
             }
-            const output = redactSecrets(
-              await logcat({
+            let rawLogcat: string;
+            try {
+              rawLogcat = await logcat({
                 serial: target.serial,
                 lines: args.lines,
                 filter: args.filter,
                 env: ctx.env,
-              }),
+              });
+            } catch (error) {
+              recordUnavailableAndroidArtifact(evidence, "android-logcat", error);
+              throw error;
+            }
+            const output = redactSecrets(rawLogcat);
+            const evidenceArtifact = await captureAndroidTextArtifact(
+              evidence,
+              "android-logcat",
+              output,
+              { format: "text" },
             );
-            return { data: { ...targetData(target), output } };
+            return {
+              data: {
+                ...targetData(target),
+                output,
+                ...(evidenceArtifact === undefined ? {} : { evidenceArtifact }),
+              },
+            };
           },
         );
       }),

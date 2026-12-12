@@ -11,10 +11,12 @@ import {
   sanitizeActionTarget,
   sanitizeErrorText,
   sanitizeTypedValue,
+  unavailableTextArtifact,
   writeEvidenceReport,
   type EvidenceAction,
   type EvidenceCaptureLink,
   type EvidenceInputState,
+  type EvidenceTextArtifactRecord,
   type RunHandle,
   type SanitizedTypedValue,
 } from "@pickforge/lab-core";
@@ -26,6 +28,8 @@ export interface EvidenceRecordMeta {
   inputState?: EvidenceInputState;
   /** Capture paths may be absolute; only confirmed artifacts are linked. */
   captures: EvidenceCaptureLink[];
+  /** Captured or unavailable text artifacts (UI trees, logs, reports) (#388). */
+  textArtifacts: EvidenceTextArtifactRecord[];
   /** Focused window rect learned during the operation; only the sanitized target keeps it. */
   focus?: { x: number; y: number; width: number; height: number };
 }
@@ -153,6 +157,58 @@ function confirmedCaptures(
   });
 }
 
+function confirmedTextArtifacts(
+  textArtifacts: readonly EvidenceTextArtifactRecord[],
+  artifacts: readonly string[],
+): EvidenceTextArtifactRecord[] {
+  return textArtifacts.map((item) => {
+    if (item.status === "unavailable") return item;
+    if (item.path !== undefined && artifacts.includes(item.path)) return item;
+    return unavailableTextArtifact(
+      item.origin,
+      "Captured artifact could not be verified",
+      item.capturedAt,
+    );
+  });
+}
+
+async function removeWrittenTextArtifacts(
+  tool: string,
+  run: RunHandle,
+  textArtifacts: readonly EvidenceTextArtifactRecord[],
+): Promise<void> {
+  for (const item of textArtifacts) {
+    if (item.status !== "captured" || item.path === undefined) continue;
+    await run.removeArtifact("logs", path.basename(item.path)).catch((error) => {
+      reportEvidenceFailure(tool, error);
+    });
+  }
+}
+
+function downgradeEvidenceArtifactInResult<T extends ToolReport>(
+  result: T,
+  reason: string,
+): T {
+  const data = result.data;
+  if (data === undefined || !("evidenceArtifact" in data)) return result;
+  const existing = data.evidenceArtifact;
+  if (typeof existing !== "object" || existing === null) return result;
+  const rec = existing as Record<string, unknown>;
+  if (rec.status !== "captured") return result;
+  return {
+    ...result,
+    data: {
+      ...data,
+      evidenceArtifact: {
+        origin: rec.origin,
+        kind: rec.kind,
+        status: "unavailable",
+        reason: sanitizeErrorText(reason),
+      },
+    },
+  };
+}
+
 interface EvidenceAttempt {
   actionId: string;
   startedAt: Date;
@@ -191,7 +247,10 @@ async function startEvidenceAttempt<T>(
     tool: options.tool,
     target: sanitizedTarget(options.target, typedValue),
     typedValue,
-    record: options.input === true ? { inputState: "not-attempted", captures: [] } : { captures: [] },
+    record:
+      options.input === true
+        ? { inputState: "not-attempted", captures: [], textArtifacts: [] }
+        : { captures: [], textArtifacts: [] },
   };
 }
 
@@ -253,13 +312,21 @@ async function successAction<T extends ToolReport>(
     attempt,
     result.evidenceStatus ?? (errors.length === 0 ? "ok" : "error"),
   );
+  const optionPaths =
+    options.artifacts === undefined ? [] : options.artifacts(result, run);
+  const textPaths = attempt.record.textArtifacts.flatMap((item) =>
+    item.status === "captured" && item.path !== undefined ? [item.path] : [],
+  );
+  const candidatePaths = [...new Set([...optionPaths, ...textPaths])];
   const artifacts =
-    options.artifacts === undefined
+    candidatePaths.length === 0
       ? []
-      : await confinedArtifacts(run, options.artifacts(result, run));
+      : await confinedArtifacts(run, candidatePaths);
   if (artifacts.length > 0) action.artifacts = artifacts;
   const captures = confirmedCaptures(run, attempt.record.captures, artifacts);
   if (captures.length > 0) action.captures = captures;
+  const textArtifacts = confirmedTextArtifacts(attempt.record.textArtifacts, artifacts);
+  if (textArtifacts.length > 0) action.textArtifacts = textArtifacts;
   if (errors.length > 0) {
     action.error = sanitizeErrorText(errors.join("; "));
   }
@@ -277,6 +344,56 @@ async function recordBestEffort(
   }
 }
 
+function cappedTextArtifacts(
+  textArtifacts: readonly EvidenceTextArtifactRecord[],
+): EvidenceTextArtifactRecord[] {
+  return textArtifacts.map((item) =>
+    item.status === "unavailable"
+      ? item
+      : unavailableTextArtifact(
+          item.origin,
+          "Evidence run cap reached",
+          item.capturedAt,
+        ),
+  );
+}
+
+async function handleCappedSuccess<T extends ToolReport>(
+  attempt: EvidenceAttempt,
+  options: McpEvidenceOptions<T>,
+  result: T,
+  action: EvidenceAction,
+  run: RunHandle,
+): Promise<T> {
+  let next = result;
+  const hasText = attempt.record.textArtifacts.length > 0;
+  if (hasText) {
+    await removeWrittenTextArtifacts(options.tool, run, attempt.record.textArtifacts);
+    next = downgradeEvidenceArtifactInResult(next, "Evidence run cap reached");
+  }
+  if (options.onRecordingFailure !== undefined) {
+    const failed = options.onRecordingFailure(next, "capped");
+    // Capped means the caller record was dropped. The ordinary bounded
+    // metadata path can retain the input's partial effect, without artifacts.
+    await recordFailure(attempt, new Error(failed.errors?.join("; ")));
+    return failed;
+  }
+  if (hasText) {
+    const { artifacts: _a, captures: _c, ...base } = action;
+    const metadataAction: EvidenceAction = {
+      ...base,
+      textArtifacts: cappedTextArtifacts(attempt.record.textArtifacts),
+    };
+    await recordBestEffort(options.tool, async () => {
+      await appendAction(run, metadataAction);
+    });
+    if (options.refreshReportAfterRecord === true) {
+      await recordBestEffort(options.tool, () => refreshFinalizedReport(run));
+    }
+  }
+  return next;
+}
+
 async function recordSuccess<T extends ToolReport>(
   attempt: EvidenceAttempt,
   options: McpEvidenceOptions<T>,
@@ -291,19 +408,22 @@ async function recordSuccess<T extends ToolReport>(
       throw new Error("Requested evidence attachments could not be verified");
     }
     const appended = await appendAction(run, action);
-    if (appended.outcome === "capped" && options.onRecordingFailure !== undefined) {
-      const failed = options.onRecordingFailure(result, "capped");
-      // Capped means the caller record was dropped. The ordinary bounded
-      // metadata path can retain the input's partial effect, without artifacts.
-      await recordFailure(attempt, new Error(failed.errors?.join("; ")));
-      return failed;
+    if (appended.outcome === "capped") {
+      return await handleCappedSuccess(attempt, options, result, action, run);
     }
     // Both appended and truncated mean the caller record was written.
   } catch (error) {
     reportEvidenceFailure(options.tool, error);
+    const downgraded =
+      attempt.record.textArtifacts.length > 0
+        ? downgradeEvidenceArtifactInResult(
+            result,
+            "Evidence journal write could not be confirmed",
+          )
+        : result;
     // A thrown append can have an uncertain write result. Do not retry it or
     // create a duplicate record, and do not discard the operation's result.
-    return options.onRecordingFailure?.(result, "unconfirmed") ?? result;
+    return options.onRecordingFailure?.(downgraded, "unconfirmed") ?? downgraded;
   }
   if (options.refreshReportAfterRecord === true) {
     await recordBestEffort(options.tool, () => refreshFinalizedReport(run));
@@ -325,6 +445,18 @@ async function recordFailure(
     action.error = sanitizeErrorText(
       error instanceof Error ? error.message : String(error),
     );
+    if (attempt.record.textArtifacts.length > 0) {
+      await removeWrittenTextArtifacts(attempt.tool, run, attempt.record.textArtifacts);
+      action.textArtifacts = attempt.record.textArtifacts.map((item) =>
+        item.status === "unavailable"
+          ? item
+          : unavailableTextArtifact(
+              item.origin,
+              action.error ?? "Tool failed before recording artifact",
+              item.capturedAt,
+            ),
+      );
+    }
     await appendAction(run, action);
   });
 }

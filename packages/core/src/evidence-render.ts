@@ -148,6 +148,31 @@ function actionTitle(action: EvidenceAction): string {
   return `${safeText(action.source)} / ${safeText(action.tool)}`;
 }
 
+function markdownCodeSpan(value: unknown): string {
+  const text = safeText(value).replace(/[\r\n]+/g, " ");
+  let maxTicks = 0;
+  for (const match of text.matchAll(/`+/g)) {
+    if (match[0].length > maxTicks) maxTicks = match[0].length;
+  }
+  const fence = "`".repeat(maxTicks + 1);
+  const edgeTick = text.startsWith("`") || text.endsWith("`");
+  const edgeSpace = text.startsWith(" ") && text.endsWith(" ") && text.trim().length > 0;
+  return edgeTick || edgeSpace ? `${fence} ${text} ${fence}` : `${fence}${text}${fence}`;
+}
+
+function formatTextArtifactLines(
+  textArtifacts: EvidenceAction["textArtifacts"],
+): string[] {
+  if (textArtifacts === undefined || textArtifacts.length === 0) return [];
+  return textArtifacts.map((item) => {
+    const detail =
+      item.status === "captured"
+        ? `${safeText(item.path ?? "")} (${safeText(item.format ?? "text")}, ${item.bytes ?? 0} bytes)`
+        : `unavailable: ${markdownCodeSpan(item.reason ?? "unavailable")}`;
+    return `- ${safeText(item.kind)} (${safeText(item.origin)}): ${detail}`;
+  });
+}
+
 export function renderRunReport(
   manifest: RunManifest,
   dir: string,
@@ -224,6 +249,7 @@ export function renderRunReport(
         `- Artifacts: ${record.artifacts.map(safeText).join(", ")}`,
       );
     }
+    lines.push(...formatTextArtifactLines(record.textArtifacts));
     if (record.error !== undefined) {
       lines.push(`- Error: ${safeText(record.error)}`);
     }
@@ -940,6 +966,14 @@ function renderStep(
   }
   if (record.error !== undefined) {
     metadata.push(renderMetadata("Error", record.error));
+  }
+  const textSummaries = (record.textArtifacts ?? []).map((item) =>
+    item.status === "captured"
+      ? `${item.origin} (${item.kind}, ${item.format ?? "text"}): ${item.path ?? ""}`
+      : `${item.origin} (${item.kind}): unavailable — ${item.reason ?? "unavailable"}`,
+  );
+  if (textSummaries.length > 0) {
+    metadata.push(renderMetadata("Text artifacts", textSummaries.join("; ")));
   }
   const mine = captures.filter((capture) => capture.step === step);
   const shots =

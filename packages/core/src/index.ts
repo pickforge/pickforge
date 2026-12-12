@@ -162,6 +162,23 @@ export {
 } from "./evidence.js";
 
 export {
+  detectTextArtifactFormat,
+  MAX_TEXT_EVIDENCE_BYTES,
+  saveTextEvidenceArtifact,
+  TEXT_ARTIFACT_MEDIA_TYPE,
+  textArtifactKindForOrigin,
+  unavailableTextArtifact,
+  validTextArtifactList,
+  validTextArtifactRecord,
+  type EvidenceTextArtifactFormat,
+  type EvidenceTextArtifactKind,
+  type EvidenceTextArtifactOrigin,
+  type EvidenceTextArtifactRecord,
+  type SavedTextEvidenceArtifact,
+  type SaveTextEvidenceArtifactOptions,
+} from "./evidence-text.js";
+
+export {
   EVIDENCE_REPORT,
   EVIDENCE_SHARE_REPORT,
   MAX_SHARE_IMAGE_BYTES,
