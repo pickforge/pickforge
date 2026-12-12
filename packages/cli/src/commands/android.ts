@@ -1,11 +1,16 @@
 import path from "node:path";
 import {
+  assertUiTreeMaxChars,
   back,
   clearLogcat,
+  compactUiTree,
+  DEFAULT_RAW_MAX_CHARS,
+  getScreenDensity,
   getUiTree,
   home,
   installApk,
   launchApp,
+  limitRawUiTree,
   logcat,
   maybeWaitForGuestReady,
   runAdb,
@@ -248,26 +253,123 @@ export async function runAndroidHome(
 
 export interface AndroidUiTreeOptions extends AndroidTargetOptions {
   out?: string;
+  raw?: boolean;
+  maxChars?: string;
+}
+
+function formatUiTreeSavedLines(
+  outPath: string,
+  density: number | null,
+  truncated: boolean,
+): string[] {
+  const lines = [`ui tree saved to ${outPath}`];
+  if (density !== null) lines.push(`density: ${density} dpi`);
+  if (truncated) lines.push("truncated: true (raise --max-chars to see the rest)");
+  return lines;
+}
+
+function rawTruncationNotice(shown: number, total: number, maxChars: number): string {
+  return (
+    `[truncated: ${shown} of ${total} chars shown, maxChars ${maxChars}. ` +
+    "Raise --max-chars to see the rest.]"
+  );
+}
+
+async function writeUiTreeFile(out: string, content: string): Promise<string> {
+  const outPath = path.resolve(out);
+  await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
+  await fs.promises.writeFile(outPath, `${content}\n`, "utf8");
+  return outPath;
+}
+
+async function reportRawUiTree(
+  target: AndroidTarget,
+  xml: string,
+  density: number | null,
+  maxChars: number | undefined,
+  opts: AndroidUiTreeOptions,
+): Promise<{ data: Record<string, unknown>; lines: string[] }> {
+  const limited = limitRawUiTree(
+    redactSecrets(xml, { preserveXmlPasswordFlags: true }),
+    maxChars,
+  );
+  const meta = {
+    ...targetData(target),
+    format: "raw" as const,
+    density,
+    truncated: limited.truncated,
+    totalChars: limited.totalChars,
+  };
+  if (opts.out !== undefined) {
+    const outPath = await writeUiTreeFile(opts.out, limited.xml);
+    return {
+      data: { ...meta, path: outPath },
+      lines: formatUiTreeSavedLines(outPath, density, limited.truncated),
+    };
+  }
+  if (opts.json !== true) {
+    if (density !== null) progressToStderr(`density: ${density} dpi`);
+    if (limited.truncated) {
+      progressToStderr(
+        rawTruncationNotice(
+          limited.xml.length,
+          limited.totalChars,
+          maxChars ?? DEFAULT_RAW_MAX_CHARS,
+        ),
+      );
+    }
+  }
+  return { data: { ...meta, xml: limited.xml }, lines: [limited.xml] };
+}
+
+async function reportCompactUiTree(
+  target: AndroidTarget,
+  xml: string,
+  density: number | null,
+  maxChars: number | undefined,
+  opts: AndroidUiTreeOptions,
+): Promise<{ data: Record<string, unknown>; lines: string[] }> {
+  // Compact from the unredacted XML so password="false" flags are preserved;
+  // every label and line is redacted by compactUiTree (#384).
+  const { tree, ...compact } = compactUiTree(xml, {
+    maxChars,
+    redact: redactSecrets,
+    maxCharsLabel: "--max-chars",
+  });
+  const meta = {
+    ...targetData(target),
+    format: "compact" as const,
+    density,
+    ...compact,
+  };
+  if (opts.out !== undefined) {
+    const outPath = await writeUiTreeFile(opts.out, tree);
+    return {
+      data: { ...meta, path: outPath },
+      lines: formatUiTreeSavedLines(outPath, density, compact.truncated),
+    };
+  }
+  const header = density === null ? [] : [`density: ${density} dpi`];
+  return { data: { ...meta, tree }, lines: [...header, tree] };
 }
 
 export async function runAndroidUiTree(
   opts: AndroidUiTreeOptions,
 ): Promise<number> {
   return runReported(opts, async () => {
-    const target = await resolveAndroidTarget(opts);
-    const xml = redactSecrets(await getUiTree({ serial: target.serial }), {
-      preserveXmlPasswordFlags: true,
-    });
-    if (opts.out !== undefined) {
-      const outPath = path.resolve(opts.out);
-      await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
-      await fs.promises.writeFile(outPath, `${xml}\n`, "utf8");
-      return {
-        data: { ...targetData(target), path: outPath },
-        lines: [`ui tree saved to ${outPath}`],
-      };
+    const maxChars =
+      opts.maxChars === undefined
+        ? undefined
+        : parseIntArg(opts.maxChars, "--max-chars");
+    if (maxChars !== undefined) {
+      assertUiTreeMaxChars(maxChars);
     }
-    return { data: { ...targetData(target), xml }, lines: [xml] };
+    const target = await resolveAndroidTarget(opts);
+    const xml = await getUiTree({ serial: target.serial });
+    const density = await getScreenDensity({ serial: target.serial });
+    return opts.raw === true
+      ? reportRawUiTree(target, xml, density, maxChars, opts)
+      : reportCompactUiTree(target, xml, density, maxChars, opts);
   });
 }
 

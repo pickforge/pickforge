@@ -9,6 +9,7 @@ import {
   adbLogLines,
   fakeAdbEnv,
   fakeReadyAdbEnv,
+  makeEnv,
   makeProjectDir,
   parseJson,
   runCli,
@@ -282,16 +283,16 @@ describe("pickforge-lab android (fake adb)", () => {
     ]);
   });
 
-  it("dumps the ui tree to stdout and to a file with secrets redacted", async () => {
+  it("dumps the compact ui tree by default with density and supports --raw, --max-chars, and --out (#384)", async () => {
     const { env, adbLog } = fakeAdbEnv();
     const result = await runCli(
       ["android", "ui-tree", "--serial", FAKE_SERIAL],
       env,
     );
     expect(result.code).toBe(0);
-    expect(result.stdout).toContain("<hierarchy");
-    expect(result.stdout).toContain("</hierarchy>");
-    expect(result.stdout).toContain("[REDACTED]");
+    expect(result.stdout).toContain("density: 420 dpi");
+    expect(result.stdout).toContain('node "token=[REDACTED]"');
+    expect(result.stdout).not.toContain("<hierarchy");
     expect(result.stdout).not.toContain(PLANTED_TOKEN);
 
     const json = await runCli(
@@ -300,35 +301,168 @@ describe("pickforge-lab android (fake adb)", () => {
     );
     expect(json.code).toBe(0);
     const jsonReport = parseJson(json);
-    expect(jsonReport.xml).toContain("[REDACTED]");
-    expect(jsonReport.xml).toContain("</hierarchy>");
-    expect(jsonReport.xml).not.toContain(PLANTED_TOKEN);
+    expect(jsonReport).toMatchObject({
+      ok: true,
+      format: "compact",
+      density: 420,
+      nodes: 1,
+      keptNodes: 1,
+      totalNodes: 1,
+      truncated: false,
+      empty: false,
+      tree: 'node "token=[REDACTED]"',
+    });
+    expect(jsonReport.xml).toBeUndefined();
 
-    const out = path.join(tmpDir, "ui.xml");
+    const rawPlain = await runCli(
+      ["android", "ui-tree", "--serial", FAKE_SERIAL, "--raw"],
+      env,
+    );
+    expect(rawPlain.code).toBe(0);
+    expect(rawPlain.stdout).toContain("<hierarchy");
+    expect(rawPlain.stdout).toContain("</hierarchy>");
+    expect(rawPlain.stdout).toContain("[REDACTED]");
+    expect(rawPlain.stdout).not.toContain(PLANTED_TOKEN);
+    expect(rawPlain.stderr).toContain("density: 420 dpi");
+
+    const rawJson = await runCli(
+      ["android", "ui-tree", "--serial", FAKE_SERIAL, "--raw", "--json"],
+      env,
+    );
+    expect(rawJson.code).toBe(0);
+    const rawReport = parseJson(rawJson);
+    expect(rawReport).toMatchObject({
+      ok: true,
+      format: "raw",
+      density: 420,
+      truncated: false,
+    });
+    expect(rawReport.xml).toContain("[REDACTED]");
+    expect(rawReport.xml).toContain("</hierarchy>");
+    expect(rawReport.xml).not.toContain(PLANTED_TOKEN);
+    expect(rawReport.totalChars).toBe(rawReport.xml.length);
+
+    const outCompact = path.join(tmpDir, "ui.txt");
+    const compactFile = await runCli(
+      ["android", "ui-tree", "--serial", FAKE_SERIAL, "--out", outCompact, "--json"],
+      env,
+    );
+    expect(compactFile.code).toBe(0);
+    expect(parseJson(compactFile)).toMatchObject({
+      ok: true,
+      format: "compact",
+      density: 420,
+      truncated: false,
+      path: outCompact,
+    });
+    expect(fs.readFileSync(outCompact, "utf8").trim()).toBe('node "token=[REDACTED]"');
+
+    const outRaw = path.join(tmpDir, "ui.xml");
     const fileResult = await runCli(
-      ["android", "ui-tree", "--serial", FAKE_SERIAL, "--out", out, "--json"],
+      ["android", "ui-tree", "--serial", FAKE_SERIAL, "--raw", "--out", outRaw, "--json"],
       env,
     );
     expect(fileResult.code).toBe(0);
-    expect(parseJson(fileResult).path).toBe(out);
-    const fileContents = fs.readFileSync(out, "utf8");
+    expect(parseJson(fileResult)).toMatchObject({
+      ok: true,
+      format: "raw",
+      density: 420,
+      truncated: false,
+      path: outRaw,
+    });
+    const fileContents = fs.readFileSync(outRaw, "utf8");
     expect(fileContents).toContain("<hierarchy");
     expect(fileContents).toContain("</hierarchy>");
     expect(fileContents).toContain("[REDACTED]");
     expect(fileContents).not.toContain(PLANTED_TOKEN);
 
+    const oneDump = [
+      `-s ${FAKE_SERIAL} shell uiautomator dump /sdcard/pickforge-lab-ui.xml`,
+      `-s ${FAKE_SERIAL} exec-out cat /sdcard/pickforge-lab-ui.xml`,
+      `-s ${FAKE_SERIAL} shell rm -f /sdcard/pickforge-lab-ui.xml`,
+      `-s ${FAKE_SERIAL} shell wm density`,
+    ];
     expect(adbLogLines(adbLog)).toEqual([
-      `-s ${FAKE_SERIAL} shell uiautomator dump /sdcard/pickforge-lab-ui.xml`,
-      `-s ${FAKE_SERIAL} exec-out cat /sdcard/pickforge-lab-ui.xml`,
-      `-s ${FAKE_SERIAL} shell rm -f /sdcard/pickforge-lab-ui.xml`,
-      `-s ${FAKE_SERIAL} shell uiautomator dump /sdcard/pickforge-lab-ui.xml`,
-      `-s ${FAKE_SERIAL} exec-out cat /sdcard/pickforge-lab-ui.xml`,
-      `-s ${FAKE_SERIAL} shell rm -f /sdcard/pickforge-lab-ui.xml`,
-      `-s ${FAKE_SERIAL} shell uiautomator dump /sdcard/pickforge-lab-ui.xml`,
-      `-s ${FAKE_SERIAL} exec-out cat /sdcard/pickforge-lab-ui.xml`,
-      `-s ${FAKE_SERIAL} shell rm -f /sdcard/pickforge-lab-ui.xml`,
+      ...oneDump,
+      ...oneDump,
+      ...oneDump,
+      ...oneDump,
+      ...oneDump,
+      ...oneDump,
     ]);
-  }, cliSpawnTimeout(3));
+  }, cliSpawnTimeout(6));
+
+  it("rejects out-of-range --max-chars before any adb call and reports truncation (#384)", async () => {
+    const { env, adbLog } = fakeAdbEnv();
+    const tiny = await runCli(
+      ["android", "ui-tree", "--serial", FAKE_SERIAL, "--max-chars", "10", "--json"],
+      env,
+    );
+    expect(tiny.code).toBe(1);
+    expect(parseJson(tiny).errors.join("\n")).toMatch(/Invalid maxChars 10/);
+    expect(adbLogLines(adbLog)).toEqual([]);
+
+    const bigXml = path.join(tmpDir, "big-ui.xml");
+    const items = Array.from(
+      { length: 80 },
+      (_, i) => `<node class="android.widget.TextView" text="Row number ${i} sample text" bounds="[0,${i * 10}][320,${(i + 1) * 10}]" />`,
+    ).join("");
+    fs.writeFileSync(bigXml, `<?xml version="1.0"?><hierarchy rotation="0">${items}</hierarchy>`);
+    const bigEnv = makeEnv({
+      bins: {
+        adb: [
+          'PATH="/usr/bin:/bin:$PATH"',
+          'case "$*" in',
+          '  *"uiautomator dump"*) echo dumped ;;',
+          `  *"cat /sdcard/pickforge-lab-ui.xml"*) cat '${bigXml}' ;;`,
+          '  *"wm density"*) echo "Physical density: 320" ;;',
+          "esac",
+          "exit 0",
+        ].join("\n"),
+      },
+    });
+    const compactTrunc = await runCli(
+      ["android", "ui-tree", "--serial", FAKE_SERIAL, "--max-chars", "1000", "--json"],
+      bigEnv,
+    );
+    expect(compactTrunc.code).toBe(0);
+    const compactReport = parseJson(compactTrunc);
+    expect(compactReport).toMatchObject({
+      ok: true,
+      format: "compact",
+      density: 320,
+      truncated: true,
+      keptNodes: 80,
+      totalNodes: 80,
+    });
+    expect(compactReport.nodes).toBeLessThan(80);
+    expect(compactReport.tree.length).toBeLessThanOrEqual(1_000);
+    expect(compactReport.tree).toContain("Raise --max-chars to see the rest.");
+
+    const rawTruncPlain = await runCli(
+      ["android", "ui-tree", "--serial", FAKE_SERIAL, "--raw", "--max-chars", "1000"],
+      bigEnv,
+    );
+    expect(rawTruncPlain.code).toBe(0);
+    expect(rawTruncPlain.stdout.trimEnd().length).toBe(1_000);
+    expect(rawTruncPlain.stderr).toContain("density: 320 dpi");
+    expect(rawTruncPlain.stderr).toContain("Raise --max-chars to see the rest.");
+
+    const rawTrunc = await runCli(
+      ["android", "ui-tree", "--serial", FAKE_SERIAL, "--raw", "--max-chars", "1000", "--json"],
+      bigEnv,
+    );
+    expect(rawTrunc.code).toBe(0);
+    const rawReport = parseJson(rawTrunc);
+    expect(rawReport).toMatchObject({
+      ok: true,
+      format: "raw",
+      density: 320,
+      truncated: true,
+    });
+    expect(rawReport.xml.length).toBe(1_000);
+    expect(rawReport.totalChars).toBeGreaterThan(1_000);
+  }, cliSpawnTimeout(4));
 
   it("redacts secrets from logcat output", async () => {
     const { env, adbLog } = fakeAdbEnv();

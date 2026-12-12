@@ -586,8 +586,10 @@ function registerAndroidDiagnosticCommands(android: Command): void {
     withAndroidTarget(
       android
         .command("ui-tree")
-        .description("Dump the UI hierarchy as XML")
-        .option("--out <path>", "write the XML to a file instead of stdout"),
+        .description("Dump the compact UI hierarchy (or raw XML with --raw)")
+        .option("--raw", "return the raw uiautomator XML instead of the compact tree")
+        .option("--max-chars <n>", "maximum output length (1000-1000000)")
+        .option("--out <path>", "write the UI tree to a file instead of stdout"),
     ),
   ).action(lazy(() => import("./commands/android.js").then((m) => m.runAndroidUiTree)));
 

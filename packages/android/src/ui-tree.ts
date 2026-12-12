@@ -135,6 +135,8 @@ export interface CompactUiTreeOptions {
   accessibility?: boolean;
   /** Maximum individual heuristic findings kept when `accessibility` is true. */
   maxAccessibilityFindings?: number;
+  /** Option name shown in the truncation notice (defaults to `"maxChars"`). */
+  maxCharsLabel?: string;
 }
 
 export interface CompactUiTree {
@@ -164,10 +166,15 @@ export function assertUiTreeMaxChars(maxChars: number): void {
   }
 }
 
-function truncationNotice(shown: number, kept: number, maxChars: number): string {
+function truncationNotice(
+  shown: number,
+  kept: number,
+  maxChars: number,
+  maxCharsLabel = "maxChars",
+): string {
   return (
     `[truncated: ${shown} of ${kept} nodes shown, maxChars ${maxChars}. ` +
-    `Raise maxChars to see the rest.]`
+    `Raise ${maxCharsLabel} to see the rest.]`
   );
 }
 
@@ -176,12 +183,13 @@ function formatTreeWithBudget(
   keptNodes: number,
   treeBudget: number,
   maxChars: number,
+  maxCharsLabel: string,
 ): { tree: string; nodes: number; truncated: boolean } {
   const full = formatted.join("\n");
   if (full.length <= treeBudget) {
     return { tree: full, nodes: keptNodes, truncated: false };
   }
-  const notice = truncationNotice(keptNodes, keptNodes, maxChars);
+  const notice = truncationNotice(keptNodes, keptNodes, maxChars, maxCharsLabel);
   const budget = Math.max(0, treeBudget - notice.length - 1);
   const out: string[] = [];
   let used = 0;
@@ -194,7 +202,7 @@ function formatTreeWithBudget(
     used += cost;
   }
   const shown = out.length;
-  out.push(truncationNotice(shown, keptNodes, maxChars));
+  out.push(truncationNotice(shown, keptNodes, maxChars, maxCharsLabel));
   return { tree: out.join("\n"), nodes: shown, truncated: true };
 }
 
@@ -221,6 +229,7 @@ function finalizeCompactWithAccessibility(
   formatted: string[],
   keptNodes: number,
   maxChars: number,
+  maxCharsLabel: string,
   rawAccessibility: AndroidAccessibilityReport | undefined,
 ): {
   tree: string;
@@ -229,7 +238,7 @@ function finalizeCompactWithAccessibility(
   accessibility?: AndroidAccessibilityReport;
 } {
   if (rawAccessibility === undefined) {
-    return formatTreeWithBudget(formatted, keptNodes, maxChars, maxChars);
+    return formatTreeWithBudget(formatted, keptNodes, maxChars, maxChars, maxCharsLabel);
   }
   const fullTree = formatted.join("\n");
   if (fullTree.length + serializedAccessibilityChars(rawAccessibility) <= maxChars) {
@@ -241,7 +250,13 @@ function finalizeCompactWithAccessibility(
     };
   }
   const treeShare = chooseTreeShare(rawAccessibility, maxChars);
-  const treeResult = formatTreeWithBudget(formatted, keptNodes, treeShare, maxChars);
+  const treeResult = formatTreeWithBudget(
+    formatted,
+    keptNodes,
+    treeShare,
+    maxChars,
+    maxCharsLabel,
+  );
   const accessibility = fitAccessibilityReportToBudget(
     rawAccessibility,
     maxChars,
@@ -261,6 +276,7 @@ export function compactUiTree(
   const maxChars = opts.maxChars ?? DEFAULT_COMPACT_MAX_CHARS;
   assertUiTreeMaxChars(maxChars);
   const redact = opts.redact ?? ((line: string) => line);
+  const maxCharsLabel = opts.maxCharsLabel ?? "maxChars";
   const hierarchy = parseUiHierarchy(xml);
   const lines = collectLines(hierarchy);
   const rawAccessibility =
@@ -303,6 +319,7 @@ export function compactUiTree(
     formatted,
     lines.length,
     maxChars,
+    maxCharsLabel,
     rawAccessibility,
   );
   return { ...base, ...result, empty: false };
