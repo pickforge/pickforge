@@ -635,6 +635,8 @@ describe("DevTools evidence recorder", () => {
     const budgetOverflowText = `${"{".repeat(2500)}Arg #0: {"otp":445566,"sessionId":778899}`;
     const quoteBeforeObjectText =
       'Console says "payload: {"otp":998877,"sessionId":665544}';
+    const quoteWithArrayBeforeObjectText =
+      'Console says "payload: [] and {"otp":887766,"sessionId":554433}';
 
     await evidence.beforeForward(call(1, "get_console_message", { msgid: 3 }));
     await evidence.afterResponse(
@@ -659,17 +661,21 @@ describe("DevTools evidence recorder", () => {
     await evidence.afterResponse(
       response(5, { content: [{ type: "text", text: quoteBeforeObjectText }] }),
     );
+    await evidence.beforeForward(call(6, "get_console_message", { msgid: 8 }));
+    await evidence.afterResponse(
+      response(6, { content: [{ type: "text", text: quoteWithArrayBeforeObjectText }] }),
+    );
 
     const records = await actions();
     const [manifest] = await listRuns(projectDir);
     const runDir = path.join(projectDir, ".picklab", "runs", manifest!.runId);
     const detailed = records.filter((r) => r.tool === "chrome_devtools/get_console_message");
-    expect(detailed).toHaveLength(5);
+    expect(detailed).toHaveLength(6);
     const bodies = detailed.map((r) =>
       fs.readFileSync(path.join(runDir, r.textArtifacts![0]!.path!), "utf8"),
     );
     for (const leaked of [
-      "112233", "445566", "223344", "556677", "334455", "667788", "778899", "998877", "665544",
+      "112233", "445566", "223344", "556677", "334455", "667788", "778899", "998877", "665544", "887766", "554433",
     ]) {
       for (const body of bodies) {
         expect(body).not.toContain(leaked);
