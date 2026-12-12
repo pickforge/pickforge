@@ -393,15 +393,25 @@ function extractTextBlocks(message: JsonRpcMessage): string {
 const SESSION_SECRET_KEY_RE =
   /sess(?:ion)?[-_]?id(?![a-z0-9])|session(?![a-z0-9_-])/i;
 const MAX_EMBEDDED_JSON_DEPTH = 4;
-const MAX_EMBEDDED_JSON_MISSES = 64;
+const MAX_EMBEDDED_JSON_SCAN_STEPS = 2_000_000;
+
+interface ScanBudget {
+  remaining: number;
+}
 
 function isStructuredSecretKey(key: string): boolean {
   return isSecretKey(key) || SESSION_SECRET_KEY_RE.test(key);
 }
 
-function skipJsonString(text: string, start: number): number {
+function skipJsonString(
+  text: string,
+  start: number,
+  budget: ScanBudget,
+): number {
   let i = start + 1;
   while (i < text.length) {
+    budget.remaining -= 1;
+    if (budget.remaining < 0) return -1;
     const ch = text[i];
     if (ch === "\\") {
       i += 2;
@@ -415,34 +425,57 @@ function skipJsonString(text: string, start: number): number {
 
 const JSON_CLOSER: Readonly<Record<string, string>> = { "{": "}", "[": "]" };
 
-function findBalancedJsonEnd(text: string, start: number): number {
+function stepBalancedDelimiter(
+  stack: string[],
+  ch: string,
+): "continue" | "done" | "mismatch" {
+  const closer = JSON_CLOSER[ch];
+  if (closer !== undefined) {
+    stack.push(closer);
+    return "continue";
+  }
+  if (ch !== "}" && ch !== "]") return "continue";
+  if (stack.pop() !== ch) return "mismatch";
+  return stack.length === 0 ? "done" : "continue";
+}
+
+function findBalancedJsonEnd(
+  text: string,
+  start: number,
+  budget: ScanBudget,
+): number {
   const stack: string[] = [];
   for (let i = start; i < text.length; i += 1) {
+    if (--budget.remaining < 0) return -1;
     const ch = text[i]!;
     if (ch === '"') {
-      i = skipJsonString(text, i);
+      i = skipJsonString(text, i, budget);
       if (i < 0) return -1;
       continue;
     }
-    const closer = JSON_CLOSER[ch];
-    if (closer !== undefined) {
-      stack.push(closer);
-      continue;
-    }
-    if (ch !== "}" && ch !== "]") continue;
-    if (stack.pop() !== ch) return -1;
-    if (stack.length === 0) return i;
+    const step = stepBalancedDelimiter(stack, ch);
+    if (step === "done") return i;
+    if (step === "mismatch") return -1;
   }
   return -1;
 }
 
-function tryRedactJsonSlice(slice: string, depth: number): string | undefined {
+function mayHoldEncodedJson(text: string): boolean {
+  return text.includes("{") || text.includes("[") || text.includes('"');
+}
+
+function tryRedactJsonSlice(
+  slice: string,
+  depth: number,
+  requireEncodedJson: boolean,
+): string | undefined {
   try {
     const parsed: unknown = JSON.parse(slice);
     if (parsed !== null && typeof parsed === "object") {
       return JSON.stringify(redactStructuredValue(parsed, new Set(), depth + 1));
     }
     if (typeof parsed === "string") {
+      if (requireEncodedJson && !mayHoldEncodedJson(parsed)) return undefined;
       return JSON.stringify(redactStructuredString(parsed, depth + 1));
     }
     return undefined;
@@ -451,21 +484,32 @@ function tryRedactJsonSlice(slice: string, depth: number): string | undefined {
   }
 }
 
+function scanCandidateEnd(
+  value: string,
+  index: number,
+  budget: ScanBudget,
+): number {
+  return value[index] === '"'
+    ? skipJsonString(value, index, budget)
+    : findBalancedJsonEnd(value, index, budget);
+}
+
 function redactEmbeddedJson(value: string, depth: number): string {
+  const budget: ScanBudget = { remaining: MAX_EMBEDDED_JSON_SCAN_STEPS };
   let out = "";
   let cursor = 0;
-  let misses = 0;
   for (let i = 0; i < value.length; i += 1) {
     const ch = value[i];
-    if (ch !== "{" && ch !== "[") continue;
-    if (misses >= MAX_EMBEDDED_JSON_MISSES) break;
-    const end = findBalancedJsonEnd(value, i);
-    const replaced =
-      end < 0 ? undefined : tryRedactJsonSlice(value.slice(i, end + 1), depth);
-    if (replaced === undefined) {
-      misses += 1;
-      continue;
+    if (ch !== "{" && ch !== "[" && ch !== '"') continue;
+    const end = scanCandidateEnd(value, i, budget);
+    if (budget.remaining < 0) {
+      return `${out}${redactSecrets(value.slice(cursor, i))}[REDACTED]`;
     }
+    const replaced =
+      end < 0
+        ? undefined
+        : tryRedactJsonSlice(value.slice(i, end + 1), depth, ch === '"');
+    if (replaced === undefined) continue;
     out += redactSecrets(value.slice(cursor, i)) + replaced;
     cursor = end + 1;
     i = end;
@@ -476,19 +520,17 @@ function redactEmbeddedJson(value: string, depth: number): string {
 }
 
 function redactStructuredString(value: string, depth = 0): string {
-  if (depth >= MAX_EMBEDDED_JSON_DEPTH) return redactSecrets(value);
+  if (depth >= MAX_EMBEDDED_JSON_DEPTH) return "[REDACTED]";
   const trimmed = value.trim();
   if (
     trimmed.startsWith("{") ||
     trimmed.startsWith("[") ||
     trimmed.startsWith('"')
   ) {
-    const whole = tryRedactJsonSlice(trimmed, depth);
+    const whole = tryRedactJsonSlice(trimmed, depth, false);
     if (whole !== undefined) return redactSecrets(whole);
   }
-  if (!value.includes("{") && !value.includes("[")) {
-    return redactSecrets(value);
-  }
+  if (!mayHoldEncodedJson(value)) return redactSecrets(value);
   return redactEmbeddedJson(value, depth);
 }
 

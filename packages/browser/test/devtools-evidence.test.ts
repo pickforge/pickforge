@@ -624,6 +624,56 @@ describe("DevTools evidence recorder", () => {
     expect(textLog).toContain('"otp":"[REDACTED]"');
   });
 
+  it("redacts quoted JSON arguments, many non-JSON braces, deep nesting, and scan-budget overflow (#388)", async () => {
+    const evidence = await recorder();
+    const quotedJsonText =
+      'ID: 3\n### Arguments\nArg #0: "{\\"otp\\":112233,\\"sessionId\\":445566}"';
+    const manyBracesText =
+      `${"{not json} ".repeat(80)}Arg #0: {"otp":223344,"sessionId":556677}`;
+    let deeplyNested = JSON.stringify({ otp: 334455, sessionId: 667788 });
+    for (let i = 0; i < 5; i += 1) deeplyNested = JSON.stringify(deeplyNested);
+    const budgetOverflowText = `${"{".repeat(2500)}Arg #0: {"otp":445566,"sessionId":778899}`;
+
+    await evidence.beforeForward(call(1, "get_console_message", { msgid: 3 }));
+    await evidence.afterResponse(
+      response(1, { content: [{ type: "text", text: quotedJsonText }] }),
+    );
+    await evidence.beforeForward(call(2, "get_console_message", { msgid: 4 }));
+    await evidence.afterResponse(
+      response(2, { content: [{ type: "text", text: manyBracesText }] }),
+    );
+    await evidence.beforeForward(call(3, "get_console_message", { msgid: 5 }));
+    await evidence.afterResponse(
+      response(3, {
+        content: [],
+        structuredContent: { message: { args: [deeplyNested] } },
+      }),
+    );
+    await evidence.beforeForward(call(4, "get_console_message", { msgid: 6 }));
+    await evidence.afterResponse(
+      response(4, { content: [{ type: "text", text: budgetOverflowText }] }),
+    );
+
+    const records = await actions();
+    const [manifest] = await listRuns(projectDir);
+    const runDir = path.join(projectDir, ".picklab", "runs", manifest!.runId);
+    const detailed = records.filter((r) => r.tool === "chrome_devtools/get_console_message");
+    expect(detailed).toHaveLength(4);
+    const bodies = detailed.map((r) =>
+      fs.readFileSync(path.join(runDir, r.textArtifacts![0]!.path!), "utf8"),
+    );
+    for (const leaked of [
+      "112233", "445566", "223344", "556677", "334455", "667788", "778899",
+    ]) {
+      for (const body of bodies) {
+        expect(body).not.toContain(leaked);
+      }
+    }
+    for (const body of bodies) {
+      expect(body).toContain("[REDACTED]");
+    }
+  });
+
   it("removes captured log artifacts and records metadata-only unavailable on cap (#388)", async () => {
     const evidence = await createDevtoolsEvidenceRecorder({
       projectDir,
