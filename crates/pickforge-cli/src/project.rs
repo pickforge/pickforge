@@ -367,6 +367,7 @@ enum GradleToken {
     Ident(String),
     Str(String),
     Number,
+    PostfixOp,
     Punct(char),
 }
 
@@ -496,7 +497,7 @@ fn can_start_groovy_slashy(prev: Option<&GradleToken>) -> bool {
         Some(GradleToken::Ident(name)) => {
             matches!(name.as_str(), "return" | "case" | "in" | "assert" | "throw")
         }
-        Some(GradleToken::Str(_) | GradleToken::Number) => false,
+        Some(GradleToken::Str(_) | GradleToken::Number | GradleToken::PostfixOp) => false,
     }
 }
 
@@ -539,6 +540,14 @@ fn next_gradle_token(
     }
     if matches!(ch, '"' | '\'') {
         return Some(GradleToken::Str(read_gradle_string(chars, ch)));
+    }
+    if matches!(ch, '+' | '-') && chars.peek() == Some(&ch) {
+        chars.next();
+        return Some(if !can_start_groovy_slashy(prev) {
+            GradleToken::PostfixOp
+        } else {
+            GradleToken::Punct(ch)
+        });
     }
     if ch.is_ascii_digit() {
         skip_gradle_number(chars);

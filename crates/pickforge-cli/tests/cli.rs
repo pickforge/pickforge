@@ -813,7 +813,7 @@ fn monorepo_and_hybrid_projects_require_explicit_pack_while_flutter_android_subd
     .unwrap();
     std::fs::write(
         groovy_android.join("build.gradle"),
-        "/* To start a block comment, type /* here. */\ndef ratio = 4 / 2\napply plugin: 'com.android.library'\n",
+        "/* To start a block comment, type /* here. */\ndef ratio = 4 / 2\ndef next = n++ / 2\napply plugin: 'com.android.library'\n",
     )
     .unwrap();
     let groovy_android_doc = pickforge(temp.path(), &["android", "adb", "claude"])
