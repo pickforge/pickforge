@@ -16,11 +16,20 @@ Follow the steps in order. Verify each one before moving on. Rules:
 curl -fsSL https://pickforge.dev/install.sh | sh
 ```
 
-The installer installs the stable `pickforge` release, then downloads the
-matching Rust binary from the same `v<version>` GitHub
-release and verifies its SHA-256 file. It supports Linux x86_64 and Apple silicon macOS. Other hosts are
-unsupported by the published evidence. An installed TypeScript package does not
-imply a working lab on that host.
+The installer needs no Node.js, npm or bun. It reads the signed `update.json`
+of the latest GitHub release and checks each download against its SHA-256
+value. When `minisign` is installed, it also checks the signature;
+`BRONTES_INSTALL_REQUIRE_SIGNATURE=1` makes that check required.
+
+- Linux x86_64: it installs the standalone bundle into `~/.local/lib/brontes`
+  and links `brontes`, `brontes-lab`, `brontes-mcp`, `brontes-viewer` and
+  their `pickforge` names from `~/.local/bin`. The bundle has its own runtime.
+- Apple silicon macOS: it installs the Rust `brontes` binary into
+  `~/.local/bin`, with `pickforge` as a link to it.
+
+`BRONTES_INSTALL_DIR` replaces `~/.local`. Other hosts are unsupported by the
+published evidence. An installed lab command does not imply a working lab on
+that host.
 
 On macOS the Rust binary is ad-hoc signed and not notarized. Installed through
 this script it runs normally, because a `curl`/`wget` download carries no
@@ -28,17 +37,15 @@ quarantine attribute. If the user downloads the asset with a browser instead,
 Gatekeeper blocks the first run: verify the `.sha256` file, then clear the
 attribute with `xattr -d com.apple.quarantine ./pickforge-macos-arm64`. See the [signing policy](docs/releases/SIGNING.md).
 
-For the TypeScript lab commands only:
+To install the npm package with a package manager instead, set
+`BRONTES_INSTALL_RUNTIME=npm` or `bun`. That needs Node.js `^20.19.0`,
+`^22.12.0`, or `>=23.0.0`, and the installer adds the Rust binaries next to
+the package. `npm install -g @pickforge/brontes` alone installs only the
+TypeScript lab commands. Never install with sudo.
 
-```sh
-npm install -g pickforge
-```
-
-This does not install the Rust binary. Never install with sudo.
-
-To update an install later, run `pickforge-lab update`. It moves the npm
-package and the Rust binaries next to it to the latest published release, and
-only when the release manifest has a valid signature. Do not run it unless the
+To update an install later, run `brontes-lab update`. It moves the standalone
+bundle, or the npm package and the Rust binaries next to it, to the latest
+published release, and only when the release manifest has a valid signature. Do not run it unless the
 user asks: a new version can change behavior.
 
 Tell the user that a global install asks GitHub for the latest release at most
@@ -63,16 +70,29 @@ If they are not on PATH, the global bin dir (`npm prefix -g`/bin or
 `~/.bun/bin`) is missing from PATH. Fix the user's shell profile or tell them.
 Do not fall back to a local install.
 
-For a local installer smoke test, point the npm install at a packed tarball and
-the Rust download at a directory containing `pickforge-linux-x86_64` or
-`pickforge-macos-arm64` plus its same-named `.sha256` file:
+For a local installer smoke test, point the installer at a folder of release
+assets. A standalone install needs `update.json`, which
+`scripts/update-manifest.mjs` writes, and the bundle from
+`scripts/build-standalone-bundle.mjs` with its `.sha256` file:
 
 ```sh
-PICKFORGE_INSTALL_FROM_TARBALL=/absolute/path/pickforge-0.4.0.tgz \
-PICKFORGE_INSTALL_RELEASE_BASE_URL=file:///absolute/path/release-assets \
-PICKFORGE_INSTALL_RUNTIME=npm \
+BRONTES_INSTALL_DIR=/absolute/path/prefix \
+BRONTES_INSTALL_RELEASE_BASE_URL=file:///absolute/path/release-assets \
 sh scripts/install.sh
 ```
+
+An npm install from a packed tarball needs `brontes-linux-x86_64` or
+`brontes-macos-arm64` plus its `.sha256` file in that folder:
+
+```sh
+BRONTES_INSTALL_FROM_TARBALL=/absolute/path/pickforge-brontes-0.8.0.tgz \
+BRONTES_INSTALL_RELEASE_BASE_URL=file:///absolute/path/release-assets \
+BRONTES_INSTALL_RUNTIME=npm \
+sh scripts/install.sh
+```
+
+The `PICKFORGE_INSTALL_*` and `PICKLAB_INSTALL_*` names still work and print a
+deprecation warning.
 
 Fatal-error telemetry in the TypeScript CLI and MCP server is disabled by default: no Sentry initialization or telemetry network traffic. Tell the user that only `PICKFORGE_TELEMETRY=1`, `true`, or `on` enables it (case-insensitive; surrounding whitespace ignored). Any other value or unset disables it. When enabled, Sentry receives error messages and stack traces, which can reference the failing command and its output, with secrets redacted, plus OS, Node.js, and app versions. This is not product analytics; breadcrumbs and performance tracing are disabled.
 

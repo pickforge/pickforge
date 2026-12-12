@@ -159,6 +159,119 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  standalone-bundle:
+    name: Build the standalone Linux bundle
+    needs: [npm-tarball, rust-binaries]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-npm
+          path: candidate
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pickforge-linux-x86_64
+          path: candidate/assets
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      # The bundle holds the bytes of the smoked npm tarball and of the Rust
+      # release assets, and a Bun runtime pinned by version and SHA-256.
+      - name: Build the bundle from the candidate artifacts
+        env:
+          TARBALL: ${{ needs.npm-tarball.outputs.tarball }}
+        run: |
+          set -eu
+          (cd candidate/npm && sha256sum -c "${TARBALL}.sha256")
+          (cd candidate/assets && sha256sum -c brontes-linux-x86_64.sha256 brontes-viewer-linux-x86_64.sha256)
+          chmod +x candidate/assets/brontes-linux-x86_64 candidate/assets/brontes-viewer-linux-x86_64
+          node scripts/build-standalone-bundle.mjs --out bundle \
+            --tarball "candidate/npm/${TARBALL}" \
+            --brontes candidate/assets/brontes-linux-x86_64 \
+            --viewer candidate/assets/brontes-viewer-linux-x86_64
+          cat bundle/brontes-bundle-linux-x86_64.tar.gz.sha256 >> "$GITHUB_STEP_SUMMARY"
+
+      # The `pickforge-` prefix puts the bundle with the other release assets.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pickforge-bundle-linux-x86_64
+          path: bundle/
+          if-no-files-found: error
+          retention-days: 7
+
+  standalone-smoke:
+    name: Clean no-Node Linux container smoke
+    needs: [npm-tarball, rust-binaries, standalone-bundle]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pickforge-*
+          path: release
+          merge-multiple: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      # The release job writes and signs update.json from the same files. This
+      # one has no signature, so install.sh checks the SHA-256 values it lists.
+      - name: Write the candidate update manifest
+        env:
+          VERSION: ${{ needs.npm-tarball.outputs.version }}
+        run: node scripts/update-manifest.mjs release "$VERSION" --require-bundle
+
+      # The Flutter image has no Node, npm or bun, and nothing mounts one in.
+      # install.sh installs the bundle from the candidate files, and every
+      # command then runs without a JavaScript runtime on the host.
+      - name: Run the standalone smoke in a clean Flutter container without Node
+        env:
+          VERSION: ${{ needs.npm-tarball.outputs.version }}
+        run: |
+          set -eu
+          mkdir -m 777 -p smoke-evidence
+          docker run --rm --platform linux/amd64 \
+            -v "$PWD/scripts:/opt/pickforge/scripts:ro" \
+            -v "$PWD/release:/opt/pickforge/release:ro" \
+            -v "$PWD/smoke-evidence:/opt/pickforge/evidence" \
+            -e "BRONTES_SMOKE_VERSION=$VERSION" \
+            -e BRONTES_SMOKE_RELEASE_DIR=/opt/pickforge/release \
+            -e BRONTES_SMOKE_EVIDENCE=/opt/pickforge/evidence \
+            "$FLUTTER_IMAGE" bash -lc '
+              set -eu
+              for tool in node npm npx bun; do
+                if command -v "$tool"; then
+                  echo "$tool is on PATH in the smoke container" >&2
+                  exit 1
+                fi
+              done
+              exec sh /opt/pickforge/scripts/standalone-smoke.sh
+            '
+
+      - name: Summarize
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -f smoke-evidence/summary.md ]; then
+            cat smoke-evidence/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'The standalone smoke did not reach its summary.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: candidate-smoke-standalone
+          path: smoke-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
   linux-smoke:
     name: Clean Flutter container smoke
     needs: [npm-tarball, rust-binaries]

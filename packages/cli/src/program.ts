@@ -785,7 +785,8 @@ function registerUpdateCommand(program: Command): void {
     .command("update")
     .description(
       "Install the latest published release when its manifest has a valid " +
-        "signature: the npm package and the Rust binaries next to pickforge-lab. " +
+        "signature: the standalone bundle, or the npm package and the Rust " +
+        "binaries next to pickforge-lab. " +
         "Pickforge never updates on its own.",
     )
     .option("--check", "report the latest release and change nothing")

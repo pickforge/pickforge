@@ -47,7 +47,7 @@ export async function runUpdate(
             result.from === result.to
               ? `pickforge ${result.to}: replaced the binaries that reported another version`
               : `updated pickforge ${result.from} to ${result.to}`,
-            ...result.kept.map((file) => `the previous binary is ${file}`),
+            ...result.kept.map((file) => `the previous version is kept at ${file}`),
             ...(result.skipped.length === 0
               ? []
               : [

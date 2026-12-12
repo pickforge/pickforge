@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { renewHumanTakeover, type HumanTakeoverHandle, type UnstoppedVncIdentity } from "@pickforge/lab-desktop-linux";
-import type { EnvLike } from "@pickforge/lab-core";
+import { runtimeExecArgs, type EnvLike } from "@pickforge/lab-core";
 
 export interface TakeoverWatchdogHandle { kill(): void }
 export type WatchdogLeaseRef = Pick<HumanTakeoverHandle, "sessionId" | "leaseId" | "heartbeatMs"> & {
@@ -13,7 +13,7 @@ export function defaultSpawnWatchdog(handle: WatchdogLeaseRef): TakeoverWatchdog
   const cliEntry = process.argv[1];
   if (cliEntry === undefined) return { kill(): void {} };
   const args = [
-    cliEntry, "internal", "takeover-watchdog",
+    ...runtimeExecArgs(), cliEntry, "internal", "takeover-watchdog",
     "--session", handle.sessionId,
     "--lease", handle.leaseId,
     "--interval", String(handle.heartbeatMs),

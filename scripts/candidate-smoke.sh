@@ -192,9 +192,9 @@ install_from_tarball() {
   env HOME="${SMOKE_HOME}" \
     npm_config_prefix="${PREFIX}" \
     PATH="${PREFIX}/bin:${PATH}" \
-    PICKFORGE_INSTALL_RUNTIME=npm \
-    PICKFORGE_INSTALL_FROM_TARBALL="${PICKFORGE_SMOKE_TARBALL}" \
-    PICKFORGE_INSTALL_RELEASE_BASE_URL="file://${PICKFORGE_SMOKE_ASSET_DIR}" \
+    BRONTES_INSTALL_RUNTIME=npm \
+    BRONTES_INSTALL_FROM_TARBALL="${PICKFORGE_SMOKE_TARBALL}" \
+    BRONTES_INSTALL_RELEASE_BASE_URL="file://${PICKFORGE_SMOKE_ASSET_DIR}" \
     sh "${INSTALL_SH}" 2>&1 | tee "${EVIDENCE}/install.log"
   [ "${PIPESTATUS[0]}" -eq 0 ] || fail "installer failed"
 }

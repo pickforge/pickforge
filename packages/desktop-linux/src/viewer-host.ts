@@ -5,7 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import {
   acquireAgentPermit,
   clearStaleHumanLease,
-  getSession, identityIsAlive, isHumanLeaseStale, startDaemon, stopOwnedDaemonGroup, processIdentityMatches, checkHumanLeaseBusy,
+  getSession, identityIsAlive, runtimeExecArgs, isHumanLeaseStale, startDaemon, stopOwnedDaemonGroup, processIdentityMatches, checkHumanLeaseBusy,
   acquireHumanLease, readHumanLease, readHumanLeaseRaw, releaseAgentPermit, releaseHumanLease, HumanLeaseContentionError, HumanLeaseHeldError, StaleHumanLeaseError, readProcessIdentity, sessionDataDir,
   type AgentPermit, type DesktopSessionInfo, type DirHandle, type EnvLike, type HumanLease, type ProcessIdentity,
 } from "@pickforge/lab-core";
@@ -543,7 +543,7 @@ export async function startNativeViewerHost(options: {
       clearStaleViewerFilesLocked(options.sessionId, env),
       options.beforeStaleRelease,
     );
-    const daemon = await startDaemon(process.execPath, [options.cliEntry, "internal", "viewer-host",
+    const daemon = await startDaemon(process.execPath, [...runtimeExecArgs(), options.cliEntry, "internal", "viewer-host",
       "--session", options.sessionId, "--binary", options.binary, "--viewer-version", options.version,
       ...(options.control === true ? ["--control"] : [])], {
       logDir: sessionDataDir(options.sessionId, env), name: "viewer-host", env, cleanEnv: true, owned: true,

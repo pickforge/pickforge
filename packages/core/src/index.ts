@@ -11,6 +11,7 @@ export {
 } from "./evidence-export.js";
 
 export { readPickforgeEnv, type EnvLike } from "./env-compat.js";
+export { runtimeExecArgs } from "./runtime-args.js";
 export { decodePng, encodePng, type PngRaster } from "./png-raster.js";
 export {
   clearPathLookupCache,

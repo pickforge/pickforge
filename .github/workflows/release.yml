@@ -1,8 +1,9 @@
 name: Release
 
 # Publishing is gated on artifacts that were actually executed. The candidate
-# npm tarball and Rust assets are built once, proven by the Linux container and
-# Apple silicon smokes, and only then published — the same files, not a rebuild.
+# npm tarball, Rust assets and standalone bundle are built once, proven by the
+# Linux container, no-Node container and Apple silicon smokes, and only then
+# published — the same files, not a rebuild.
 
 on:
   push:
@@ -68,9 +69,9 @@ jobs:
             echo "## Release $TAG"
             echo
             if [ "$PUBLISH" = "true" ]; then
-              echo "This run publishes after every gate and both candidate smokes pass."
+              echo "This run publishes after every gate and every candidate smoke pass."
             else
-              echo "Dry run: every gate and both candidate smokes run, and nothing is published."
+              echo "Dry run: every gate and every candidate smoke run, and nothing is published."
               echo "To publish from a dispatch, type \`$TAG\` in the confirm input on \`main\`."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
@@ -210,7 +211,7 @@ jobs:
       - name: Write the update manifest
         run: |
           set -eu
-          node scripts/update-manifest.mjs release-assets "$RELEASE_VERSION"
+          node scripts/update-manifest.mjs release-assets "$RELEASE_VERSION" --require-bundle
           cat release-assets/update.json
 
       # minisign 0.11 or newer reads a key without a password and signs
@@ -315,6 +316,6 @@ jobs:
             echo "## Published $RELEASE_TAG"
             echo
             echo "- npm: the packed candidate tarball, published with provenance"
-            echo "- GitHub: draft release with the smoked Rust assets, checksums, and the signed update.json"
+            echo "- GitHub: draft release with the smoked Rust assets, the standalone bundle, checksums, and the signed update.json"
             echo "- A human still has to review and publish the draft."
           } >> "$GITHUB_STEP_SUMMARY"

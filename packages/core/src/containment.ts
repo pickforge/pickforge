@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { readPickforgeEnv } from "./env-compat.js";
+import { runtimeExecArgs } from "./runtime-args.js";
 import { parseProcStat, statCountsAsPresent, type ProcessIdentity } from "./proc.js";
 
 /**
@@ -1547,6 +1548,7 @@ export function buildContainedCommand(
   return {
     command: nodePath,
     args: [
+      ...runtimeExecArgs(),
       "--input-type=module",
       "-e",
       SUPERVISOR_SCRIPT,
