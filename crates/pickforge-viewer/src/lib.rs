@@ -42,7 +42,7 @@ pub const EXIT_NO_WINDOW_SYSTEM: i32 = 4;
 pub fn main_entry<I: IntoIterator<Item = OsString>>(args: I) -> i32 {
     match args::parse(args) {
         Ok(Invocation::Version) => {
-            println!("pickforge-viewer {}", args::VERSION);
+            println!("brontes-viewer {}", args::VERSION);
             0
         }
         Ok(Invocation::ProtocolVersion) => {

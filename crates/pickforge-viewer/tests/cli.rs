@@ -27,7 +27,7 @@ fn prints_version() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        format!("pickforge-viewer {}\n", env!("CARGO_PKG_VERSION"))
+        format!("brontes-viewer {}\n", env!("CARGO_PKG_VERSION"))
     );
 }
 

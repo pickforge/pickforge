@@ -21,23 +21,27 @@ function matchesCheckoutViewer(candidate: string): boolean {
   } catch {
     return false;
   }
-  const probe = (flag: string, expected: string): boolean => {
+  const probeAny = (flag: string, expected: string[]): boolean => {
     const result = spawnSync(candidate, [flag], { encoding: "utf8", timeout: 2_000 });
-    return result.status === 0 && result.stdout.trim() === expected;
+    return result.status === 0 && expected.includes(result.stdout.trim());
   };
-  return probe("--version", `pickforge-viewer ${nativeViewerVersion}`)
-    && probe("--protocol-version", `pickforge-viewer-protocol ${nativeViewerProtocolVersion}`);
+  return probeAny("--version", [`brontes-viewer ${nativeViewerVersion}`, `pickforge-viewer ${nativeViewerVersion}`])
+    && probeAny("--protocol-version", [`brontes-viewer-protocol ${nativeViewerProtocolVersion}`, `pickforge-viewer-protocol ${nativeViewerProtocolVersion}`]);
 }
 
 /** Prefer a viewer built from this checkout over an older installed release on PATH (#491). */
 function resolveLiveViewerBinary(): string | null {
   const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
   const candidates = [
+    path.join(repoRoot, "target", "release", "brontes-viewer"),
+    path.join(repoRoot, "target", "debug", "brontes-viewer"),
     path.join(repoRoot, "target", "release", "pickforge-viewer"),
     path.join(repoRoot, "target", "debug", "pickforge-viewer"),
   ];
-  const onPath = findOnPath("pickforge-viewer");
-  if (onPath !== null && !candidates.includes(onPath)) candidates.push(onPath);
+  for (const name of ["brontes-viewer", "pickforge-viewer"]) {
+    const onPath = findOnPath(name);
+    if (onPath !== null && !candidates.includes(onPath)) candidates.push(onPath);
+  }
   return candidates.find(matchesCheckoutViewer) ?? null;
 }
 
