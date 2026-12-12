@@ -1384,23 +1384,27 @@ impl App {
     }
 
     fn rescale_dirty_rows(&mut self) {
-        // Rescale the session rows that changed.
+        // Rescale only the session rectangle that changed.
         if let Some(scaler) = &mut self.scaler {
-            let rows = if self.rescale_all {
-                0..self.image.h
+            let (cols, rows) = if self.rescale_all {
+                (0..self.image.w, 0..self.image.h)
             } else if let Some(d) = self.src_dirty {
-                scaler.dst_rows_for(d.y.max(0) as u32..d.bottom().max(0) as u32)
+                (
+                    scaler.dst_cols_for(d.x.max(0) as u32..d.right().max(0) as u32),
+                    scaler.dst_rows_for(d.y.max(0) as u32..d.bottom().max(0) as u32),
+                )
             } else {
-                0..0
+                (0..0, 0..0)
             };
-            if !rows.is_empty() {
+            if !cols.is_empty() && !rows.is_empty() {
                 let shared = self.shared.clone();
                 let s = shared.lock().unwrap();
-                scaler.scale_rows(
+                scaler.scale_rect(
                     &s.frame.pixels,
                     s.frame.width as usize,
                     &mut self.scaled,
                     self.image.w as usize,
+                    cols,
                     rows.clone(),
                 );
                 drop(s);
