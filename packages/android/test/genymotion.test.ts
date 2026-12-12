@@ -528,7 +528,7 @@ describe("createAndroidSession with the Genymotion backend", () => {
     expect(await getSession(handle.id, registryEnv)).toBeUndefined();
   });
 
-  it("keeps a pending cleanup record when start and rollback fail, then stops by name", async () => {
+  it("keeps a pending cleanup record and refuses destructive cleanup by name when no PID was captured", async () => {
     const fixture = makeFixture(["Alpha|u-a|Off|0.0.0.0"], { FAKE_GM_START: "noplayer", FAKE_GM_STOP: "fail" });
     const registryEnv: EnvLike = { ...process.env, PICKFORGE_HOME: path.join(fixture.state, "home") };
     const projectDir = path.join(fixture.state, "project");
@@ -543,14 +543,66 @@ describe("createAndroidSession with the Genymotion backend", () => {
     expect(record?.status).toBe("error");
     expect(record?.meta?.[REAPER_CLEANUP_PENDING_META_KEY]).toBe(true);
     expect(record?.android).toMatchObject({ avdName: "Alpha", serial: "127.0.0.1:6555", consolePort: 6555 });
+    expect(record?.android?.emulatorPid).toBeUndefined();
     expect(fs.existsSync(genymotionReservationPath("Alpha", registryEnv))).toBe(false);
 
+    // Suppose the same UUID is later restarted outside this failed session.
+    // Without a recorded player PID, deferred cleanup cannot prove ownership:
+    // it must refuse `admin stop` and `adb disconnect` and retain the pending record.
     const stopCalls = (): number =>
       fixture.calls().filter((call) => call.join(" ") === "admin stop Alpha").length;
-    const before = stopCalls();
-    await destroyAndroidSession(id, registryEnv, { env: { ...env, FAKE_GM_STOP: "" }, sdk: fixture.sdk, timeoutMs: 2_000 });
-    expect(stopCalls()).toBe(before + 1);
-    expect(await getSession(id, registryEnv)).toBeUndefined();
+    const adbCalls = (): string =>
+      fs.existsSync(path.join(fixture.state, "adb-calls"))
+        ? fs.readFileSync(path.join(fixture.state, "adb-calls"), "utf8")
+        : "";
+    const beforeStops = stopCalls();
+    const beforeAdb = adbCalls();
+    await expect(
+      destroyAndroidSession(id, registryEnv, { env: { ...env, FAKE_GM_STOP: "" }, sdk: fixture.sdk, timeoutMs: 2_000 }),
+    ).rejects.toThrow(/Failed to stop emulator of android session/);
+    expect(stopCalls()).toBe(beforeStops);
+    expect(adbCalls()).toBe(beforeAdb);
+    const retained = await getSession(id, registryEnv);
+    expect(retained?.status).toBe("error");
+    expect(retained?.meta?.[REAPER_CLEANUP_PENDING_META_KEY]).toBe(true);
+  });
+
+  it("recovers a stale reservation after an interrupted reclaimer (missing sentinel or dead reclaim claim)", () => {
+    const stateEnv: EnvLike = { ...process.env, PICKFORGE_HOME: path.join(tmpRoot, "home-reclaim") };
+    const lockPath = genymotionReservationPath("Alpha", stateEnv);
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+
+    // Case 1: dead owner lock whose sentinel was already removed before lockPath was unlinked.
+    const deadToken = "dead-owner-token";
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999_999_999, startTicks: 1, token: deadToken, deviceName: "Alpha" }));
+    expect(fs.existsSync(`${lockPath}.${deadToken}`)).toBe(false);
+
+    const first = reserveGenymotionDevice("Alpha", stateEnv);
+    expect(first).toBeDefined();
+    first?.release();
+    expect(fs.existsSync(lockPath)).toBe(false);
+
+    // Case 2: dead owner lock + dead earlier reclaimer at generation 0.
+    const deadToken2 = "dead-owner-token-2";
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999_999_998, startTicks: 1, token: deadToken2, deviceName: "Alpha" }));
+    fs.writeFileSync(
+      `${lockPath}.reclaim.${deadToken2}.0`,
+      JSON.stringify({ pid: 999_999_997, startTicks: 1, token: "dead-reclaimer" }),
+    );
+    const second = reserveGenymotionDevice("Alpha", stateEnv);
+    expect(second).toBeDefined();
+    expect(fs.existsSync(`${lockPath}.reclaim.${deadToken2}.0`)).toBe(false);
+    second?.release();
+
+    // Case 3: live reclaimer at generation 0 preserves mutual exclusion.
+    const deadToken3 = "dead-owner-token-3";
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999_999_996, startTicks: 1, token: deadToken3, deviceName: "Alpha" }));
+    fs.writeFileSync(
+      `${lockPath}.reclaim.${deadToken3}.0`,
+      JSON.stringify({ pid: process.pid, startTicks: readProcessStartTicks(process.pid), token: "live-reclaimer" }),
+    );
+    expect(reserveGenymotionDevice("Alpha", stateEnv)).toBeUndefined();
+    expect(fs.existsSync(lockPath)).toBe(true);
   });
 
   it("fails an explicit genymotion request without creating a session", async () => {

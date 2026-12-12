@@ -459,19 +459,60 @@ function readReservationOwner(lockPath: string): ReservationOwner | null {
   }
 }
 
-/** Removes a dead owner's lock. Only one breaker wins the sentinel unlink. */
-function breakStaleReservation(lockPath: string, owner: ReservationOwner): void {
-  try {
-    fs.unlinkSync(`${lockPath}.${owner.token}`);
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return;
-    throw error;
+const MAX_RECLAIM_GENERATIONS = 16;
+
+function cleanupReclaimArtifacts(lockPath: string, ownerToken: string, maxGen: number): void {
+  fs.rmSync(`${lockPath}.${ownerToken}`, { force: true });
+  for (let gen = 0; gen <= maxGen; gen += 1) {
+    fs.rmSync(`${lockPath}.reclaim.${ownerToken}.${gen}`, { force: true });
   }
-  if (readReservationOwner(lockPath)?.token !== owner.token) return;
+}
+
+function claimReclaimGeneration(
+  lockPath: string,
+  ownerToken: string,
+  tmp: string,
+): number {
+  for (let gen = 0; gen < MAX_RECLAIM_GENERATIONS; gen += 1) {
+    const claimPath = `${lockPath}.reclaim.${ownerToken}.${gen}`;
+    try {
+      fs.linkSync(tmp, claimPath);
+      return gen;
+    } catch (error) {
+      if (errorCode(error) !== "EEXIST") throw error;
+      const holder = readReservationOwner(claimPath);
+      if (holder === null || identityIsAlive(holder.pid, holder.startTicks)) {
+        return -1;
+      }
+    }
+  }
+  return -1;
+}
+
+/**
+ * Removes a dead owner's lock with mutual exclusion and crash recovery.
+ * Each reclaim generation is claimed atomically via hard-link; another
+ * process only advances to the next generation once the previous reclaimer is
+ * confirmed dead. At most one live process can therefore unlink `lockPath`
+ * for `owner.token`, and an interrupted reclaimer or missing owner sentinel
+ * never leaves the lock stuck.
+ */
+function breakStaleReservation(
+  lockPath: string,
+  owner: ReservationOwner,
+  me: ReservationOwner,
+): void {
+  const tmp = `${lockPath}.reclaim.${owner.token}.${me.token}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(me), { flag: "wx", mode: 0o600 });
   try {
-    fs.unlinkSync(lockPath);
-  } catch (error) {
-    if (errorCode(error) !== "ENOENT") throw error;
+    const wonGen = claimReclaimGeneration(lockPath, owner.token, tmp);
+    if (wonGen < 0) return;
+    if (readReservationOwner(lockPath)?.token === owner.token) {
+      fs.rmSync(lockPath, { force: true });
+    }
+    cleanupReclaimArtifacts(lockPath, owner.token, wonGen);
+  } finally {
+    fs.rmSync(tmp, { force: true });
   }
 }
 
@@ -514,7 +555,7 @@ export function reserveGenymotionDevice(
       }
       const current = readReservationOwner(lockPath);
       if (current === null || identityIsAlive(current.pid, current.startTicks)) break;
-      breakStaleReservation(lockPath, current);
+      breakStaleReservation(lockPath, current, owner);
       continue;
     }
     let released = false;
@@ -600,6 +641,33 @@ async function issueStart(gmtool: string, opts: StartGenymotionOptions): Promise
   }
 }
 
+/** Stops a start this process just issued while holding the device reservation. */
+async function stopOwnedStart(
+  gmtool: string,
+  opts: StartGenymotionOptions,
+  owned: GenymotionPartialOwnership,
+): Promise<boolean> {
+  if (owned.pid === undefined) {
+    const player = findGenymotionPlayer(
+      { name: owned.deviceName, uuid: owned.uuid },
+      opts.procRoot,
+      { gmtool, env: opts.env },
+    );
+    if (player !== undefined) {
+      owned.pid = player.pid;
+      if (player.startTicks !== undefined) owned.startTicks = player.startTicks;
+    }
+  }
+  const stopOpts: StopGenymotionOptions = { ...opts, ...owned, gmtool, signal: undefined };
+  const stopped = await requestStop(stopOpts);
+  await disconnectAdb(stopOpts);
+  if (owned.pid === undefined) return stopped;
+  const timeoutMs = opts.timeoutMs ?? GMTOOL_STOP_TIMEOUT_MS;
+  if (stopped && (await waitForExit(owned.pid, timeoutMs))) return true;
+  if (!isPidAlive(owned.pid)) return true;
+  return identityIsAlive(owned.pid, owned.startTicks) ? stopPid(owned.pid) : true;
+}
+
 /** Stops a device this call started. Keeps ownership on the error if that fails. */
 async function rollBack(
   gmtool: string,
@@ -607,7 +675,7 @@ async function rollBack(
   owned: GenymotionPartialOwnership,
   error: unknown,
 ): Promise<never> {
-  const stopped = await stopGenymotionDevice({ ...opts, ...owned, gmtool, signal: undefined }).catch(() => false);
+  const stopped = await stopOwnedStart(gmtool, opts, owned).catch(() => false);
   throw new GenymotionStartError(error, stopped ? undefined : owned);
 }
 
@@ -689,28 +757,30 @@ async function requestStop(opts: StopGenymotionOptions): Promise<boolean> {
 
 /**
  * Stops a Genymotion device with `gmtool admin stop`, then waits for the
- * player to exit and signals it if it does not. Returns whether it is gone.
- * With a recorded `pid`, it first checks that this exact player still runs
- * the device. A dead or replaced player means the device is no longer ours:
- * nothing is stopped or disconnected, and the result is true.
+ * player to exit and signals it if it does not. Returns whether cleanup is
+ * complete. Requires a recorded `pid` to prove start-instance ownership:
+ * without a `pid`, refuses destructive stop/disconnect by name and returns
+ * `false` so callers retain the pending cleanup record. When a recorded player
+ * is already dead or replaced by a different instance, nothing is stopped or
+ * disconnected and the result is `true`.
  */
 export async function stopGenymotionDevice(opts: StopGenymotionOptions): Promise<boolean> {
   const timeoutMs = opts.timeoutMs ?? GMTOOL_STOP_TIMEOUT_MS;
-  if (opts.pid !== undefined) {
-    if (opts.deviceName === undefined) return !isPidAlive(opts.pid);
-    const owner = {
-      deviceName: opts.deviceName,
-      pid: opts.pid,
-      ...(opts.uuid === undefined ? {} : { uuid: opts.uuid }),
-      ...(opts.startTicks === undefined ? {} : { startTicks: opts.startTicks }),
-    };
-    if (!genymotionPlayerMatches(owner, opts.procRoot, { gmtool: opts.gmtool, env: opts.env })) {
-      return true;
-    }
+  if (opts.pid === undefined) {
+    return false;
+  }
+  if (opts.deviceName === undefined) return !isPidAlive(opts.pid);
+  const owner = {
+    deviceName: opts.deviceName,
+    pid: opts.pid,
+    ...(opts.uuid === undefined ? {} : { uuid: opts.uuid }),
+    ...(opts.startTicks === undefined ? {} : { startTicks: opts.startTicks }),
+  };
+  if (!genymotionPlayerMatches(owner, opts.procRoot, { gmtool: opts.gmtool, env: opts.env })) {
+    return true;
   }
   const stopped = await requestStop(opts);
   await disconnectAdb(opts);
-  if (opts.pid === undefined) return stopped;
   if (stopped && (await waitForExit(opts.pid, timeoutMs))) return true;
   if (!isPidAlive(opts.pid)) return true;
   // Signal the player only while it is still the recorded process.
