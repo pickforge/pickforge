@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { fileURLToPath } from "node:url";
-import { nativeViewerLauncher } from "./viewer/native.js";
 import { createRequire } from "node:module";
 import { captureFatal, initTelemetry } from "./telemetry.js";
 
@@ -25,7 +24,10 @@ Options:
 await initTelemetry();
 
 try {
-  const { runMcpServe } = await import("./commands/mcp.js");
+  const [{ runMcpServe }, { nativeViewerLauncher }] = await Promise.all([
+    import("./commands/mcp.js"),
+    import("./viewer/native.js"),
+  ]);
   process.exitCode = await runMcpServe({ viewerLauncher: nativeViewerLauncher(
     fileURLToPath(new URL("./pickforge-lab.js", import.meta.url)),
   ) });

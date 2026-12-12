@@ -1,82 +1,24 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { nativeViewerLauncher } from "./viewer/native.js";
 import { createRequire } from "node:module";
 import { Command, Option } from "commander";
 import type { PickforgeProfile, SessionType } from "@pickforge/lab-core";
-import {
-  runAndroidAdb,
-  runAndroidBack,
-  runAndroidHome,
-  runAndroidInstallApk,
-  runAndroidLaunchApp,
-  runAndroidLogcat,
-  runAndroidScreenshot,
-  runAndroidSwipe,
-  runAndroidTap,
-  runAndroidType,
-  runAndroidUiTree,
-} from "./commands/android.js";
-import {
-  runArtifactsList,
-  runArtifactsExport,
-  runArtifactsOutcome,
-  runArtifactsOpen,
-  runArtifactsReport,
-} from "./commands/artifacts.js";
-import {
-  runAgentsAdd,
-  runAgentsDoctorCommand,
-  runAgentsLink,
-  runAgentsList,
-  runAgentsUnlink,
-} from "./commands/agents.js";
-import { runProfileList, runProfileDelete } from "./commands/profile.js";
-import { runBrowserDevtoolsMcp } from "./commands/browser.js";
-import {
-  runDesktopWindows,
-  runDesktopFocus,
-  runDesktopClick,
-  runDesktopDoubleClick,
-  runDesktopDrag,
-  runDesktopEnv,
-  runDesktopExec,
-  runDesktopKey,
-  runDesktopLaunch,
-  runDesktopMove,
-  runDesktopScreenshot,
-  runDesktopScroll,
-  runDesktopType,
-  runDesktopWait,
-} from "./commands/desktop.js";
-import { runDoctor } from "./commands/doctor.js";
-import { runInit } from "./commands/init.js";
-import { runMcpServe } from "./commands/mcp.js";
-import {
-  runSessionCreate,
-  runSessionDestroy,
-  runSessionPrune,
-  runSessionStatus,
-  runSessionTitle,
-} from "./commands/session.js";
-import { runSetupAndroid } from "./commands/setup-android.js";
-import { runSetupLabUser } from "./commands/setup-lab-user.js";
-import { runTakeoverStatus, runTakeoverWatchdog } from "./commands/takeover.js";
-import { runUpdate } from "./commands/update.js";
-import { runViewerHost } from "./commands/viewer-host.js";
-import { runViewerBridge } from "./commands/viewer-bridge.js";
-import { runWatch } from "./commands/watch.js";
-import { findInstall, runPackageManager } from "./update/install.js";
-import { afterCommand, updateStatus } from "./update/notice.js";
-import { httpsFetch, UPDATE_PUBLIC_KEY } from "./update/release.js";
 
 const require = createRequire(import.meta.url);
 const { version } = require("../package.json") as { version: string };
 /** The folder of `package.json`: one level above this file or its bundle. */
 const packageRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const fetchRelease = httpsFetch(`pickforge/${version}`);
-/** For the notice: its DNS queries stop with the time limit. */
-const fetchForNotice = httpsFetch(`pickforge/${version}`, { stoppableDns: true });
+
+function lazy<Args extends unknown[]>(
+  load: () => Promise<(...args: Args) => Promise<number>>,
+): (...args: [...Args, Command]) => Promise<void> {
+  return async (...args: [...Args, Command]) => {
+    // Commander always appends the Command instance as the trailing argument;
+    // drop it so optional trailing parameters (such as `env`) keep defaults.
+    const forwarded = args.slice(0, -1) as unknown as Args;
+    process.exitCode = await (await load())(...forwarded);
+  };
+}
 
 const PROFILES: PickforgeProfile[] = [
   "flutter-desktop",
@@ -136,9 +78,14 @@ function registerProvisioningCommands(program: Command): void {
     .option("--dry-run", "print planned repairs without executing them")
     .option("--project-dir <dir>", "project directory for config resolution")
     .action(async (opts) => {
+      const { runDoctor } = await import("./commands/doctor.js");
       process.exitCode = await runDoctor(opts);
       if (opts.json !== true) {
         // The stored answer of the last lookup; doctor makes no request.
+        const [{ findInstall }, { updateStatus }] = await Promise.all([
+          import("./update/install.js"),
+          import("./update/notice.js"),
+        ]);
         const installed = findInstall(packageRoot) !== undefined;
         console.log(`Update: ${updateStatus(process.env, version, installed)}`);
       }
@@ -156,9 +103,7 @@ function registerProvisioningCommands(program: Command): void {
     .option("--dry-run", "print the provisioning plan without executing it")
     .option("--json", "machine-readable output")
     .option("--project-dir <dir>", "project directory (defaults to cwd)")
-    .action(async (opts) => {
-      process.exitCode = await runInit(opts);
-    });
+    .action(lazy(() => import("./commands/init.js").then((m) => m.runInit)));
 
   const setup = program
     .command("setup")
@@ -172,9 +117,7 @@ function registerProvisioningCommands(program: Command): void {
     .option("--yes", "do not prompt for confirmation")
     .option("--dry-run", "print the provisioning plan without executing it")
     .option("--json", "machine-readable output")
-    .action(async (opts) => {
-      process.exitCode = await runSetupLabUser(opts);
-    });
+    .action(lazy(() => import("./commands/setup-lab-user.js").then((m) => m.runSetupLabUser)));
 
   setup
     .command("android")
@@ -185,9 +128,7 @@ function registerProvisioningCommands(program: Command): void {
     .option("--yes", "do not prompt for confirmation")
     .option("--dry-run", "print the provisioning plan without executing it")
     .option("--json", "machine-readable output")
-    .action(async (opts) => {
-      process.exitCode = await runSetupAndroid(opts);
-    });
+    .action(lazy(() => import("./commands/setup-android.js").then((m) => m.runSetupAndroid)));
 }
 
 function registerSessionCommands(program: Command): void {
@@ -227,18 +168,14 @@ function registerSessionCommands(program: Command): void {
           "do not open a viewer, overriding viewer.mode=auto",
         ),
     ),
-  ).action(async (opts) => {
-    process.exitCode = await runSessionCreate(opts);
-  });
+  ).action(lazy(() => import("./commands/session.js").then((m) => m.runSessionCreate)));
 
   withJson(
     session
       .command("status")
       .description("Show liveness for one or all sessions")
       .argument("[id]", "session id"),
-  ).action(async (id, opts) => {
-    process.exitCode = await runSessionStatus(id, opts);
-  });
+  ).action(lazy(() => import("./commands/session.js").then((m) => m.runSessionStatus)));
 
   withJson(
     session
@@ -247,9 +184,7 @@ function registerSessionCommands(program: Command): void {
       .argument("<id>", "session id")
       .argument("[title]", "short activity title")
       .option("--clear", "remove the title"),
-  ).action(async (id, title, opts) => {
-    process.exitCode = await runSessionTitle(id, title, opts);
-  });
+  ).action(lazy(() => import("./commands/session.js").then((m) => m.runSessionTitle)));
 
   withJson(
     session
@@ -257,34 +192,26 @@ function registerSessionCommands(program: Command): void {
       .description("Stop processes and remove runtime data; retain session logs")
       .argument("[id]", "session id")
       .option("--all", "destroy all sessions"),
-  ).action(async (id, opts) => {
-    process.exitCode = await runSessionDestroy(id, opts);
-  });
+  ).action(lazy(() => import("./commands/session.js").then((m) => m.runSessionDestroy)));
 
   withJson(
     session.command("prune")
       .description("Explicitly delete retained logs of destroyed sessions; keep active/error records and unknown data")
       .option("--older-than <duration>", "age since teardown, e.g. 7d (positive integer with s, m, h, d or w)")
       .option("--all-stopped", "delete all eligible retained session logs, regardless of age"),
-  ).action(async (opts) => {
-    process.exitCode = await runSessionPrune(opts);
-  });
+  ).action(lazy(() => import("./commands/session.js").then((m) => m.runSessionPrune)));
 }
 
 function registerProfileCommands(program: Command): void {
   const profile = program.command("profile").description("Manage persistent browser login profiles");
   withJson(profile.command("list").description("Show profile name, size, last use, and holding session"))
-    .action(async (opts) => {
-      process.exitCode = await runProfileList(opts);
-    });
+    .action(lazy(() => import("./commands/profile.js").then((m) => m.runProfileList)));
   withJson(
     profile.command("delete")
       .argument("<name>")
       .description("Delete a profile and its stored logins")
       .option("--yes", "confirm deletion without prompting"),
-  ).action(async (name, opts) => {
-    process.exitCode = await runProfileDelete(name, opts);
-  });
+  ).action(lazy(() => import("./commands/profile.js").then((m) => m.runProfileDelete)));
 }
 
 function registerWatchAndBrowserCommands(program: Command): void {
@@ -298,9 +225,7 @@ function registerWatchAndBrowserCommands(program: Command): void {
           "pause agent input and grant a temporary writable viewer (supervised human takeover)",
         ),
     ),
-  ).action(async (opts) => {
-    process.exitCode = await runWatch(opts);
-  });
+  ).action(lazy(() => import("./commands/watch.js").then((m) => m.runWatch)));
 
   const takeover = program
     .command("takeover")
@@ -312,9 +237,7 @@ function registerWatchAndBrowserCommands(program: Command): void {
         .command("status")
         .description("Show whether a session is under human control"),
     ),
-  ).action(async (opts) => {
-    process.exitCode = await runTakeoverStatus(opts);
-  });
+  ).action(lazy(() => import("./commands/takeover.js").then((m) => m.runTakeoverStatus)));
 
   // Internal, undocumented commands spawned by pickforge-lab itself — not a
   // supported public CLI surface.
@@ -326,14 +249,12 @@ function registerWatchAndBrowserCommands(program: Command): void {
     .requiredOption("--binary <path>", "native viewer binary")
     .requiredOption("--viewer-version <version>", "expected viewer version")
     .option("--control", "take control when the viewer is ready")
-    .action(async (opts) => { process.exitCode = await runViewerHost(opts); });
+    .action(lazy(() => import("./commands/viewer-host.js").then((m) => m.runViewerHost)));
 
   internal
     .command("viewer-bridge", { hidden: true })
     .requiredOption("--session <id>", "session id")
-    .action(async (opts) => {
-      process.exitCode = await runViewerBridge(opts);
-    });
+    .action(lazy(() => import("./commands/viewer-bridge.js").then((m) => m.runViewerBridge)));
 
   internal
     .command("takeover-watchdog")
@@ -344,9 +265,7 @@ function registerWatchAndBrowserCommands(program: Command): void {
     .requiredOption("--session <id>", "session id")
     .requiredOption("--lease <leaseId>", "lease id to watch")
     .option("--interval <ms>", "poll interval in ms")
-    .action(async (opts) => {
-      process.exitCode = await runTakeoverWatchdog(opts);
-    });
+    .action(lazy(() => import("./commands/takeover.js").then((m) => m.runTakeoverWatchdog)));
 
   const browser = program
     .command("browser")
@@ -356,21 +275,19 @@ function registerWatchAndBrowserCommands(program: Command): void {
     .command("devtools-mcp")
     .description("Relay Chrome DevTools MCP over stdio")
     .option("--project-dir <dir>", "project directory (defaults to cwd)")
-    .action(async (opts) => {
-      process.exitCode = await runBrowserDevtoolsMcp(opts);
-    });
+    .action(lazy(() => import("./commands/browser.js").then((m) => m.runBrowserDevtoolsMcp)));
 }
 
 function registerDesktopWindowCommands(desktop: Command): void {
   withJson(withDesktopSession(desktop.command("windows")
     .description("List visible windows with identity, geometry and input focus")))
-    .action(async (opts) => { process.exitCode = await runDesktopWindows(opts); });
+    .action(lazy(() => import("./commands/desktop.js").then((m) => m.runDesktopWindows)));
   withJson(withDesktopSession(desktop.command("focus")
     .description("Focus a window by id or exact name; reject ambiguous names")
     .option("--id <id>", "positive decimal X11 window id")
     .option("--name <name>", "exact window name")
     .option("--timeout <ms>", "focus confirmation deadline (1-10000ms, default 2000)")))
-    .action(async (opts) => { process.exitCode = await runDesktopFocus(opts); });
+    .action(lazy(() => import("./commands/desktop.js").then((m) => m.runDesktopFocus)));
 }
 
 function registerDesktopLaunchCommands(desktop: Command): void {
@@ -391,9 +308,7 @@ function registerDesktopLaunchCommands(desktop: Command): void {
           "maximum time to wait for --wait-window (default 10000)",
         ),
     ),
-  ).action(async (command, args, opts) => {
-    process.exitCode = await runDesktopLaunch(command, args, opts);
-  });
+  ).action(lazy(() => import("./commands/desktop.js").then((m) => m.runDesktopLaunch)));
 
   withJson(
     withDesktopSession(
@@ -410,9 +325,7 @@ function registerDesktopLaunchCommands(desktop: Command): void {
           "maximum time to wait for a client window (default 30000)",
         ),
     ),
-  ).action(async (command, args, opts) => {
-    process.exitCode = await runDesktopExec(command, args, opts);
-  });
+  ).action(lazy(() => import("./commands/desktop.js").then((m) => m.runDesktopExec)));
 
   withJson(
     withDesktopSession(
@@ -420,9 +333,7 @@ function registerDesktopLaunchCommands(desktop: Command): void {
         .command("env")
         .description("Print shell exports and unsets for the desktop session"),
     ),
-  ).action(async (opts) => {
-    process.exitCode = await runDesktopEnv(opts);
-  });
+  ).action(lazy(() => import("./commands/desktop.js").then((m) => m.runDesktopEnv)));
 
   withJson(
     withDesktopSession(
@@ -432,9 +343,7 @@ function registerDesktopLaunchCommands(desktop: Command): void {
         .option("--out <path>", "write to an explicit path instead of a run")
         .option("--run <slug>", "run slug (default: desktop)"),
     ),
-  ).action(async (opts) => {
-    process.exitCode = await runDesktopScreenshot(opts);
-  });
+  ).action(lazy(() => import("./commands/desktop.js").then((m) => m.runDesktopScreenshot)));
 
   withJson(
     withDesktopSession(
@@ -460,9 +369,7 @@ function registerDesktopLaunchCommands(desktop: Command): void {
           "maximum wait including captures (default 10000, max 300000)",
         ),
     ),
-  ).action(async (opts) => {
-    process.exitCode = await runDesktopWait(opts);
-  });
+  ).action(lazy(() => import("./commands/desktop.js").then((m) => m.runDesktopWait)));
 }
 
 function registerDesktopPointerCommands(desktop: Command): void {
@@ -475,9 +382,7 @@ function registerDesktopPointerCommands(desktop: Command): void {
         .argument("<y>", "y coordinate")
         .option("--button <n>", "mouse button (1-9, default 1)"),
     ),
-  ).action(async (x, y, opts) => {
-    process.exitCode = await runDesktopClick(x, y, opts);
-  });
+  ).action(lazy(() => import("./commands/desktop.js").then((m) => m.runDesktopClick)));
 
   withJson(
     withDesktopSession(
@@ -487,9 +392,7 @@ function registerDesktopPointerCommands(desktop: Command): void {
         .argument("<x>", "x coordinate")
         .argument("<y>", "y coordinate"),
     ),
-  ).action(async (x, y, opts) => {
-    process.exitCode = await runDesktopMove(x, y, opts);
-  });
+  ).action(lazy(() => import("./commands/desktop.js").then((m) => m.runDesktopMove)));
 
   withJson(
     withDesktopSession(
@@ -503,9 +406,7 @@ function registerDesktopPointerCommands(desktop: Command): void {
         .argument("<deltaY>", "vertical wheel steps (positive: down)")
         .option("--at <x,y>", "move the pointer there before scrolling"),
     ),
-  ).action(async (deltaX, deltaY, opts) => {
-    process.exitCode = await runDesktopScroll(deltaX, deltaY, opts);
-  });
+  ).action(lazy(() => import("./commands/desktop.js").then((m) => m.runDesktopScroll)));
 }
 
 function registerDesktopInputCommands(desktop: Command): void {
@@ -521,9 +422,7 @@ function registerDesktopInputCommands(desktop: Command): void {
         .option("--button <n>", "mouse button (1-9, default 1)")
         .option("--duration <ms>", "total drag duration in ms (default 300)"),
     ),
-  ).action(async (fromX, fromY, toX, toY, opts) => {
-    process.exitCode = await runDesktopDrag(fromX, fromY, toX, toY, opts);
-  });
+  ).action(lazy(() => import("./commands/desktop.js").then((m) => m.runDesktopDrag)));
 
   withJson(
     withDesktopSession(
@@ -535,9 +434,7 @@ function registerDesktopInputCommands(desktop: Command): void {
         .option("--button <n>", "mouse button (1-9, default 1)")
         .option("--interval <ms>", "delay between the clicks in ms (default 100)"),
     ),
-  ).action(async (x, y, opts) => {
-    process.exitCode = await runDesktopDoubleClick(x, y, opts);
-  });
+  ).action(lazy(() => import("./commands/desktop.js").then((m) => m.runDesktopDoubleClick)));
 
   withJson(
     withDesktopSession(
@@ -546,9 +443,7 @@ function registerDesktopInputCommands(desktop: Command): void {
         .description("Type text into the focused window")
         .argument("<text>", "text to type"),
     ),
-  ).action(async (text, opts) => {
-    process.exitCode = await runDesktopType(text, opts);
-  });
+  ).action(lazy(() => import("./commands/desktop.js").then((m) => m.runDesktopType)));
 
   withJson(
     withDesktopSession(
@@ -557,9 +452,7 @@ function registerDesktopInputCommands(desktop: Command): void {
         .description('Press a key or chord (e.g. "Return", "ctrl+s")')
         .argument("<keys>", "key or chord to press"),
     ),
-  ).action(async (keys, opts) => {
-    process.exitCode = await runDesktopKey(keys, opts);
-  });
+  ).action(lazy(() => import("./commands/desktop.js").then((m) => m.runDesktopKey)));
 }
 
 function registerDesktopCommands(program: Command): void {
@@ -586,6 +479,7 @@ function registerAndroidSessionCommands(android: Command): void {
         ),
     ),
   ).action(async (opts) => {
+    const { runSessionCreate } = await import("./commands/session.js");
     process.exitCode = await runSessionCreate({ ...opts, type: "android" });
   });
 
@@ -600,9 +494,7 @@ function registerAndroidSessionCommands(android: Command): void {
           "wait until guest lowmemorykiller is quiet before installing (0 or omitted: no wait)",
         ),
     ),
-  ).action(async (apk, opts) => {
-    process.exitCode = await runAndroidInstallApk(apk, opts);
-  });
+  ).action(lazy(() => import("./commands/android.js").then((m) => m.runAndroidInstallApk)));
 
   withJson(
     withAndroidTarget(
@@ -616,9 +508,7 @@ function registerAndroidSessionCommands(android: Command): void {
           "wait until guest lowmemorykiller is quiet before launching (0 or omitted: no wait)",
         ),
     ),
-  ).action(async (packageName, opts) => {
-    process.exitCode = await runAndroidLaunchApp(packageName, opts);
-  });
+  ).action(lazy(() => import("./commands/android.js").then((m) => m.runAndroidLaunchApp)));
 
   withJson(
     withAndroidTarget(
@@ -628,9 +518,7 @@ function registerAndroidSessionCommands(android: Command): void {
         .option("--out <path>", "write to an explicit path instead of a run")
         .option("--run <slug>", "run slug (default: android)"),
     ),
-  ).action(async (opts) => {
-    process.exitCode = await runAndroidScreenshot(opts);
-  });
+  ).action(lazy(() => import("./commands/android.js").then((m) => m.runAndroidScreenshot)));
 }
 
 function registerAndroidInputCommands(android: Command): void {
@@ -642,9 +530,7 @@ function registerAndroidInputCommands(android: Command): void {
         .argument("<x>", "x coordinate")
         .argument("<y>", "y coordinate"),
     ),
-  ).action(async (x, y, opts) => {
-    process.exitCode = await runAndroidTap(x, y, opts);
-  });
+  ).action(lazy(() => import("./commands/android.js").then((m) => m.runAndroidTap)));
 
   withJson(
     withAndroidTarget(
@@ -658,6 +544,7 @@ function registerAndroidInputCommands(android: Command): void {
         .argument("[durationMs]", "duration in milliseconds, 0-10000 (device default 300)"),
     ),
   ).action(async (x1, y1, x2, y2, durationMs, opts) => {
+    const { runAndroidSwipe } = await import("./commands/android.js");
     process.exitCode = await runAndroidSwipe({ x1, y1, x2, y2 }, durationMs, opts);
   });
 
@@ -668,25 +555,19 @@ function registerAndroidInputCommands(android: Command): void {
         .description("Type text into the focused field")
         .argument("<text>", "text to type"),
     ),
-  ).action(async (text, opts) => {
-    process.exitCode = await runAndroidType(text, opts);
-  });
+  ).action(lazy(() => import("./commands/android.js").then((m) => m.runAndroidType)));
 
   withJson(
     withAndroidTarget(
       android.command("back").description("Press the back button"),
     ),
-  ).action(async (opts) => {
-    process.exitCode = await runAndroidBack(opts);
-  });
+  ).action(lazy(() => import("./commands/android.js").then((m) => m.runAndroidBack)));
 
   withJson(
     withAndroidTarget(
       android.command("home").description("Press the home button"),
     ),
-  ).action(async (opts) => {
-    process.exitCode = await runAndroidHome(opts);
-  });
+  ).action(lazy(() => import("./commands/android.js").then((m) => m.runAndroidHome)));
 }
 
 function registerAndroidDiagnosticCommands(android: Command): void {
@@ -697,9 +578,7 @@ function registerAndroidDiagnosticCommands(android: Command): void {
         .description("Dump the UI hierarchy as XML")
         .option("--out <path>", "write the XML to a file instead of stdout"),
     ),
-  ).action(async (opts) => {
-    process.exitCode = await runAndroidUiTree(opts);
-  });
+  ).action(lazy(() => import("./commands/android.js").then((m) => m.runAndroidUiTree)));
 
   withJson(
     withAndroidTarget(
@@ -710,9 +589,7 @@ function registerAndroidDiagnosticCommands(android: Command): void {
         .option("--filter <spec>", 'logcat filter spec, e.g. "ActivityManager:I *:S"')
         .option("--clear", "clear the log buffer instead of dumping it"),
     ),
-  ).action(async (opts) => {
-    process.exitCode = await runAndroidLogcat(opts);
-  });
+  ).action(lazy(() => import("./commands/android.js").then((m) => m.runAndroidLogcat)));
 
   withJson(
     withAndroidTarget(
@@ -723,9 +600,7 @@ function registerAndroidDiagnosticCommands(android: Command): void {
         )
         .argument("[args...]", "adb arguments"),
     ),
-  ).action(async (args, opts) => {
-    process.exitCode = await runAndroidAdb(args, opts);
-  });
+  ).action(lazy(() => import("./commands/android.js").then((m) => m.runAndroidAdb)));
 }
 
 function registerAndroidCommands(program: Command): void {
@@ -755,17 +630,13 @@ function registerArtifactCommands(program: Command): void {
       .option("--limitation <text>", "limitation, repeatable", (value: string, previous: string[]) => [...previous, value], [])
       .option("--revision <revision>", "revision assessed")
       .option("--notes <text>", "acceptance notes"),
-  )).action(async (runId, opts) => {
-    process.exitCode = await runArtifactsOutcome(runId, opts);
-  });
+  )).action(lazy(() => import("./commands/artifacts.js").then((m) => m.runArtifactsOutcome)));
 
   withJson(
     withProjectDir(
       artifacts.command("list").description("List recorded runs"),
     ),
-  ).action(async (opts) => {
-    process.exitCode = await runArtifactsList(opts);
-  });
+  ).action(lazy(() => import("./commands/artifacts.js").then((m) => m.runArtifactsList)));
 
   withJson(
     withProjectDir(
@@ -774,9 +645,7 @@ function registerArtifactCommands(program: Command): void {
         .description("Print (and open, when a display is available) a run directory")
         .argument("<runId>", "run id"),
     ),
-  ).action(async (runId, opts) => {
-    process.exitCode = await runArtifactsOpen(runId, opts);
-  });
+  ).action(lazy(() => import("./commands/artifacts.js").then((m) => m.runArtifactsOpen)));
 
   withJson(
     withProjectDir(
@@ -786,18 +655,14 @@ function registerArtifactCommands(program: Command): void {
         .argument("[runId]", "run id")
         .option("--finalize-orphans", "Recover orphaned evidence and session indexes in the configured storage root; stop producers first"),
     ),
-  ).action(async (runId, opts) => {
-    process.exitCode = await runArtifactsReport(runId, opts);
-  });
+  ).action(lazy(() => import("./commands/artifacts.js").then((m) => m.runArtifactsReport)));
 
   withJson(withProjectDir(artifacts.command("export")
     .description("Export derived frames and a pointer track for a lab evidence run")
     .argument("[runId]", "run id (default: latest)")
     .option("--video", "Also create a slideshow with ffmpeg")
     .option("--frame-ms <ms>", "Still frame duration, 40 to 60000 milliseconds (default: 1000)"),
-  )).action(async (runId, opts) => {
-    process.exitCode = await runArtifactsExport(runId, opts);
-  });
+  )).action(lazy(() => import("./commands/artifacts.js").then((m) => m.runArtifactsExport)));
 }
 
 function registerAgentListCommands(agents: Command): void {
@@ -811,9 +676,7 @@ function registerAgentListCommands(agents: Command): void {
         collectConfigPath,
         [] as string[],
       ),
-  ).action(async (opts) => {
-    process.exitCode = await runAgentsList(opts);
-  });
+  ).action(lazy(() => import("./commands/agents.js").then((m) => m.runAgentsList)));
 }
 
 function registerAgentLinkCommands(agents: Command): void {
@@ -835,9 +698,7 @@ function registerAgentLinkCommands(agents: Command): void {
           "also register the pickforge-lab-browser DevTools MCP server " +
             "(it needs a live browser session; existing entries are kept as-is without this flag)",
         ),
-    ).action(async (agent, opts) => {
-      process.exitCode = await runAgentsLink(agent, opts);
-    });
+    ).action(lazy(() => import("./commands/agents.js").then((m) => m.runAgentsLink)));
   }
 
   withJson(
@@ -849,9 +710,7 @@ function registerAgentLinkCommands(agents: Command): void {
         "--config-path <path>",
         "agent config file (overrides the default location)",
       ),
-  ).action(async (agent, opts) => {
-    process.exitCode = await runAgentsUnlink(agent, opts);
-  });
+  ).action(lazy(() => import("./commands/agents.js").then((m) => m.runAgentsUnlink)));
 }
 
 function registerAgentDoctorCommands(agents: Command): void {
@@ -867,9 +726,7 @@ function registerAgentDoctorCommands(agents: Command): void {
         collectConfigPath,
         [] as string[],
       ),
-  ).action(async (opts) => {
-    process.exitCode = await runAgentsDoctorCommand(opts);
-  });
+  ).action(lazy(() => import("./commands/agents.js").then((m) => m.runAgentsDoctorCommand)));
 
   withJson(
     agents
@@ -881,9 +738,7 @@ function registerAgentDoctorCommands(agents: Command): void {
         'MCP server command, split on whitespace (e.g. "pickforge-lab mcp serve")',
       )
       .option("--force", "overwrite an existing custom agent with the same name"),
-  ).action(async (opts) => {
-    process.exitCode = await runAgentsAdd(opts);
-  });
+  ).action(lazy(() => import("./commands/agents.js").then((m) => m.runAgentsAdd)));
 }
 
 function registerAgentCommands(program: Command): void {
@@ -904,6 +759,10 @@ function registerMcpCommands(program: Command): void {
     .command("serve")
     .description("Serve Pickforge tools over MCP (stdio)")
     .action(async () => {
+      const [{ runMcpServe }, { nativeViewerLauncher }] = await Promise.all([
+        import("./commands/mcp.js"),
+        import("./viewer/native.js"),
+      ]);
       process.exitCode = await runMcpServe({ viewerLauncher: nativeViewerLauncher(
         fileURLToPath(new URL("./pickforge-lab.js", import.meta.url)),
       ) });
@@ -921,8 +780,13 @@ function registerUpdateCommand(program: Command): void {
     .option("--check", "report the latest release and change nothing")
     .option("--json", "machine-readable output")
     .action(async (opts) => {
+      const [{ runUpdate }, { runPackageManager }, { httpsFetch, UPDATE_PUBLIC_KEY }] = await Promise.all([
+        import("./commands/update.js"),
+        import("./update/install.js"),
+        import("./update/release.js"),
+      ]);
       process.exitCode = await runUpdate(opts, {
-        fetch: fetchRelease,
+        fetch: httpsFetch(`pickforge/${version}`),
         publicKey: UPDATE_PUBLIC_KEY,
         current: version,
         packageRoot,
@@ -961,8 +825,13 @@ async function updateNotice(action: Command): Promise<void> {
   if (failed || action.opts().json === true || withoutNotice(action)) {
     return;
   }
+  const [{ findInstall }, { afterCommand }, { httpsFetch, UPDATE_PUBLIC_KEY }] = await Promise.all([
+    import("./update/install.js"),
+    import("./update/notice.js"),
+    import("./update/release.js"),
+  ]);
   await afterCommand({
-    fetch: fetchForNotice,
+    fetch: httpsFetch(`pickforge/${version}`, { stoppableDns: true }),
     publicKey: UPDATE_PUBLIC_KEY,
     current: version,
     env: process.env,
