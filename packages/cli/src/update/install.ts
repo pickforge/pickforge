@@ -333,21 +333,17 @@ function restoreText(install: Install, name: string, version: string): string {
   return steps.join(" && ");
 }
 
-/**
- * Installs `@pickforge/brontes@<version>` into the install with its package
- * manager. A legacy `pickforge` package is removed first, because both
- * packages own the `pickforge-lab` and `pickforge-mcp` commands. When the new
- * package then does not install, the legacy one is put back.
- */
-async function installPackage(
-  deps: UpdateDeps,
-  install: Install,
-  version: string,
-  from: string,
-): Promise<void> {
+const LEGACY_BACKUP_DIR = ".pickforge-legacy.prev";
+const LEGACY_BACKUP_LAUNCHER = "pickforge-lab.prev";
+const PACKAGE_BINS = ["brontes-lab", "brontes-mcp", "pickforge-lab", "pickforge-mcp"] as const;
+
+type RunCommand = (cmd: Command, envOverride?: NodeJS.ProcessEnv) => Promise<void>;
+
+function makeRunner(deps: UpdateDeps, install: Install): RunCommand {
   const command = install.manager;
-  const env = command === "bun" ? { ...deps.env, BUN_INSTALL: install.root } : deps.env;
-  const run = async ({ args, text }: Command): Promise<void> => {
+  return async ({ args, text }, envOverride) => {
+    const baseEnv = command === "bun" ? { ...deps.env, BUN_INSTALL: install.root } : deps.env;
+    const env = envOverride === undefined ? baseEnv : { ...baseEnv, ...envOverride };
     let code: number;
     try {
       code = await deps.run(command, args, env);
@@ -358,31 +354,136 @@ async function installPackage(
       throw new Error(`${text} failed with exit code ${code}`);
     }
   };
-  const restore = restoreText(install, install.packageName, from);
-  const legacy = install.packageName !== PACKAGE;
-  if (legacy) {
-    await run(removeCommand(install, install.packageName));
-  }
-  try {
-    await run(packageCommand(install, `${PACKAGE}@${version}`));
-  } catch (error) {
-    if (!legacy) {
-      throw error;
-    }
+}
+
+function saveLegacyBackup(install: Install): { backupDir: string; launcher: string } {
+  const backupDir = path.join(install.binDir, LEGACY_BACKUP_DIR);
+  const launcher = path.join(install.binDir, LEGACY_BACKUP_LAUNCHER);
+  fs.rmSync(backupDir, { recursive: true, force: true });
+  fs.rmSync(launcher, { force: true });
+  fs.cpSync(install.packageRoot, backupDir, { recursive: true });
+  fs.symlinkSync(path.join(backupDir, "dist", "pickforge-lab.js"), launcher);
+  return { backupDir, launcher };
+}
+
+function clearLegacyBackup(backup: { backupDir: string; launcher: string }): void {
+  fs.rmSync(backup.launcher, { force: true });
+  fs.rmSync(backup.backupDir, { recursive: true, force: true });
+}
+
+function removeConflictingBinLinks(binDir: string): void {
+  for (const name of PACKAGE_BINS) {
+    const linkPath = path.join(binDir, name);
+    const stat = fs.lstatSync(linkPath, { throwIfNoEntry: false });
+    if (stat === undefined || !stat.isSymbolicLink()) continue;
     try {
-      await run(packageCommand(install, `${install.packageName}@${from}`));
+      const target = fs.readlinkSync(linkPath);
+      const broken = !fs.existsSync(linkPath);
+      if (broken || target.includes("@pickforge/brontes") || target.includes(`@pickforge${path.sep}brontes`)) {
+        fs.unlinkSync(linkPath);
+      }
     } catch {
-      throw new Error(`${message(error)}. Go back to ${from} with: ${restore}`);
+      // Ignore concurrent cleanup failures; restore verification checks the final state.
     }
-    throw new Error(`${message(error)}. ${install.packageName}@${from} was put back`);
   }
-  // `pickforge-lab` is the command that both packages have.
-  const reported = await versionOf(process.execPath, [path.join(install.binDir, "pickforge-lab")]);
+}
+
+async function stageLegacyReplacement(
+  run: RunCommand,
+  install: Install,
+  version: string,
+  staging: string,
+): Promise<void> {
+  const stageRoot = path.join(staging, "pkg-stage");
+  fs.mkdirSync(path.join(stageRoot, "bin"), { recursive: true });
+  const stagedInstall: Install = { ...install, root: stageRoot, binDir: path.join(stageRoot, "bin") };
+  const envOverride = install.manager === "bun" ? { BUN_INSTALL: stageRoot } : undefined;
+  await run(packageCommand(stagedInstall, `${PACKAGE}@${version}`), envOverride);
+  const stagedLab = path.join(stageRoot, "bin", "pickforge-lab");
+  const reported = await versionOf(process.execPath, [stagedLab]);
   if (reported !== version) {
     throw new Error(
-      `after ${command} finished, pickforge-lab reported "${reported}"; expected ` +
-        `"${version}". Go back to ${from} with: ${restore}`,
+      `staged ${PACKAGE}@${version} reported "${reported}"; expected "${version}". Live install was not changed`,
     );
+  }
+}
+
+async function verifyLiveLab(
+  install: Install,
+  expected: string,
+  from: string,
+  restore: string,
+): Promise<void> {
+  // `pickforge-lab` is the command that both packages have.
+  const reported = await versionOf(process.execPath, [path.join(install.binDir, "pickforge-lab")]);
+  if (reported !== expected) {
+    throw new Error(
+      `after ${install.manager} finished, pickforge-lab reported "${reported}"; expected ` +
+        `"${expected}". Go back to ${from} with: ${restore}`,
+    );
+  }
+}
+
+async function rollbackLegacyInstall(
+  run: RunCommand,
+  install: Install,
+  from: string,
+  restore: string,
+  cause: unknown,
+): Promise<never> {
+  try {
+    await run(removeCommand(install, PACKAGE)).catch(() => {});
+    removeConflictingBinLinks(install.binDir);
+    await run(packageCommand(install, `${install.packageName}@${from}`));
+    const restored = await versionOf(process.execPath, [path.join(install.binDir, "pickforge-lab")]);
+    if (restored !== from) {
+      throw new Error(`restored pickforge-lab reported "${restored}"`);
+    }
+  } catch {
+    throw new Error(`${message(cause)}. Go back to ${from} with: ${restore}`);
+  }
+  throw new Error(`${message(cause)}. ${install.packageName}@${from} was put back`);
+}
+
+/**
+ * Installs `@pickforge/brontes@<version>` into the install with its package
+ * manager. For a legacy `pickforge` install, the new package is staged and
+ * verified in an isolated prefix first, a local recovery backup is saved, then
+ * legacy `pickforge` is swapped out. Any install or version-probe failure
+ * removes partial scoped links and restores the legacy package.
+ */
+async function installPackage(
+  deps: UpdateDeps,
+  install: Install,
+  version: string,
+  from: string,
+  staging: string,
+): Promise<void> {
+  const run = makeRunner(deps, install);
+  const restore = restoreText(install, install.packageName, from);
+  const legacy = install.packageName !== PACKAGE;
+  if (!legacy) {
+    await run(packageCommand(install, `${PACKAGE}@${version}`));
+    await verifyLiveLab(install, version, from, restore);
+    return;
+  }
+
+  await stageLegacyReplacement(run, install, version, staging);
+  const backup = saveLegacyBackup(install);
+  try {
+    await run(removeCommand(install, install.packageName));
+    await run(packageCommand(install, `${PACKAGE}@${version}`));
+    await verifyLiveLab(install, version, from, restore);
+    clearLegacyBackup(backup);
+  } catch (error) {
+    try {
+      await rollbackLegacyInstall(run, install, from, restore, error);
+    } finally {
+      const live = await versionOf(process.execPath, [path.join(install.binDir, "pickforge-lab")]);
+      if (live === from) {
+        clearLegacyBackup(backup);
+      }
+    }
   }
 }
 
@@ -431,7 +532,7 @@ async function installRelease(
     }
     // The binaries are ready. Only now does anything of the install change.
     if (packageBehind) {
-      await installPackage(deps, install, release.version, from);
+      await installPackage(deps, install, release.version, from, staging);
     }
     const kept = staged.map((entry) => replace(entry, release.version));
     return { status: "updated", from, to: release.version, kept, skipped };

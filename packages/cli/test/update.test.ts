@@ -107,11 +107,20 @@ function install(
     packageRoot,
     platform: "linux",
     arch: "x64",
-    // The fake package manager installs the version it is asked for.
+    // The fake package manager installs the version it is asked for into the requested prefix.
     run: async (command, args, env) => {
       runs.push({ command, args, bunInstall: env.BUN_INSTALL });
       if (args[0] === "install" || args[0] === "add") {
-        write(args.at(-1)?.split("@").at(-1) ?? "");
+        const version = args.at(-1)?.split("@").at(-1) ?? "";
+        const prefixIdx = args.indexOf("--prefix");
+        const targetRoot = prefixIdx >= 0 ? args[prefixIdx + 1] : env.BUN_INSTALL;
+        if (targetRoot !== undefined && targetRoot !== root) {
+          const stagedBin = path.join(targetRoot, "bin");
+          fs.mkdirSync(stagedBin, { recursive: true });
+          fs.writeFileSync(path.join(stagedBin, "pickforge-lab"), `console.log("${version}");\n`);
+        } else {
+          write(version);
+        }
       }
       return 0;
     },
@@ -219,29 +228,81 @@ describe("pickforge-lab update", () => {
     const result = await update(deps, false);
 
     expect(result).toMatchObject({ status: "updated", from: "0.7.1", to: "9.9.9", skipped: [] });
-    expect(runs.map(({ args }) => args)).toEqual([
+    // Replacement is staged in an isolated prefix before legacy pickforge is uninstalled.
+    expect(runs).toHaveLength(3);
+    expect(runs[0]?.args.slice(0, 4)).toEqual(["install", "--global", "--engine-strict", "--prefix"]);
+    expect(runs[0]?.args[4]).toContain(".pickforge-update-");
+    expect(runs[0]?.args[5]).toBe("@pickforge/brontes@9.9.9");
+    expect(runs.slice(1).map(({ args }) => args)).toEqual([
       ["uninstall", "--global", "--prefix", root, "pickforge"],
       ["install", "--global", "--engine-strict", "--prefix", root, "@pickforge/brontes@9.9.9"],
     ]);
+    expect(fs.existsSync(path.join(binDir, "pickforge-lab.prev"))).toBe(false);
     // A release without `brontes-*` assets still updates `brontes` from the legacy asset.
     for (const name of ["brontes", "pickforge"]) {
       expect(read(path.join(binDir, name))).toBe(read(path.join(FIXTURES, "pickforge-linux-x86_64")));
     }
   });
 
-  it("puts a legacy package back when @pickforge/brontes does not install", async () => {
-    const { root, deps, runs } = install("bun", [], true);
-    const failing: UpdateDeps["run"] = async (command, args, env) =>
-      args.at(-1)?.startsWith("@pickforge/brontes@") ? 1 : deps.run(command, args, env);
+  it("leaves a legacy install untouched when staging @pickforge/brontes fails (S3)", async () => {
+    const { binDir, deps, runs } = install("bun", [], true);
+    const failing: UpdateDeps["run"] = async (command, args, env) => {
+      runs.push({ command, args, bunInstall: env.BUN_INSTALL });
+      return 1;
+    };
 
-    await expect(update({ ...deps, run: failing }, false)).rejects.toThrow(
+    await expect(update({ ...deps, run: failing }, false)).rejects.toThrow("failed with exit code 1");
+    expect(runs).toHaveLength(1);
+    expect(runs[0]?.args).toEqual(["add", "--global", "@pickforge/brontes@9.9.9"]);
+    expect(runs[0]?.bunInstall).toContain(".pickforge-update-");
+    expect(fs.existsSync(path.join(binDir, "pickforge-lab"))).toBe(true);
+  });
+
+  it("cleans conflicting scoped bin links and puts legacy pickforge back on live failure (S1)", async () => {
+    const { root, binDir, deps, runs } = install("npm", [], true);
+    const partialScopedDir = path.join(root, "lib", "node_modules", "@pickforge", "brontes", "dist");
+    const run: UpdateDeps["run"] = async (command, args, env) => {
+      const prefixIdx = args.indexOf("--prefix");
+      const targetRoot = prefixIdx >= 0 ? args[prefixIdx + 1] : undefined;
+      if (args[0] === "install" && targetRoot === root && args.at(-1) === "@pickforge/brontes@9.9.9") {
+        runs.push({ command, args, bunInstall: env.BUN_INSTALL });
+        // Simulate partial npm install leaving conflicting bin symlink before failing.
+        fs.mkdirSync(partialScopedDir, { recursive: true });
+        fs.writeFileSync(path.join(partialScopedDir, "pickforge-lab.js"), 'console.log("broken");\n');
+        fs.rmSync(path.join(binDir, "pickforge-lab"), { force: true });
+        fs.symlinkSync(path.join(partialScopedDir, "pickforge-lab.js"), path.join(binDir, "pickforge-lab"));
+        return 1;
+      }
+      if (args[0] === "install" && targetRoot === root && args.at(-1) === "pickforge@0.7.1") {
+        // Real npm fails with EEXIST if the conflicting scoped symlink is still in binDir.
+        if (fs.lstatSync(path.join(binDir, "pickforge-lab"), { throwIfNoEntry: false }) !== undefined) {
+          return 1;
+        }
+        fs.symlinkSync(path.join(deps.packageRoot, "dist", "pickforge-lab.js"), path.join(binDir, "pickforge-lab"));
+      }
+      return deps.run(command, args, env);
+    };
+
+    await expect(update({ ...deps, run }, false)).rejects.toThrow(
       "failed with exit code 1. pickforge@0.7.1 was put back",
     );
-    expect(runs.map(({ args }) => args)).toEqual([
-      ["remove", "--global", "pickforge"],
-      ["add", "--global", "pickforge@0.7.1"],
-    ]);
-    expect(runs.every(({ bunInstall }) => bunInstall === root)).toBe(true);
+    expect(runs.some(({ args }) => args[0] === "uninstall" && args.at(-1) === "@pickforge/brontes")).toBe(true);
+    expect(fs.existsSync(path.join(binDir, "pickforge-lab.prev"))).toBe(false);
+  });
+
+  it("rolls back legacy pickforge when post-install version verification fails (S2)", async () => {
+    const { root, deps, runs, write } = install("bun", [], true);
+    const run: UpdateDeps["run"] = async (command, args, env) => {
+      if (args[0] === "add" && env.BUN_INSTALL === root && args.at(-1) === "@pickforge/brontes@9.9.9") {
+        runs.push({ command, args, bunInstall: env.BUN_INSTALL });
+        write("0.0.0");
+        return 0;
+      }
+      return deps.run(command, args, env);
+    };
+
+    await expect(update({ ...deps, run }, false)).rejects.toThrow("pickforge@0.7.1 was put back");
+    expect(runs.at(-1)?.args).toEqual(["add", "--global", "pickforge@0.7.1"]);
   });
 
   it.each([
