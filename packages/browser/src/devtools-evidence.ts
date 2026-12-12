@@ -536,6 +536,224 @@ function redactQuotedJsonStrings(
   return cursor === 0 ? value : out + value.slice(cursor);
 }
 
+function skipAsciiWhitespace(text: string, start: number): number {
+  let i = start;
+  while (i < text.length && /\s/.test(text[i]!)) i += 1;
+  return i;
+}
+
+function scanPrimitiveEnd(text: string, start: number, stopAtQuote: boolean): number {
+  let i = start;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "," || ch === "}" || ch === "]" || /\s/.test(ch)) break;
+    if (stopAtQuote && ch === '"') break;
+    i += 1;
+  }
+  return i;
+}
+
+function scanRawJsonValueEnd(
+  text: string,
+  start: number,
+  budget: ScanBudget,
+): number {
+  const ch = text[start];
+  if (ch === '"') {
+    const end = skipJsonString(text, start, budget);
+    return end < 0 ? text.length : end + 1;
+  }
+  if (ch === "{" || ch === "[") {
+    const end = findBalancedJsonEnd(text, start, budget);
+    return end < 0 ? text.length : end + 1;
+  }
+  return scanPrimitiveEnd(text, start, false);
+}
+
+function decodeJsonKey(slice: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(slice);
+    return typeof parsed === "string" ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+interface ValueSpan {
+  start: number;
+  end: number;
+}
+
+function matchRawSecretValueSpan(
+  value: string,
+  pos: number,
+  budget: ScanBudget,
+): ValueSpan | undefined {
+  if (value[pos] !== '"') return undefined;
+  const keyEnd = skipJsonString(value, pos, budget);
+  if (keyEnd < 0) return undefined;
+  const colon = skipAsciiWhitespace(value, keyEnd + 1);
+  if (value[colon] !== ":") return undefined;
+  const key = decodeJsonKey(value.slice(pos, keyEnd + 1));
+  if (key === undefined || !isStructuredSecretKey(key)) return undefined;
+  const valStart = skipAsciiWhitespace(value, colon + 1);
+  if (valStart >= value.length) return undefined;
+  const valEnd = scanRawJsonValueEnd(value, valStart, budget);
+  return valEnd > valStart ? { start: valStart, end: valEnd } : undefined;
+}
+
+function redactTruncatedRawJsonSecrets(
+  value: string,
+  budget: ScanBudget,
+): string {
+  if (!value.includes(":") || !value.includes('"')) return value;
+  let out = "";
+  let cursor = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const span = matchRawSecretValueSpan(value, i, budget);
+    if (budget.remaining < 0) return `${out}${value.slice(cursor, i)}[REDACTED]`;
+    if (span === undefined) continue;
+    out += `${value.slice(cursor, span.start)}"[REDACTED]"`;
+    cursor = span.end;
+    i = span.end - 1;
+  }
+  return cursor === 0 ? value : out + value.slice(cursor);
+}
+
+function escapedQuoteLen(text: string, pos: number): number {
+  if (text.startsWith('\\"', pos)) return 2;
+  if (text.slice(pos, pos + 6).toLowerCase() === "\\u0022") return 6;
+  return 0;
+}
+
+function countPrecedingBackslashes(text: string, pos: number): number {
+  let count = 0;
+  while (pos - 1 - count >= 0 && text[pos - 1 - count] === "\\") count += 1;
+  return count;
+}
+
+function skipEscapedJsonString(
+  text: string,
+  start: number,
+  openLen: number,
+  budget: ScanBudget,
+): number {
+  let i = start + openLen;
+  while (i < text.length) {
+    if (--budget.remaining < 0) return -1;
+    const ch = text[i]!;
+    if (ch === '"') {
+      const slashes = countPrecedingBackslashes(text, i);
+      if (slashes % 2 === 0) return i;
+      if (slashes % 4 === 1) return i + 1;
+    } else if (
+      text.slice(i, i + 6).toLowerCase() === "\\u0022" &&
+      countPrecedingBackslashes(text, i) % 2 === 0
+    ) {
+      return i + 6;
+    }
+    i += 1;
+  }
+  return text.length;
+}
+
+function unescapedQuoteTokenLen(text: string, pos: number): number {
+  return countPrecedingBackslashes(text, pos) % 2 === 0
+    ? escapedQuoteLen(text, pos)
+    : 0;
+}
+
+function scanEscapedContainerEnd(
+  text: string,
+  start: number,
+  budget: ScanBudget,
+): number {
+  const stack: string[] = [];
+  for (let i = start; i < text.length; i += 1) {
+    if (--budget.remaining < 0) return -1;
+    const qLen = unescapedQuoteTokenLen(text, i);
+    if (qLen > 0) {
+      const end = skipEscapedJsonString(text, i, qLen, budget);
+      if (end < 0) return -1;
+      i = end - 1;
+      continue;
+    }
+    if (text[i] === '"') return i;
+    const step = stepBalancedDelimiter(stack, text[i]!);
+    if (step === "done") return i + 1;
+    if (step === "mismatch") return text.length;
+  }
+  return text.length;
+}
+
+function scanEscapedJsonValueEnd(
+  text: string,
+  start: number,
+  budget: ScanBudget,
+): number {
+  const qLen = escapedQuoteLen(text, start);
+  if (qLen > 0) return skipEscapedJsonString(text, start, qLen, budget);
+  const ch = text[start];
+  if (ch === "{" || ch === "[") {
+    return scanEscapedContainerEnd(text, start, budget);
+  }
+  return scanPrimitiveEnd(text, start, true);
+}
+
+function matchEscapedJsonKey(
+  value: string,
+  pos: number,
+  budget: ScanBudget,
+): { key: string; keyEnd: number } | undefined {
+  const openLen = unescapedQuoteTokenLen(value, pos);
+  if (openLen === 0) return undefined;
+  const end = skipEscapedJsonString(value, pos, openLen, budget);
+  if (end < 0 || end <= pos + openLen) return undefined;
+  const closeLen = value.endsWith('\\"', end)
+    ? 2
+    : value.slice(end - 6, end).toLowerCase() === "\\u0022"
+      ? 6
+      : 0;
+  if (closeLen === 0) return undefined;
+  const key = decodeJsonKey(`"${value.slice(pos + openLen, end - closeLen)}"`);
+  return key === undefined ? undefined : { key, keyEnd: end };
+}
+
+function matchEscapedSecretValueSpan(
+  value: string,
+  pos: number,
+  budget: ScanBudget,
+): ValueSpan | undefined {
+  const matched = matchEscapedJsonKey(value, pos, budget);
+  if (matched === undefined || !isStructuredSecretKey(matched.key)) {
+    return undefined;
+  }
+  const colon = skipAsciiWhitespace(value, matched.keyEnd);
+  if (value[colon] !== ":") return undefined;
+  const valStart = skipAsciiWhitespace(value, colon + 1);
+  if (valStart >= value.length) return undefined;
+  const valEnd = scanEscapedJsonValueEnd(value, valStart, budget);
+  return valEnd > valStart ? { start: valStart, end: valEnd } : undefined;
+}
+
+function redactTruncatedEscapedJsonSecrets(
+  value: string,
+  budget: ScanBudget,
+): string {
+  if (!value.includes(":") || !ESCAPED_QUOTE_RE.test(value)) return value;
+  let out = "";
+  let cursor = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const span = matchEscapedSecretValueSpan(value, i, budget);
+    if (budget.remaining < 0) return `${out}${value.slice(cursor, i)}[REDACTED]`;
+    if (span === undefined) continue;
+    out += `${value.slice(cursor, span.start)}\\"[REDACTED]\\"`;
+    cursor = span.end;
+    i = span.end - 1;
+  }
+  return cursor === 0 ? value : out + value.slice(cursor);
+}
+
 function redactStructuredString(value: string, depth = 0): string {
   if (depth >= MAX_EMBEDDED_JSON_DEPTH) return "[REDACTED]";
   const trimmed = value.trim();
@@ -550,7 +768,12 @@ function redactStructuredString(value: string, depth = 0): string {
   const budget: ScanBudget = { remaining: MAX_EMBEDDED_JSON_SCAN_STEPS };
   const afterRaw = redactRawJsonContainers(value, depth, budget);
   const afterQuoted = redactQuotedJsonStrings(afterRaw, depth, budget);
-  return redactSecrets(afterQuoted);
+  const afterTruncatedRaw = redactTruncatedRawJsonSecrets(afterQuoted, budget);
+  const afterTruncatedEscaped = redactTruncatedEscapedJsonSecrets(
+    afterTruncatedRaw,
+    budget,
+  );
+  return redactSecrets(afterTruncatedEscaped);
 }
 
 function redactStructuredValue(
