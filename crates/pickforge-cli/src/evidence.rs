@@ -50,6 +50,7 @@ pub enum CheckStatus {
     Passed,
     Failed,
     Skipped,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Deserialize)]

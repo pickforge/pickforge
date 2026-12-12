@@ -371,12 +371,133 @@ describe("android tools (fake adb)", () => {
         'TextView "token=[REDACTED]" pkg=a.b [0,70][100,90]',
     });
     expect(JSON.stringify(result)).not.toContain(PLANTED_TOKEN);
+    expect(report.accessibility).toMatchObject({
+      heuristic: true,
+      density: 420,
+      clickableNodes: 1,
+      counts: { smallTouchTarget: 1, unlabeledClickable: 0, unmeasuredBounds: 0 },
+      unknown: { clipping: "unknown", overlap: "unknown", contrast: "unknown" },
+    });
     expect(adbLogLines(adbLog)).toEqual([
       `-s ${FAKE_SERIAL} shell uiautomator dump /sdcard/pickforge-lab-ui.xml`,
       `-s ${FAKE_SERIAL} exec-out cat /sdcard/pickforge-lab-ui.xml`,
       `-s ${FAKE_SERIAL} shell rm -f /sdcard/pickforge-lab-ui.xml`,
       `-s ${FAKE_SERIAL} shell wm density`,
     ]);
+
+    const withoutA11y = parseToolJson(
+      await lab.client.callTool({
+        name: "android_get_ui_tree",
+        arguments: { accessibility: false },
+      }),
+    );
+    expect(withoutA11y.ok).toBe(true);
+    expect(withoutA11y.accessibility).toBeUndefined();
+  });
+
+  it("reports unknown touch-target status when screen density is unavailable", async () => {
+    const result = await lab.client.callTool({
+      name: "android_get_ui_tree",
+      arguments: {},
+    });
+    const report = parseToolJson(result);
+    expect(report.ok).toBe(true);
+    expect(report.density).toBeNull();
+    expect(report.accessibility).toMatchObject({
+      heuristic: true,
+      density: null,
+      unknown: { clipping: "unknown", overlap: "unknown", contrast: "unknown" },
+    });
+    const checks = report.accessibility.checks as Array<{
+      name: string;
+      status: string;
+    }>;
+    expect(
+      checks.find((c) => c.name === "heuristic:android-small-touch-target")?.status,
+    ).toBe("unknown");
+    expect(JSON.stringify(report.accessibility)).not.toContain(PLANTED_TOKEN);
+  });
+
+  it("applies maxChars across both the compact tree and accessibility findings", async () => {
+    const buttons = Array.from(
+      { length: 30 },
+      (_, i) =>
+        `<node class="android.widget.ImageButton" resource-id="a.b:id/btn_${i}" ` +
+        `package="a.b" clickable="true" bounds="[0,${i * 20}][20,${i * 20 + 20}]" />`,
+    ).join("");
+    const xmlFile = path.join(dirs.root, "many-findings.xml");
+    fs.writeFileSync(
+      xmlFile,
+      `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0">${buttons}</hierarchy>`,
+    );
+    writeScript(
+      path.join(dirs.root, "adb-sdk", "platform-tools", "adb"),
+      [
+        'PATH="/usr/bin:/bin:$PATH"',
+        `printf '%s\\n' "$*" >> "${adbLog}"`,
+        'case "$*" in',
+        '  *"uiautomator dump"*) echo dumped ;;',
+        `  *"cat /sdcard/pickforge-lab-ui.xml"*) cat '${xmlFile}' ;;`,
+        '  *"wm density"*) echo "Physical density: 160" ;;',
+        "esac",
+        "exit 0",
+      ].join("\n"),
+    );
+
+    const mid = await lab.client.callTool({
+      name: "android_get_ui_tree",
+      arguments: { maxChars: 2_500 },
+    });
+    const midReport = parseToolJson(mid);
+    const midTree = (mid as { content: Array<{ text: string }> }).content[1]!.text;
+    const midA11yChars = JSON.stringify(
+      { accessibility: midReport.accessibility },
+      null,
+      2,
+    ).length;
+    expect(midReport.ok).toBe(true);
+    expect(midReport.truncated).toBe(true);
+    expect(midReport.accessibility.totalFindings).toBe(60);
+    expect(midReport.accessibility.truncatedFindings).toBe(true);
+    expect(midReport.accessibility.notice).toContain("Raise maxChars");
+    expect(midA11yChars + midTree.length).toBeLessThanOrEqual(2_500);
+
+    const tiny = await lab.client.callTool({
+      name: "android_get_ui_tree",
+      arguments: { maxChars: 1_000 },
+    });
+    const tinyReport = parseToolJson(tiny);
+    const tinyTree = (tiny as { content: Array<{ text: string }> }).content[1]!.text;
+    const tinyA11yChars = JSON.stringify(
+      { accessibility: tinyReport.accessibility },
+      null,
+      2,
+    ).length;
+    expect(tinyReport.ok).toBe(true);
+    expect(tinyReport.truncated).toBe(true);
+    expect(tinyReport.accessibility.findings).toEqual([]);
+    expect(tinyReport.accessibility.truncatedFindings).toBe(true);
+    expect(tinyReport.accessibility.truncatedChecks).toBe(true);
+    expect(tinyReport.accessibility.notice).toContain("0 of 60");
+    expect(tinyA11yChars + tinyTree.length).toBeLessThanOrEqual(1_000);
+
+    // Raising maxChars returns all 60 findings without a hidden 50-finding cap.
+    const large = await lab.client.callTool({
+      name: "android_get_ui_tree",
+      arguments: { maxChars: 40_000 },
+    });
+    const largeReport = parseToolJson(large);
+    const largeTree = (large as { content: Array<{ text: string }> }).content[1]!.text;
+    const largeA11yChars = JSON.stringify(
+      { accessibility: largeReport.accessibility },
+      null,
+      2,
+    ).length;
+    expect(largeReport.ok).toBe(true);
+    expect(largeReport.truncated).toBe(false);
+    expect(largeReport.accessibility.findings).toHaveLength(60);
+    expect(largeReport.accessibility.truncatedFindings).toBe(false);
+    expect(largeA11yChars + largeTree.length).toBeLessThanOrEqual(40_000);
   });
 
   it("returns raw ui tree xml on request, redacted and size limited", async () => {

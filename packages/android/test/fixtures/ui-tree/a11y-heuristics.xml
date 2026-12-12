@@ -1,0 +1,30 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node class="android.widget.FrameLayout" package="com.example.shop" clickable="false" bounds="[0,0][420,900]">
+    <!-- 1. Inherited label from nested non-clickable TextView (48dp at 160dpi, <48dp at 420dpi) -->
+    <node class="android.widget.LinearLayout" resource-id="com.example.shop:id/row_shipping" package="com.example.shop" text="" content-desc="" clickable="true" bounds="[0,0][320,72]">
+      <node class="android.widget.FrameLayout" package="com.example.shop" clickable="false" bounds="[12,12][280,60]">
+        <node class="android.widget.TextView" package="com.example.shop" text="Shipping address" clickable="false" bounds="[12,12][280,60]" />
+      </node>
+    </node>
+
+    <!-- 2. Inherited label from non-clickable ImageView content-desc (126x126px = 48dp at 420dpi) -->
+    <node class="android.widget.FrameLayout" resource-id="com.example.shop:id/banner_btn" package="com.example.shop" text="" content-desc="" clickable="true" bounds="[0,80][126,206]">
+      <node class="android.widget.ImageView" package="com.example.shop" text="" content-desc="Promotional offer" clickable="false" bounds="[10,90][116,196]" />
+    </node>
+
+    <!-- 3. Own hint label on clickable EditText (125x126px = 47.6x48dp at 420dpi -> small width) -->
+    <node class="android.widget.EditText" resource-id="com.example.shop:id/promo_code" package="com.example.shop" text="" content-desc="" hint="Promo code" clickable="true" bounds="[140,80][265,206]" />
+
+    <!-- 4. Nested clickable: labeled outer card + small unlabeled inner action button -->
+    <node class="android.widget.LinearLayout" resource-id="com.example.shop:id/item_card" package="com.example.shop" text="" content-desc="" clickable="true" bounds="[0,220][420,380]">
+      <node class="android.widget.TextView" package="com.example.shop" text="Wireless headphones" clickable="false" bounds="[16,240][300,300]" />
+      <node class="android.widget.ImageButton" resource-id="com.example.shop:id/remove_item" package="com.example.shop" text="   " content-desc="" clickable="true" bounds="[360,260][396,296]" />
+    </node>
+
+    <!-- 5. Nested clickable: unlabeled outer clickable wrapping ONLY a labeled inner clickable -->
+    <node class="android.view.ViewGroup" resource-id="com.example.shop:id/outer_wrapper" package="com.example.shop" text="" content-desc="" clickable="true" bounds="[0,400][420,560]">
+      <node class="android.widget.Button" resource-id="com.example.shop:id/pay_now" package="com.example.shop" text="Pay now" clickable="true" bounds="[16,420][300,548]" />
+    </node>
+  </node>
+</hierarchy>

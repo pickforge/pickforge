@@ -516,7 +516,7 @@ function registerAndroidTool8(server: McpServer, ctx: ServerContext): void {
 async function readUiTree(
   target: AndroidTarget,
   ctx: ServerContext,
-  args: { raw?: boolean; maxChars?: number },
+  args: { raw?: boolean; maxChars?: number; accessibility?: boolean },
 ): Promise<ToolReport> {
   const xml = await getUiTree({ serial: target.serial, env: ctx.env });
   const density = await getScreenDensity({ serial: target.serial, env: ctx.env });
@@ -534,6 +534,8 @@ async function readUiTree(
   const { tree, ...compact } = compactUiTree(xml, {
     maxChars: args.maxChars,
     redact: redactSecrets,
+    density,
+    accessibility: args.accessibility ?? true,
   });
   return {
     data: { ...targetData(target), format: "compact", density, ...compact },
@@ -551,8 +553,13 @@ function registerAndroidTool9(server: McpServer, ctx: ServerContext): void {
         "compact tree follows the JSON summary: one line per node with text, " +
         "a label (desc), a resource id or an action, indented under its kept " +
         "ancestors. Bounds are [left,top][right,bottom] in device pixels, " +
-        "ready for android_tap; dp = px * 160 / density. Pass raw=true for " +
-        "the full XML. Output over maxChars is cut and marked truncated.",
+        "ready for android_tap; dp = px * 160 / density. Compact output also " +
+        "includes heuristic accessibility findings (clickable targets <48dp " +
+        "and unlabeled clickables) with clipping, overlap, and contrast " +
+        "reported as unknown; use Google's Accessibility Test Framework (ATF) " +
+        "for authoritative native coverage (axe covers web content only). " +
+        "Pass raw=true for the full XML. Output over maxChars is cut and " +
+        "marked truncated.",
       inputSchema: {
         ...targetArgs,
         raw: z
@@ -568,6 +575,13 @@ function registerAndroidTool9(server: McpServer, ctx: ServerContext): void {
           .describe(
             `Output size limit in characters (default ${DEFAULT_COMPACT_MAX_CHARS}, ` +
               `raw ${DEFAULT_RAW_MAX_CHARS})`,
+          ),
+        accessibility: z
+          .boolean()
+          .optional()
+          .describe(
+            "Include heuristic accessibility findings and #352-compatible checks " +
+              "in compact output (default true; ignored when raw=true)",
           ),
       },
     },
