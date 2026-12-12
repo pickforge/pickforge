@@ -135,7 +135,21 @@ reset_android_state() {
 }
 trap reset_android_state EXIT
 
-# Case 1: Phone baseline
+# Case 1: Phone baseline (apply 1.0 font, light mode, LTR explicitly and verify
+# observed state; cleanup restores the pre-run baselines saved above).
+CHANGED_FONT_SCALE=1
+adb -s "$SERIAL" shell settings put system font_scale 1.0
+CHANGED_NIGHT=1
+adb -s "$SERIAL" shell cmd uimode night no
+if [[ "$HAVE_ORIG_APP_LOCALES" -eq 1 && -n "$ORIG_APP_LOCALES" ]]; then
+  adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG"
+  CHANGED_APP_LOCALES=1
+fi
+CHANGED_FORCE_RTL=1
+adb -s "$SERIAL" shell settings put global debug.force_rtl 0
+adb -s "$SERIAL" shell am force-stop "$PKG"
+adb -s "$SERIAL" shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 >/dev/null
+# On a foldable AVD that started unfolded, fold it first (and arm --reset after success).
 pickforge-lab android device-state --session "$SESSION" --json
 # ... run journey, capture screenshot + UI tree + logcat ...
 
@@ -274,7 +288,21 @@ reset_state() {
 }
 trap reset_state EXIT
 
-# 1. Phone baseline
+# 1. Phone baseline (apply 1.0 font, light mode, LTR explicitly so an emulator
+# that started dark or scaled is never mislabeled as a phone baseline).
+CHANGED_FONT_SCALE=1
+adb -s "$SERIAL" shell settings put system font_scale 1.0
+CHANGED_NIGHT=1
+adb -s "$SERIAL" shell cmd uimode night no
+if [[ "$HAVE_ORIG_APP_LOCALES" -eq 1 && -n "$ORIG_APP_LOCALES" ]]; then
+  adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG"
+  CHANGED_APP_LOCALES=1
+fi
+CHANGED_FORCE_RTL=1
+adb -s "$SERIAL" shell settings put global debug.force_rtl 0
+adb -s "$SERIAL" shell am force-stop "$PKG"
+# Verify observed posture/geometry from device-state before running Case 1.
+pickforge-lab android device-state --session "$SESSION" --json
 maestro --device "$SERIAL" test "$FLOW"
 
 # 2. Unfolded foldable
@@ -380,8 +408,16 @@ if [[ -z "${DISPLAY:-}" || -z "${XDG_CONFIG_HOME:-}" ]]; then
   exit 1
 fi
 
-ORIG_XRDB="$(xrdb -query 2>/dev/null || true)"
-ORIG_COLOR_SCHEME="$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null || true)"
+HAVE_ORIG_XRDB=0
+ORIG_XRDB=""
+if ORIG_XRDB="$(xrdb -query 2>/dev/null)"; then
+  HAVE_ORIG_XRDB=1
+fi
+HAVE_ORIG_COLOR_SCHEME=0
+ORIG_COLOR_SCHEME=""
+if ORIG_COLOR_SCHEME="$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null)" && [[ -n "$ORIG_COLOR_SCHEME" ]]; then
+  HAVE_ORIG_COLOR_SCHEME=1
+fi
 CHANGED_XRDB=0
 CHANGED_COLOR_SCHEME=0
 APP_PID=""
@@ -422,11 +458,12 @@ reset_desktop_state() {
 }
 trap reset_desktop_state EXIT
 
-# Stress launch: 2x scale, dark theme, RTL locale (requires launching a fresh app process)
-if printf 'Xft.dpi: 192\n' | xrdb -merge; then
+# Stress launch: 2x scale, dark theme, RTL locale (requires launching a fresh app process).
+# Gate each session-wide write on a successful baseline read so cleanup can always restore it.
+if [[ "$HAVE_ORIG_XRDB" -eq 1 ]] && printf 'Xft.dpi: 192\n' | xrdb -merge; then
   CHANGED_XRDB=1
 fi
-if gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' 2>/dev/null; then
+if [[ "$HAVE_ORIG_COLOR_SCHEME" -eq 1 ]] && gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' 2>/dev/null; then
   CHANGED_COLOR_SCHEME=1
 fi
 
