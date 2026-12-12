@@ -63,7 +63,7 @@ export class NativeRequests {
       const binary = findOnPath("notify-send", this.options.env);
       if (binary !== null) {
         // Never persist argv, command output, or notification errors.
-        void runCommand(binary, ["--app-name=Pickforge", "--urgency=normal", "Pickforge needs your help", Array.from(message).slice(0, 120).join("").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")],
+        void runCommand(binary, ["--app-name=Pickforge Brontes", "--urgency=normal", "Pickforge Brontes needs your help", Array.from(message).slice(0, 120).join("").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")],
           { env: this.options.env, cleanEnv: true, timeoutMs: 2_000 }).catch(() => {});
       }
       return requestId;

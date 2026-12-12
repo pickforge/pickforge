@@ -23,7 +23,7 @@ const LABEL_MAX_CHARS = 256;
 const TITLE_MAX_CHARS = 80;
 /** Control, format, bidi and line or paragraph separator characters. */
 const HIDDEN_CHARACTERS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
-const TITLE = "Pickforge viewer";
+const TITLE = "Pickforge Brontes viewer";
 /** Consecutive failed status probes that mean the bridge is gone for good. */
 const MAX_PROBE_FAILURES = 2;
 

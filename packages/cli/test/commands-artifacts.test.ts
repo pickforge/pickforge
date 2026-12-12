@@ -138,7 +138,7 @@ describe("pickforge-lab artifacts", () => {
       env,
     );
     expect(result.code).toBe(0);
-    expect(result.stdout).toContain("# Pickforge run 20260609-120000-synthetic");
+    expect(result.stdout).toContain("# Pickforge Brontes run 20260609-120000-synthetic");
     expect(result.stdout).toContain("- Status: completed");
     expect(result.stdout).toContain("- Session: desk-12345678");
     expect(result.stdout).toContain(
