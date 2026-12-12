@@ -40,7 +40,7 @@ import {
   teardownAndroidSession,
 } from "../src/index.js";
 import { stopEmulator } from "../src/emulator.js";
-import { holdTestPortLock } from "./port-lock.js";
+import { holdFreeConsoleWindow } from "./port-lock.js";
 
 const tmpRoot = fs.mkdtempSync(
   path.join(os.tmpdir(), "pickforge-lab-android-reaper-"),
@@ -57,14 +57,9 @@ fs.mkdirSync(avdHome, { recursive: true });
 fs.writeFileSync(path.join(avdHome, "pickforge-avd.ini"), "avd.ini.encoding=UTF-8\n");
 const toolEnv: EnvLike = { PATH: "", ANDROID_AVD_HOME: avdHome };
 
-/**
- * A test-private console port, clear of the 5554-5562 ports a real emulator
- * on this machine would hold and of the windows the other android tests use.
- */
-const BASE = 5648;
-
-// The window is host-global; see port-lock.ts (#293).
-holdTestPortLock("reaper");
+// Dynamically claim 2 contiguous host-free console ports in beforeAll (#293, #519).
+const ports = holdFreeConsoleWindow(2);
+const basePort = (): number => ports.base;
 
 afterAll(() => {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -87,7 +82,7 @@ function makeFakeSdk(): string {
       "#!/bin/sh",
       'case "$*" in',
       "  *getprop*) echo 1 ;;",
-      `  devices) printf "List of devices attached\\nemulator-${BASE}\\tdevice\\n" ;;`,
+      `  devices) printf "List of devices attached\\nemulator-${basePort()}\\tdevice\\n" ;;`,
       '  *"emu kill"*) exit 0 ;;',
       "esac",
       "exit 0",
@@ -103,7 +98,7 @@ describe("android reaper tracking", () => {
       projectDir,
       registryEnv,
       sdk,
-      port: BASE,
+      port: basePort(),
       env: toolEnv,
       bootPollIntervalMs: 20,
       bootTimeoutMs: 5_000,
@@ -173,7 +168,7 @@ describe("android-only teardown lock (#321)", () => {
       projectDir,
       registryEnv,
       sdk,
-      port: BASE + 2,
+      port: basePort() + 2,
       env: toolEnv,
       bootPollIntervalMs: 20,
       bootTimeoutMs: 5_000,

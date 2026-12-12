@@ -22,7 +22,7 @@ import {
   getAndroidSessionStatus,
   teardownAndroidSession,
 } from "../src/index.js";
-import { holdTestPortLock } from "./port-lock.js";
+import { holdFreeConsoleWindow } from "./port-lock.js";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pickforge-lab-android-sess-"));
 const home = path.join(tmpRoot, "home");
@@ -37,15 +37,9 @@ fs.mkdirSync(avdHome, { recursive: true });
 fs.writeFileSync(path.join(avdHome, "pickforge-avd.ini"), "avd.ini.encoding=UTF-8\n");
 const toolEnv: EnvLike = { PATH: "", ANDROID_AVD_HOME: avdHome };
 
-/**
- * A test-private console-port window, clear of the 5554-5562 ports a real
- * emulator on this machine would hold and of the window emulator.test.ts
- * uses. Every explicit port below is derived from this base.
- */
-const BASE = 5640;
-
-// The window is host-global; see port-lock.ts (#293).
-holdTestPortLock("session");
+// Dynamically claim 4 contiguous host-free console ports in beforeAll (#293, #519).
+const ports = holdFreeConsoleWindow(4);
+const basePort = (): number => ports.base;
 
 afterAll(() => {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -71,7 +65,7 @@ function makeFakeSdk(opts: { bootCompleted: string }): string {
       "#!/bin/sh",
       'case "$*" in',
       `  *getprop*) echo ${opts.bootCompleted} ;;`,
-      `  devices) printf "List of devices attached\\nemulator-${BASE}\\tdevice\\n" ;;`,
+      `  devices) printf "List of devices attached\\nemulator-${basePort()}\\tdevice\\n" ;;`,
       '  *"emu kill"*) exit 0 ;;',
       "esac",
       "exit 0",
@@ -89,15 +83,15 @@ describe("createAndroidSession", () => {
         projectDir,
         registryEnv,
         sdk,
-        port: BASE,
+        port: basePort(),
         env: toolEnv,
         bootPollIntervalMs: 20,
         bootTimeoutMs: 5_000,
       });
       try {
         expect(session.avdName).toBe("pickforge-avd");
-        expect(session.serial).toBe(`emulator-${BASE}`);
-        expect(session.consolePort).toBe(BASE);
+        expect(session.serial).toBe(`emulator-${basePort()}`);
+        expect(session.consolePort).toBe(basePort());
         expect(isPidAlive(session.emulatorPid)).toBe(true);
         expect(session.logDir).toBe(androidSessionLogDir(session.id, registryEnv));
         expect(fs.existsSync(session.logPath)).toBe(true);
@@ -106,9 +100,9 @@ describe("createAndroidSession", () => {
         expect(record?.status).toBe("running");
         expect(record?.android).toEqual({
           avdName: "pickforge-avd",
-          serial: `emulator-${BASE}`,
+          serial: `emulator-${basePort()}`,
           emulatorPid: session.emulatorPid,
-          consolePort: BASE,
+          consolePort: basePort(),
           bootMode: "unknown",
           readOnly: false,
         });
@@ -133,7 +127,7 @@ describe("createAndroidSession", () => {
       expect(isPidAlive(session.emulatorPid)).toBe(false);
       expect(await getSession(session.id, registryEnv)).toBeUndefined();
       expect(fs.readdirSync(session.logDir).sort()).toEqual(["emulator.log", "stopped.json"]);
-      expect(fs.existsSync(consolePortLockPath(BASE, registryEnv))).toBe(false);
+      expect(fs.existsSync(consolePortLockPath(basePort(), registryEnv))).toBe(false);
     },
     20_000,
   );
@@ -147,7 +141,7 @@ describe("createAndroidSession", () => {
         projectDir,
         registryEnv: isolatedEnv,
         sdk,
-        port: BASE + 2,
+        port: basePort() + 2,
         env: toolEnv,
         bootPollIntervalMs: 20,
         bootTimeoutMs: 200,
@@ -170,8 +164,8 @@ describe("createAndroidSession", () => {
     expect(failure).toMatchObject({
       kind: "boot-timeout",
       avdName: "pickforge-avd",
-      serial: `emulator-${BASE + 2}`,
-      consolePort: BASE + 2,
+      serial: `emulator-${basePort() + 2}`,
+      consolePort: basePort() + 2,
       deviceState: "missing",
     });
     expect(failure.logPath).toBe(
@@ -179,7 +173,7 @@ describe("createAndroidSession", () => {
     );
     expect(Array.isArray(failure.logTail)).toBe(true);
     expect(fs.existsSync(failure.logPath as string)).toBe(true);
-    expect(fs.existsSync(consolePortLockPath(BASE + 2, isolatedEnv))).toBe(false);
+    expect(fs.existsSync(consolePortLockPath(basePort() + 2, isolatedEnv))).toBe(false);
     expect(fs.existsSync(path.join(androidSessionLogDir(id, isolatedEnv), "permits"))).toBe(false);
     expect(record?.meta?.[REAPER_CLEANUP_PENDING_META_KEY]).toBeUndefined();
   });
@@ -226,7 +220,7 @@ describe("createAndroidSession", () => {
       projectDir,
       registryEnv: isolatedEnv,
       sdk,
-      port: BASE + 6,
+      port: basePort() + 6,
       env: toolEnv,
       bootPollIntervalMs: 20,
       bootTimeoutMs: 5_000,
