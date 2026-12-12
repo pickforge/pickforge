@@ -513,7 +513,7 @@ fn skip_gradle_number(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 fn read_gradle_ident(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, first: char) -> String {
     let mut ident = String::from(first);
     while let Some(&next) = chars.peek() {
-        if !(next.is_ascii_alphanumeric() || next == '_') {
+        if !(next.is_alphanumeric() || next == '_' || next == '$') {
             break;
         }
         ident.push(next);
@@ -553,7 +553,7 @@ fn next_gradle_token(
         skip_gradle_number(chars);
         return Some(GradleToken::Number);
     }
-    if ch.is_ascii_alphabetic() || ch == '_' {
+    if ch.is_alphabetic() || ch == '_' || ch == '$' {
         return Some(GradleToken::Ident(read_gradle_ident(chars, ch)));
     }
     Some(GradleToken::Punct(ch))
