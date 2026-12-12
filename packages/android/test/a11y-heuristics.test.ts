@@ -183,21 +183,38 @@ describe("Android UI tree accessibility heuristics (#358)", () => {
   it("integrates with compactUiTree, redacts secrets, caps findings, and formats #352 checks", () => {
     const token = `ghp_${"Z".repeat(36)}`;
     const xml = hierarchy(
-      `<node class="android.widget.Button" text="token=${token}" clickable="true" bounds="[0,0][20,20]" />` +
-        `<node class="android.widget.ImageButton" clickable="true" bounds="[0,30][20,50]" />`,
+      `<node class="android.widget.Button" text="token=${token}" clickable="true" bounds=" [0,0][20,20] " />` +
+        `<node class="android.widget.ImageButton" clickable="true" bounds="token=${token}" />`,
     );
     const compact = compactUiTree(xml, {
       density: 160,
       accessibility: true,
-      maxAccessibilityFindings: 2,
+      maxAccessibilityFindings: 5,
       redact: redactSecrets,
     });
     expect(compact.accessibility).toBeDefined();
-    expect(compact.accessibility!.totalFindings).toBe(3);
-    expect(compact.accessibility!.findings).toHaveLength(2);
-    expect(compact.accessibility!.truncatedFindings).toBe(true);
+    expect(compact.accessibility!.totalFindings).toBe(2);
+    expect(compact.accessibility!.findings[0]!.bounds).toBe("[0,0][20,20]");
+    expect(compact.accessibility!.findings[1]!.kind).toBe("unlabeled-clickable");
+    expect(compact.accessibility!.findings[1]!.bounds).toBeUndefined();
     expect(JSON.stringify(compact.accessibility)).not.toContain(token);
     expect(JSON.stringify(compact.accessibility)).toContain("[REDACTED]");
+
+    const capped = compactUiTree(
+      hierarchy(
+        `<node class="android.widget.Button" text="token=${token}" clickable="true" bounds="[0,0][20,20]" />` +
+          `<node class="android.widget.ImageButton" clickable="true" bounds="[0,30][20,50]" />`,
+      ),
+      {
+        density: 160,
+        accessibility: true,
+        maxAccessibilityFindings: 2,
+        redact: redactSecrets,
+      },
+    );
+    expect(capped.accessibility!.totalFindings).toBe(3);
+    expect(capped.accessibility!.findings).toHaveLength(2);
+    expect(capped.accessibility!.truncatedFindings).toBe(true);
 
     const checks = toAndroidAccessibilityEvidenceChecks(compact.accessibility!, {
       step: "login-form",

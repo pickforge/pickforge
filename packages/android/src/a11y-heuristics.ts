@@ -183,6 +183,10 @@ function firstOwnLabel(node: UiNode): string | undefined {
   return undefined;
 }
 
+function formatUiBounds(bounds: UiBounds): string {
+  return `[${bounds.left},${bounds.top}][${bounds.right},${bounds.bottom}]`;
+}
+
 function describeNode(node: UiNode, redact: (value: string) => string): string {
   const parts: string[] = [effectiveClass(node)];
   const label = firstOwnLabel(node);
@@ -194,8 +198,9 @@ function describeNode(node: UiNode, redact: (value: string) => string): string {
   if (id !== "") {
     parts.push(`id=${sanitizeSingleLine(redact(shortId(id, node.attrs.package)), 64)}`);
   }
-  if (node.attrs.bounds !== undefined) {
-    parts.push(sanitizeSingleLine(node.attrs.bounds, 48));
+  const parsedBounds = parseUiBounds(node.attrs.bounds);
+  if (parsedBounds !== null) {
+    parts.push(formatUiBounds(parsedBounds));
   }
   if (node.attrs.enabled === "false") {
     parts.push("disabled");
@@ -351,7 +356,7 @@ function maybeSmallTargetFinding(
     check: ANDROID_A11Y_HEURISTIC_CHECKS.smallTouchTarget,
     kind: "small-touch-target",
     node: descriptor,
-    bounds: node.attrs.bounds,
+    bounds: formatUiBounds(bounds),
     widthPx: bounds.widthPx,
     heightPx: bounds.heightPx,
     widthDp,
@@ -371,12 +376,13 @@ function maybeUnlabeledFinding(
   if (hasAccessibleLabel(node)) return undefined;
   counts.unlabeledClickable += 1;
   const descriptor = describeNode(node, redact);
+  const parsedBounds = parseUiBounds(node.attrs.bounds);
   return {
     heuristic: true,
     check: ANDROID_A11Y_HEURISTIC_CHECKS.unlabeledClickable,
     kind: "unlabeled-clickable",
     node: descriptor,
-    ...(node.attrs.bounds === undefined ? {} : { bounds: node.attrs.bounds }),
+    ...(parsedBounds === null ? {} : { bounds: formatUiBounds(parsedBounds) }),
     message:
       `Heuristic: clickable ${descriptor} has no text, content-desc, or hint ` +
       "on itself or its non-clickable descendants.",
