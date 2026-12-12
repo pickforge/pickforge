@@ -236,7 +236,7 @@ impl<'de> Deserialize<'de> for PubspecValue {
 /// `dependencies.flutter.sdk: flutter` entry counts.
 pub fn detect_flutter(project_dir: &Path) -> Result<(), FrameworkError> {
     let pubspec_path = project_dir.join("pubspec.yaml");
-    let file = match std::fs::File::open(&pubspec_path) {
+    let file = match open_regular_nonblocking(&pubspec_path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(FrameworkError::PubspecMissing)
@@ -315,6 +315,527 @@ fn parse_pubspec(raw: &str) -> Result<(), FrameworkError> {
         Ok(())
     } else {
         Err(FrameworkError::NotFlutter)
+    }
+}
+
+const GRADLE_MAX_BYTES: usize = 256 * 1024;
+const MONOREPO_SCAN_LIMIT: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Framework {
+    Flutter,
+    Android,
+}
+
+impl fmt::Display for Framework {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Flutter => "flutter",
+            Self::Android => "android",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectDetection {
+    Single(Framework),
+    AmbiguousRoot(Vec<Framework>),
+    AmbiguousChildren(Vec<Framework>),
+    None,
+}
+
+fn open_regular_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GradleToken {
+    Ident(String),
+    Str(String),
+    Number,
+    PostfixOp,
+    Punct(char),
+}
+
+const MAX_GRADLE_INTERP_DEPTH: usize = 32;
+
+fn skip_gradle_interp(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    is_kotlin: bool,
+    depth: usize,
+) {
+    if depth >= MAX_GRADLE_INTERP_DEPTH {
+        return;
+    }
+    let mut braces = 1usize;
+    let mut prev: Option<GradleToken> = None;
+    while braces > 0 {
+        let Some(ch) = chars.next() else {
+            break;
+        };
+        if ch.is_whitespace() {
+            continue;
+        }
+        let Some(token) = next_gradle_token(ch, chars, prev.as_ref(), is_kotlin, depth + 1) else {
+            continue;
+        };
+        if token == GradleToken::Punct('{') {
+            braces += 1;
+        } else if token == GradleToken::Punct('}') {
+            braces -= 1;
+        }
+        prev = Some(token);
+    }
+}
+
+fn push_gradle_triple_char(
+    value: &mut String,
+    ch: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    quote: char,
+    is_kotlin: bool,
+    depth: usize,
+) {
+    if !is_kotlin && ch == '\\' {
+        if let Some(escaped) = chars.next() {
+            value.push(escaped);
+        }
+    } else if quote == '"' && ch == '$' && chars.peek() == Some(&'{') {
+        chars.next();
+        skip_gradle_interp(chars, is_kotlin, depth);
+        value.push('\0');
+    } else {
+        value.push(ch);
+    }
+}
+
+fn read_gradle_triple_string(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    quote: char,
+    is_kotlin: bool,
+    depth: usize,
+) -> String {
+    let mut value = String::new();
+    let mut run = 0usize;
+    while let Some(ch) = chars.next() {
+        if ch == quote {
+            run += 1;
+            if run == 3 {
+                while chars.peek() == Some(&quote) {
+                    chars.next();
+                    value.push(quote);
+                }
+                return value;
+            }
+            continue;
+        }
+        value.extend(std::iter::repeat_n(quote, run));
+        run = 0;
+        push_gradle_triple_char(&mut value, ch, chars, quote, is_kotlin, depth);
+    }
+    value
+}
+
+fn read_gradle_string(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    quote: char,
+    is_kotlin: bool,
+    depth: usize,
+) -> String {
+    if chars.peek() == Some(&quote) {
+        chars.next();
+        if chars.peek() == Some(&quote) {
+            chars.next();
+            return read_gradle_triple_string(chars, quote, is_kotlin, depth);
+        }
+        return String::new();
+    }
+    let mut value = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(escaped) = chars.next() {
+                value.push(escaped);
+            }
+        } else if quote == '"' && ch == '$' && chars.peek() == Some(&'{') {
+            chars.next();
+            skip_gradle_interp(chars, is_kotlin, depth);
+            value.push('\0');
+        } else if ch == quote {
+            break;
+        } else {
+            value.push(ch);
+        }
+    }
+    value
+}
+
+fn skip_gradle_block_comment(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, nested: bool) {
+    let mut depth = 1usize;
+    while depth > 0 {
+        match chars.next() {
+            Some('/') if nested && chars.peek() == Some(&'*') => {
+                chars.next();
+                depth += 1;
+            }
+            Some('*') if chars.peek() == Some(&'/') => {
+                chars.next();
+                depth -= 1;
+            }
+            None => break,
+            _ => {}
+        }
+    }
+}
+
+fn skip_gradle_comment(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    is_kotlin: bool,
+) -> bool {
+    if chars.peek() == Some(&'/') {
+        for c in chars.by_ref() {
+            if c == '\n' {
+                break;
+            }
+        }
+        return true;
+    }
+    if chars.peek() == Some(&'*') {
+        chars.next();
+        skip_gradle_block_comment(chars, is_kotlin);
+        return true;
+    }
+    false
+}
+
+fn read_groovy_slashy_string(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    depth: usize,
+) -> String {
+    let mut value = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'/') {
+            chars.next();
+            value.push('/');
+        } else if ch == '$' && chars.peek() == Some(&'{') {
+            chars.next();
+            skip_gradle_interp(chars, false, depth);
+            value.push('\0');
+        } else if ch == '/' {
+            break;
+        } else {
+            value.push(ch);
+        }
+    }
+    value
+}
+
+fn read_groovy_dollar_slashy(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    depth: usize,
+) -> String {
+    let mut value = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '$' && matches!(chars.peek(), Some('$' | '/')) {
+            value.push(chars.next().unwrap());
+        } else if ch == '$' && chars.peek() == Some(&'{') {
+            chars.next();
+            skip_gradle_interp(chars, false, depth);
+            value.push('\0');
+        } else if ch == '/' && chars.peek() == Some(&'$') {
+            chars.next();
+            break;
+        } else {
+            value.push(ch);
+        }
+    }
+    value
+}
+
+fn can_start_groovy_slashy(prev: Option<&GradleToken>) -> bool {
+    match prev {
+        None => true,
+        Some(GradleToken::Punct(p)) => !matches!(p, ')' | ']' | '}'),
+        Some(GradleToken::Ident(name)) => {
+            matches!(name.as_str(), "return" | "case" | "in" | "assert" | "throw")
+        }
+        Some(GradleToken::Str(_) | GradleToken::Number | GradleToken::PostfixOp) => false,
+    }
+}
+
+fn skip_gradle_number(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(&next) = chars.peek() {
+        if !(next.is_ascii_alphanumeric() || next == '_') {
+            break;
+        }
+        chars.next();
+    }
+}
+
+fn read_gradle_ident(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, first: char) -> String {
+    let mut ident = String::from(first);
+    while let Some(&next) = chars.peek() {
+        if !(next.is_alphanumeric() || next == '_' || next == '$') {
+            break;
+        }
+        ident.push(next);
+        chars.next();
+    }
+    ident
+}
+
+fn next_gradle_token(
+    ch: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    prev: Option<&GradleToken>,
+    is_kotlin: bool,
+    depth: usize,
+) -> Option<GradleToken> {
+    if ch == '/' && skip_gradle_comment(chars, is_kotlin) {
+        return None;
+    }
+    if !is_kotlin && ch == '/' && can_start_groovy_slashy(prev) {
+        return Some(GradleToken::Str(read_groovy_slashy_string(chars, depth)));
+    }
+    if !is_kotlin && ch == '$' && chars.peek() == Some(&'/') {
+        chars.next();
+        return Some(GradleToken::Str(read_groovy_dollar_slashy(chars, depth)));
+    }
+    if matches!(ch, '"' | '\'') {
+        return Some(GradleToken::Str(read_gradle_string(
+            chars, ch, is_kotlin, depth,
+        )));
+    }
+    if matches!(ch, '+' | '-') && chars.peek() == Some(&ch) {
+        chars.next();
+        return Some(if !can_start_groovy_slashy(prev) {
+            GradleToken::PostfixOp
+        } else {
+            GradleToken::Punct(ch)
+        });
+    }
+    if ch.is_ascii_digit() {
+        skip_gradle_number(chars);
+        return Some(GradleToken::Number);
+    }
+    if ch.is_alphabetic() || ch == '_' || ch == '$' {
+        return Some(GradleToken::Ident(read_gradle_ident(chars, ch)));
+    }
+    Some(GradleToken::Punct(ch))
+}
+
+fn tokenize_gradle(text: &str, is_kotlin: bool) -> Vec<GradleToken> {
+    let mut tokens = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if let Some(token) = next_gradle_token(ch, &mut chars, tokens.last(), is_kotlin, 0) {
+            tokens.push(token);
+        }
+    }
+    tokens
+}
+
+fn is_android_plugin_id(token: &GradleToken) -> bool {
+    matches!(
+        token,
+        GradleToken::Str(s) if s == "com.android.application" || s == "com.android.library"
+    )
+}
+
+fn is_complete_plugin_arg(next: Option<&GradleToken>, in_parens: bool) -> bool {
+    if in_parens {
+        matches!(next, Some(GradleToken::Punct(')' | ',')))
+    } else {
+        matches!(
+            next,
+            None | Some(GradleToken::Punct(',' | ';' | '}') | GradleToken::Ident(_))
+        )
+    }
+}
+
+fn is_id_call_close(tokens: &[GradleToken], after_arg: usize, is_kotlin: bool) -> bool {
+    matches!(tokens.get(after_arg), Some(GradleToken::Punct(')')))
+        || (is_kotlin
+            && matches!(
+                tokens.get(after_arg..after_arg + 2),
+                Some([GradleToken::Punct(','), GradleToken::Punct(')')])
+            ))
+}
+
+fn is_plugin_declaration_at(tokens: &[GradleToken], i: usize, is_kotlin: bool) -> bool {
+    match tokens.get(i) {
+        Some(GradleToken::Ident(name)) if name == "id" => match tokens.get(i + 1) {
+            Some(GradleToken::Punct('(')) => {
+                tokens.get(i + 2).is_some_and(is_android_plugin_id)
+                    && is_id_call_close(tokens, i + 3, is_kotlin)
+            }
+            Some(next) => {
+                is_android_plugin_id(next) && is_complete_plugin_arg(tokens.get(i + 2), false)
+            }
+            None => false,
+        },
+        Some(GradleToken::Ident(name)) if name == "apply" => {
+            matches!(
+                tokens.get(i + 1..i + 5),
+                Some([GradleToken::Punct('('), GradleToken::Ident(p), GradleToken::Punct('='), arg])
+                    if p == "plugin"
+                        && is_android_plugin_id(arg)
+                        && is_complete_plugin_arg(tokens.get(i + 5), true)
+            ) || matches!(
+                tokens.get(i + 1..i + 4),
+                Some([GradleToken::Ident(p), GradleToken::Punct(':'), arg])
+                    if p == "plugin"
+                        && is_android_plugin_id(arg)
+                        && is_complete_plugin_arg(tokens.get(i + 4), false)
+            )
+        }
+        _ => false,
+    }
+}
+
+fn has_android_plugin_declaration(text: &str, is_kotlin: bool) -> bool {
+    let tokens = tokenize_gradle(text, is_kotlin);
+    (0..tokens.len()).any(|i| is_plugin_declaration_at(&tokens, i, is_kotlin))
+}
+
+fn file_contains_android_plugin(path: &Path) -> bool {
+    let Ok(file) = open_regular_nonblocking(path) else {
+        return false;
+    };
+    let mut raw = Vec::new();
+    if file
+        .take(GRADLE_MAX_BYTES as u64)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return false;
+    };
+    let is_kotlin = path.extension().and_then(|ext| ext.to_str()) == Some("kts");
+    has_android_plugin_declaration(text, is_kotlin)
+}
+
+/// Cautiously detect a standalone native Android Gradle project at `project_dir`.
+/// Requires a Gradle root file (`settings.gradle[.kts]` or `build.gradle[.kts]`)
+/// alongside an Android manifest or Android Gradle plugin declaration at root or
+/// `app/`, so a Flutter repo's `android/` subfolder never false-matches.
+pub fn detect_android(project_dir: &Path) -> bool {
+    let has_gradle_root = [
+        "settings.gradle",
+        "settings.gradle.kts",
+        "build.gradle",
+        "build.gradle.kts",
+    ]
+    .iter()
+    .any(|name| project_dir.join(name).is_file());
+    if !has_gradle_root {
+        return false;
+    }
+    if project_dir
+        .join("app/src/main/AndroidManifest.xml")
+        .is_file()
+        || project_dir.join("src/main/AndroidManifest.xml").is_file()
+    {
+        return true;
+    }
+    [
+        "build.gradle",
+        "build.gradle.kts",
+        "app/build.gradle",
+        "app/build.gradle.kts",
+    ]
+    .iter()
+    .any(|rel| file_contains_android_plugin(&project_dir.join(rel)))
+}
+
+fn root_frameworks(project_dir: &Path) -> Result<Vec<Framework>, FrameworkError> {
+    let mut found = Vec::new();
+    match detect_flutter(project_dir) {
+        Ok(()) => found.push(Framework::Flutter),
+        Err(FrameworkError::PubspecMissing | FrameworkError::NotFlutter) => {}
+        Err(error) => return Err(error),
+    }
+    if detect_android(project_dir) {
+        found.push(Framework::Android);
+    }
+    Ok(found)
+}
+
+fn skipped_subdir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules" | "target" | "build" | "dist" | "vendor"
+        )
+}
+
+fn monorepo_child_frameworks(project_dir: &Path) -> Vec<Framework> {
+    let Ok(entries) = std::fs::read_dir(project_dir) else {
+        return Vec::new();
+    };
+    let mut children = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let text = name.to_str()?;
+            if skipped_subdir(text) {
+                return None;
+            }
+            let path = entry.path();
+            path.is_dir().then_some(path)
+        })
+        .collect::<Vec<_>>();
+    children.sort();
+    let mut found = std::collections::BTreeSet::new();
+    for child in children.into_iter().take(MONOREPO_SCAN_LIMIT) {
+        if detect_flutter(&child).is_ok() {
+            found.insert(Framework::Flutter);
+        }
+        if detect_android(&child) {
+            found.insert(Framework::Android);
+        }
+        if found.len() > 1 {
+            break;
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Cautiously detect a single framework at `project_dir`, or report ambiguity
+/// when multiple frameworks exist at the root or across immediate monorepo
+/// subdirectories. Never auto-promotes a single nested subdirectory (for
+/// example, a React Native project's `android/` folder stays `None`).
+pub fn detect_project_framework(project_dir: &Path) -> Result<ProjectDetection, FrameworkError> {
+    let root = root_frameworks(project_dir)?;
+    match root.len() {
+        1 => Ok(ProjectDetection::Single(root[0])),
+        2.. => Ok(ProjectDetection::AmbiguousRoot(root)),
+        0 => {
+            let nested = monorepo_child_frameworks(project_dir);
+            if nested.len() > 1 {
+                Ok(ProjectDetection::AmbiguousChildren(nested))
+            } else {
+                Ok(ProjectDetection::None)
+            }
+        }
     }
 }
 

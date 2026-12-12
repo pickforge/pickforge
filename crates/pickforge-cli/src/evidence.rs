@@ -377,17 +377,33 @@ pub fn record_at(
     let created_at = instant
         .format(&format_description::well_known::Rfc3339)
         .expect("RFC3339 formatting");
-    let base_id = instant
+    let timestamp = instant
         .format(
-            &format_description::parse_borrowed::<2>(
-                "[year][month][day]-[hour][minute][second]-flutter",
-            )
-            .expect("static format"),
+            &format_description::parse_borrowed::<2>("[year][month][day]-[hour][minute][second]")
+                .expect("static format"),
         )
         .expect("run id formatting");
+    let suffix = run_id_suffix(&project.pack_name);
+    let base_id = format!("{timestamp}-{suffix}");
     let runs = project.state_dir.join("runs");
     state::create_private_dirs(&runs).map_err(|e| EvidenceError::Io(e.to_string()))?;
     allocate_run(&runs, &base_id, &created_at, &project, &parsed)
+}
+
+fn run_id_suffix(pack_name: &str) -> &'static str {
+    match pack_name {
+        "pickforge-flutter" => "flutter",
+        "pickforge-android" => "android",
+        _ => "base",
+    }
+}
+
+fn report_heading_prefix(pack_name: &str) -> &'static str {
+    match pack_name {
+        "pickforge-flutter" => "Flutter evidence",
+        "pickforge-android" => "Android evidence",
+        _ => "Pickforge evidence",
+    }
 }
 
 /// The project this recording belongs to, once its identity, its receipt, and
@@ -396,10 +412,11 @@ struct RecordTarget {
     id: String,
     path: String,
     state_dir: PathBuf,
+    pack_name: String,
 }
 
 /// Resolve and validate everything outside the evidence document itself: the
-/// Flutter project, its identity, its receipt, and the shared project-state
+/// project directory, its identity, its receipt, and the shared project-state
 /// layout.
 fn resolve_project(project_dir: &Path, env: &Environment) -> Result<RecordTarget, EvidenceError> {
     let canonical = project::canonical_project_path(project_dir);
@@ -408,7 +425,6 @@ fn resolve_project(project_dir: &Path, env: &Environment) -> Result<RecordTarget
             canonical.to_string_lossy().into_owned(),
         ));
     }
-    project::detect_flutter(&canonical)?;
     let id = project::derive_project_id(&canonical)?;
     let path = canonical
         .to_str()
@@ -419,7 +435,7 @@ fn resolve_project(project_dir: &Path, env: &Environment) -> Result<RecordTarget
     // resolve it away: recording must refuse a symlinked `projects/<id>`
     // exactly as the lab does (#104 R3).
     state::assert_real_state_dir(&state_dir)?;
-    validate_receipt(&state_dir.join("project.json"), &path, &id)?;
+    let pack_name = validate_receipt(&state_dir.join("project.json"), &path, &id)?;
     let state_dir = fs::canonicalize(&state_dir)
         .map(project::normalize_windows_canonical_path)
         .map_err(|error| EvidenceError::Receipt(error.to_string()))?;
@@ -433,6 +449,7 @@ fn resolve_project(project_dir: &Path, env: &Environment) -> Result<RecordTarget
         id,
         path,
         state_dir,
+        pack_name,
     })
 }
 
@@ -485,15 +502,8 @@ fn try_run_id(
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
         Err(e) => return Err(EvidenceError::Io(e.to_string())),
     }
-    let built = build_run(
-        &temp_dir,
-        &run_id,
-        &project.id,
-        &project.path,
-        created_at,
-        input.clone(),
-    )
-    .and_then(|()| publish_run(&temp_dir, &final_dir, run_id));
+    let built = build_run(&temp_dir, &run_id, project, created_at, input.clone())
+        .and_then(|()| publish_run(&temp_dir, &final_dir, run_id));
     if !matches!(built, Ok(Some(_))) {
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -579,9 +589,11 @@ fn receipt_identifies_project(receipt: &Receipt, project_path: &str, project_id:
         && receipt.project_id == project_id
 }
 
-fn receipt_has_flutter_pack(receipt: &Receipt) -> bool {
-    receipt.pack.name == "pickforge-flutter"
-        && receipt.pack.version >= 1
+fn receipt_has_supported_pack(receipt: &Receipt) -> bool {
+    matches!(
+        receipt.pack.name.as_str(),
+        "pickforge-flutter" | "pickforge-android" | "pickforge-base"
+    ) && receipt.pack.version >= 1
         && !receipt.harnesses.is_empty()
 }
 
@@ -589,19 +601,19 @@ fn validate_receipt(
     path: &Path,
     project_path: &str,
     project_id: &str,
-) -> Result<(), EvidenceError> {
+) -> Result<String, EvidenceError> {
     let bytes = read_receipt_bytes(path)?;
     let receipt: Receipt =
         serde_json::from_slice(&bytes).map_err(|e| receipt_error(path, &e.to_string()))?;
     if !receipt_identifies_project(&receipt, project_path, project_id)
-        || !receipt_has_flutter_pack(&receipt)
+        || !receipt_has_supported_pack(&receipt)
     {
         return Err(receipt_error(
             path,
-            "receipt does not identify this initialized Flutter project",
+            "receipt does not identify this initialized Pickforge project",
         ));
     }
-    Ok(())
+    Ok(receipt.pack.name)
 }
 
 fn validate_input(input: &EvidenceInput) -> Result<(), EvidenceError> {
@@ -1435,8 +1447,7 @@ fn is_flag(value: &str) -> bool {
 fn build_run(
     temp: &Path,
     run_id: &str,
-    project_id: &str,
-    project_path: &str,
+    project: &RecordTarget,
     created_at: &str,
     input: EvidenceInput,
 ) -> Result<(), EvidenceError> {
@@ -1457,8 +1468,8 @@ fn build_run(
     let doc = EvidenceDocument {
         schema_version: EVIDENCE_SCHEMA_VERSION,
         run_id,
-        project_id,
-        project_path,
+        project_id: &project.id,
+        project_path: &project.path,
         created_at,
         scenario: &input.scenario,
         outcome: input.outcome,
@@ -1472,7 +1483,10 @@ fn build_run(
     let mut json = serde_json::to_vec_pretty(&doc).expect("typed evidence serializes");
     json.push(b'\n');
     write_private(&temp.join("evidence.json"), &json)?;
-    write_private(&temp.join("report.md"), render_report(&doc).as_bytes())?;
+    write_private(
+        &temp.join("report.md"),
+        render_report(&doc, &project.pack_name).as_bytes(),
+    )?;
     Ok(())
 }
 
@@ -1933,14 +1947,15 @@ fn normalize_markdown(value: &str) -> String {
     }
     escaped
 }
-fn render_report(doc: &EvidenceDocument<'_>) -> String {
+fn render_report(doc: &EvidenceDocument<'_>, pack_name: &str) -> String {
     let outcome = match doc.outcome {
         Outcome::Passed => "passed",
         Outcome::Failed => "failed",
         Outcome::Inconclusive => "inconclusive",
     };
+    let heading = report_heading_prefix(pack_name);
     let mut out = format!(
-        "# Flutter evidence: {}\n\n**Outcome:** {outcome}\n\n## Before\n\n{}\n",
+        "# {heading}: {}\n\n**Outcome:** {outcome}\n\n## Before\n\n{}\n",
         normalize_markdown(doc.scenario),
         normalize_markdown(&doc.before.summary)
     );

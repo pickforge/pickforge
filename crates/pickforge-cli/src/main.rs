@@ -5,17 +5,19 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
-use pickforge_cli::adapters::Harness;
+use pickforge_cli::adapters::{Harness, PackChoice};
 use pickforge_cli::evidence::EVIDENCE_SCHEMA_VERSION;
 use pickforge_cli::init::{ApplyState, InitRequest};
-use pickforge_cli::{apply_init, diagnose, plan_init, render, Environment};
+use pickforge_cli::{
+    apply_init, diagnose_with_pack, plan_init, render, resolve_init_pack, Environment,
+};
 use serde::Serialize;
 
 #[derive(Parser)]
 #[command(
     name = "brontes",
-    about = "Flutter integration CLI for Linux x86_64 and macOS arm64",
-    after_help = "Verified: doctor/init/evidence and generated Dart MCP configuration.\nRuntime targets: Flutter Linux desktop and a Flutter macOS fixture.\nHarnesses: Claude Code, Codex and Pi (pi-mcp-adapter required).\nThe separate pickforge-lab is Linux-only; macOS has no lab support.\nReact Native, native iOS, Windows lab and unlisted combinations are unsupported\nby the published evidence. See https://github.com/pickforge/pickforge#support-matrix",
+    about = "Pickforge integration and evidence CLI for Linux x86_64 and macOS arm64",
+    after_help = "Packs: flutter (Dart MCP + Flutter workflow), android (Google Android CLI + workflow),\n       base (framework-neutral receipt and evidence recording for any APK/project).\nHarnesses: Claude Code, Codex and Pi (pi-mcp-adapter required for MCP packs).\nThe separate pickforge-lab is Linux-only; macOS has no lab support.\nSee https://github.com/pickforge/brontes#support-matrix",
     version,
     disable_help_subcommand = true
 )]
@@ -30,18 +32,22 @@ enum Command {
     Doctor {
         #[arg(long, value_name = "PATH")]
         project_dir: Option<PathBuf>,
+        #[arg(long, value_name = "PACK", value_parser = ["flutter", "android", "base"])]
+        pack: Option<String>,
         #[arg(long)]
         json: bool,
     },
-    /// Record one completed Flutter evidence run.
+    /// Record one completed evidence run.
     Evidence {
         #[command(subcommand)]
         command: EvidenceCommand,
     },
-    /// Plan or apply the Flutter integration for the selected harnesses.
+    /// Plan or apply a Pickforge integration (Flutter, Android, or base) for the selected harnesses.
     Init {
         #[arg(long, value_name = "PATH")]
         project_dir: Option<PathBuf>,
+        #[arg(long, value_name = "PACK", value_parser = ["flutter", "android", "base"])]
+        pack: Option<String>,
         #[arg(long, value_name = "HARNESS", value_parser = ["claude-code", "codex", "pi"])]
         harness: Vec<String>,
         #[arg(long)]
@@ -98,9 +104,10 @@ fn resolve_project_dir(project_dir: Option<PathBuf>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn run_doctor_command(project_dir: Option<PathBuf>, json: bool) -> ExitCode {
+fn run_doctor_command(project_dir: Option<PathBuf>, pack: Option<String>, json: bool) -> ExitCode {
     let project_dir = resolve_project_dir(project_dir);
-    let report = diagnose(&project_dir, &Environment::from_process());
+    let pack = pack.map(|value| value.parse::<PackChoice>().expect("clap validated pack"));
+    let report = diagnose_with_pack(&project_dir, &Environment::from_process(), pack);
     print!(
         "{}",
         if json {
@@ -143,7 +150,14 @@ fn run_evidence_record_command(project_dir: Option<PathBuf>, input: &str, json: 
             if json {
                 print!("{}", json_line(&result));
             } else {
-                println!("recorded Flutter evidence run {}", result.run_id);
+                let kind = if result.run_id.contains("-flutter") {
+                    "Flutter evidence"
+                } else if result.run_id.contains("-android") {
+                    "Android evidence"
+                } else {
+                    "evidence"
+                };
+                println!("recorded {kind} run {}", result.run_id);
                 println!("evidence: {}", render::terminal_safe(&result.evidence_path));
                 println!("report: {}", render::terminal_safe(&result.report_path));
             }
@@ -170,13 +184,36 @@ fn run_evidence_record_command(project_dir: Option<PathBuf>, input: &str, json: 
     }
 }
 
+fn print_init_error(message: &str, json: bool) -> ExitCode {
+    if json {
+        print!(
+            "{}",
+            json_line(&ErrorOutput {
+                schema_version: 1,
+                error: message,
+            })
+        );
+    } else {
+        println!("pickforge init failed: {}", render::terminal_safe(message));
+    }
+    ExitCode::FAILURE
+}
+
 fn run_init_command(
     project_dir: Option<PathBuf>,
+    pack: Option<String>,
     harness: Vec<String>,
     dry_run: bool,
     json: bool,
 ) -> ExitCode {
-    let mut request = InitRequest::new(resolve_project_dir(project_dir));
+    let project_dir = resolve_project_dir(project_dir);
+    let explicit_pack = pack.map(|value| value.parse::<PackChoice>().expect("clap validated pack"));
+    let resolved_pack = match resolve_init_pack(&project_dir, explicit_pack) {
+        Ok(pack) => pack,
+        Err(error) => return print_init_error(&error.to_string(), json),
+    };
+    let mut request = InitRequest::new(project_dir);
+    request.pack = resolved_pack;
     if !harness.is_empty() {
         request.harnesses = harness
             .iter()
@@ -185,21 +222,7 @@ fn run_init_command(
     }
     let plan = match plan_init(&request, &Environment::from_process()) {
         Ok(plan) => plan,
-        Err(error) => {
-            let message = error.to_string();
-            if json {
-                print!(
-                    "{}",
-                    json_line(&ErrorOutput {
-                        schema_version: 1,
-                        error: &message
-                    })
-                );
-            } else {
-                println!("pickforge init failed: {}", render::terminal_safe(&message));
-            }
-            return ExitCode::FAILURE;
-        }
+        Err(error) => return print_init_error(&error.to_string(), json),
     };
     if dry_run {
         if json {
@@ -249,7 +272,11 @@ fn run_init_command(
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::Doctor { project_dir, json } => run_doctor_command(project_dir, json),
+        Command::Doctor {
+            project_dir,
+            pack,
+            json,
+        } => run_doctor_command(project_dir, pack, json),
         Command::Evidence {
             command:
                 EvidenceCommand::Record {
@@ -260,10 +287,11 @@ fn main() -> ExitCode {
         } => run_evidence_record_command(project_dir, &input, json),
         Command::Init {
             project_dir,
+            pack,
             harness,
             dry_run,
             json,
-        } => run_init_command(project_dir, harness, dry_run, json),
+        } => run_init_command(project_dir, pack, harness, dry_run, json),
         Command::Update { check, json } => run_update_command(check, json),
     }
 }

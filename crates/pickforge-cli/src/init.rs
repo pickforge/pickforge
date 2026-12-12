@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::adapters::{self, Harness, IntegrationPack, WorkflowRoot};
+use crate::adapters::{self, Harness, IntegrationPack, PackChoice, WorkflowRoot};
 use crate::transaction::{self, FilePlan};
 use crate::{project, state, tools, Environment};
 
@@ -90,6 +90,12 @@ pub enum InitError {
     NotDirectory(String),
     #[error("Flutter project validation failed: {0}")]
     Framework(#[from] project::FrameworkError),
+    #[error(
+        "multiple frameworks detected at project root ({0}); pass `--pack <flutter|android|base>`"
+    )]
+    AmbiguousFramework(String),
+    #[error("multiple frameworks detected in child directories ({0}); point `--project-dir` at one app, or pass `--pack base` at the workspace root")]
+    AmbiguousChildFrameworks(String),
     #[error("project identity failed: {0}")]
     Identity(#[from] project::ProjectIdentityError),
     #[error("state directory resolution failed: {0}")]
@@ -341,6 +347,53 @@ struct InitContext {
     harnesses: Vec<Harness>,
 }
 
+/// Resolve which integration pack `pickforge init` should apply for
+/// `project_dir`, using an explicit `--pack` choice or cautious detection.
+pub fn resolve_init_pack(
+    project_dir: &Path,
+    explicit: Option<PackChoice>,
+) -> Result<IntegrationPack, InitError> {
+    let canonical = project::canonical_project_path(project_dir);
+    let metadata = std::fs::metadata(&canonical)
+        .map_err(|_| InitError::MissingProject(canonical.to_string_lossy().into_owned()))?;
+    if !metadata.is_dir() {
+        return Err(InitError::NotDirectory(
+            canonical.to_string_lossy().into_owned(),
+        ));
+    }
+    if let Some(choice) = explicit {
+        if choice == PackChoice::Flutter {
+            project::detect_flutter(&canonical)?;
+        }
+        return Ok(choice.into_pack());
+    }
+    match project::detect_project_framework(&canonical)? {
+        project::ProjectDetection::Single(project::Framework::Flutter) => {
+            Ok(IntegrationPack::flutter())
+        }
+        project::ProjectDetection::Single(project::Framework::Android) => {
+            Ok(IntegrationPack::android())
+        }
+        project::ProjectDetection::AmbiguousRoot(found) => {
+            let names = found
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(InitError::AmbiguousFramework(names))
+        }
+        project::ProjectDetection::AmbiguousChildren(found) => {
+            let names = found
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(InitError::AmbiguousChildFrameworks(names))
+        }
+        project::ProjectDetection::None => Ok(IntegrationPack::base()),
+    }
+}
+
 /// Resolve and validate the project, its identity, and the pack, or fail
 /// before anything is planned.
 fn init_context(request: &InitRequest, env: &Environment) -> Result<InitContext, InitError> {
@@ -352,7 +405,9 @@ fn init_context(request: &InitRequest, env: &Environment) -> Result<InitContext,
             canonical.to_string_lossy().into_owned(),
         ));
     }
-    project::detect_flutter(&canonical)?;
+    if request.pack.name == "pickforge-flutter" {
+        project::detect_flutter(&canonical)?;
+    }
     let project_id = project::derive_project_id(&canonical)?;
     let state_dir = state::project_state_dir(&state::state_root(env)?, &project_id);
     request
@@ -373,6 +428,20 @@ fn init_context(request: &InitRequest, env: &Environment) -> Result<InitContext,
     })
 }
 
+fn missing_tool_diagnostic(pack_name: &str, tool: &str) -> String {
+    match tool {
+        "dart" => format!(
+            "{pack_name} requires {tool} on PATH; install the Dart/Flutter SDK or fix PATH, then run `pickforge doctor`"
+        ),
+        "android" => format!(
+            "{pack_name} requires {tool} on PATH; install Google's Android CLI (https://developer.android.com/tools/android-cli) or fix PATH, then run `pickforge doctor`"
+        ),
+        _ => format!(
+            "{pack_name} requires {tool} on PATH; install {tool} or fix PATH, then run `pickforge doctor`"
+        ),
+    }
+}
+
 /// A pack's tools only matter when it has a harness to configure.
 fn require_pack_tools(
     request: &InitRequest,
@@ -389,9 +458,9 @@ fn require_pack_tools(
         .find(|tool| tools::find_on_path(env, tool).is_none());
     match missing {
         None => Ok(()),
-        Some(tool) => Err(InitError::Conflicts(format!(
-            "{} requires {tool} on PATH; install the Dart/Flutter SDK or fix PATH, then run `pickforge doctor`",
-            request.pack.name
+        Some(tool) => Err(InitError::Conflicts(missing_tool_diagnostic(
+            &request.pack.name,
+            tool,
         ))),
     }
 }
