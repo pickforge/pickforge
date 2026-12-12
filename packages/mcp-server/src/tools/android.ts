@@ -521,7 +521,10 @@ async function readUiTree(
   const xml = await getUiTree({ serial: target.serial, env: ctx.env });
   const density = await getScreenDensity({ serial: target.serial, env: ctx.env });
   if (args.raw === true) {
-    const limited = limitRawUiTree(redactSecrets(xml), args.maxChars);
+    const limited = limitRawUiTree(
+      redactSecrets(xml, { preserveXmlPasswordFlags: true }),
+      args.maxChars,
+    );
     return {
       data: { ...targetData(target), format: "raw", density, ...limited },
     };

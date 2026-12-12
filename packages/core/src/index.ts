@@ -194,7 +194,12 @@ export {
   type SkippedEvidenceRun,
 } from "./evidence-recovery.js";
 
-export { isSecretKey, redactEnv, redactSecrets } from "./redact.js";
+export {
+  isSecretKey,
+  redactEnv,
+  redactSecrets,
+  type RedactSecretsOptions,
+} from "./redact.js";
 
 export {
   MAX_ERROR_TEXT_LENGTH,

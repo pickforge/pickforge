@@ -255,7 +255,9 @@ export async function runAndroidUiTree(
 ): Promise<number> {
   return runReported(opts, async () => {
     const target = await resolveAndroidTarget(opts);
-    const xml = redactSecrets(await getUiTree({ serial: target.serial }));
+    const xml = redactSecrets(await getUiTree({ serial: target.serial }), {
+      preserveXmlPasswordFlags: true,
+    });
     if (opts.out !== undefined) {
       const outPath = path.resolve(opts.out);
       await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
