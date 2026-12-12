@@ -181,8 +181,12 @@ describe("window sizes and arguments", () => {
     ]);
     expect(args.at(-1)).toBe("--window-size=384,240");
     expect(args).toContain("--disable-background-networking");
+    expect(args).toContain(
+      '--gaia-config-contents={"urls":{"gaia_url":{"url":"https://127.0.0.1:0"}}}',
+    );
     expect(args).not.toContain("--no-sandbox");
-    // Chromium shows an "unsupported command-line flag" bar for --gaia-url.
+    // Chromium shows an "unsupported command-line flag" bar for --gaia-url;
+    // --gaia-config-contents sets the same sink without showing the bar (#381).
     expect(args.some((arg) => arg.startsWith("--gaia-url"))).toBe(false);
   });
 });
