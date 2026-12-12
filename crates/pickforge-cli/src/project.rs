@@ -382,21 +382,23 @@ fn skip_gradle_interp(
         return;
     }
     let mut braces = 1usize;
+    let mut prev: Option<GradleToken> = None;
     while braces > 0 {
-        match chars.next() {
-            Some('{') => braces += 1,
-            Some('}') => braces -= 1,
-            Some('/') if skip_gradle_comment(chars, is_kotlin) => {}
-            Some(q @ ('"' | '\'')) => {
-                let _ = read_gradle_string(chars, q, is_kotlin, depth + 1);
-            }
-            Some('$') if !is_kotlin && chars.peek() == Some(&'/') => {
-                chars.next();
-                let _ = read_groovy_dollar_slashy(chars, depth + 1);
-            }
-            None => break,
-            _ => {}
+        let Some(ch) = chars.next() else {
+            break;
+        };
+        if ch.is_whitespace() {
+            continue;
         }
+        let Some(token) = next_gradle_token(ch, chars, prev.as_ref(), is_kotlin, depth + 1) else {
+            continue;
+        };
+        if token == GradleToken::Punct('{') {
+            braces += 1;
+        } else if token == GradleToken::Punct('}') {
+            braces -= 1;
+        }
+        prev = Some(token);
     }
 }
 
@@ -596,20 +598,21 @@ fn next_gradle_token(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     prev: Option<&GradleToken>,
     is_kotlin: bool,
+    depth: usize,
 ) -> Option<GradleToken> {
     if ch == '/' && skip_gradle_comment(chars, is_kotlin) {
         return None;
     }
     if !is_kotlin && ch == '/' && can_start_groovy_slashy(prev) {
-        return Some(GradleToken::Str(read_groovy_slashy_string(chars, 0)));
+        return Some(GradleToken::Str(read_groovy_slashy_string(chars, depth)));
     }
     if !is_kotlin && ch == '$' && chars.peek() == Some(&'/') {
         chars.next();
-        return Some(GradleToken::Str(read_groovy_dollar_slashy(chars, 0)));
+        return Some(GradleToken::Str(read_groovy_dollar_slashy(chars, depth)));
     }
     if matches!(ch, '"' | '\'') {
         return Some(GradleToken::Str(read_gradle_string(
-            chars, ch, is_kotlin, 0,
+            chars, ch, is_kotlin, depth,
         )));
     }
     if matches!(ch, '+' | '-') && chars.peek() == Some(&ch) {
@@ -637,7 +640,7 @@ fn tokenize_gradle(text: &str, is_kotlin: bool) -> Vec<GradleToken> {
         if ch.is_whitespace() {
             continue;
         }
-        if let Some(token) = next_gradle_token(ch, &mut chars, tokens.last(), is_kotlin) {
+        if let Some(token) = next_gradle_token(ch, &mut chars, tokens.last(), is_kotlin, 0) {
             tokens.push(token);
         }
     }

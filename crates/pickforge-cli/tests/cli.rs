@@ -792,7 +792,7 @@ fn monorepo_and_hybrid_projects_require_explicit_pack_while_flutter_android_subd
     .unwrap();
     std::fs::write(
         groovy_jvm.join("build.gradle"),
-        "plugins { id 'java' }\ndef example = /id 'com.android.application'/\ndef interp = \"${\"apply plugin: 'com.android.library'\"}\"\n",
+        "plugins { id 'java' }\ndef example = /id 'com.android.application'/\ndef interp = \"${\"apply plugin: 'com.android.library'\"}\"\ndef slashyInterp = \"${/} \" apply plugin: 'com.android.library'/}\"\n",
     )
     .unwrap();
     let groovy_jvm_init = pickforge(temp.path(), &["claude"])
