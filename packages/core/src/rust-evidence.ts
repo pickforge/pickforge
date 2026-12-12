@@ -8,6 +8,7 @@ import { latestOutcomeStatus } from "./evidence-outcome.js";
 
 const MAX_EVIDENCE_BYTES = 1024 * 1024;
 const SAFE_NAME = /^[A-Za-z0-9._-]+$/;
+const INVALID_SCREENSHOT_PATH = "(invalid screenshot path)";
 
 type JsonObject = Record<string, unknown>;
 type StateValue = string | number | boolean;
@@ -49,6 +50,8 @@ export interface RustEvidenceRun {
   checks: Array<{ name: string; status: string; summary: string }>;
   limitations: string[];
   screenshots: string[];
+  /** Listed screenshot paths missing from or confined out of the run directory. */
+  missingScreenshots: string[];
   captures: RustEvidenceCapture[];
   artifacts: RustEvidenceArtifact[];
   dir: string;
@@ -61,7 +64,12 @@ function object(value: unknown): JsonObject {
 }
 /** Terminal controls in a tampered document must not reach the report. */
 function text(value: unknown): string {
-  return typeof value === "string" ? redactSecrets(value).replace(/[\u0000-\u001f\u007f-\u009f]/g, " ") : "";
+  if (typeof value !== "string") return "";
+  // Redact before normalizing controls (so an embedded control char cannot split an
+  // unquoted secret value), then redact again after stripping non-CR/LF controls before
+  // flattening line breaks for single-line report output.
+  const withoutControls = redactSecrets(value).replace(/[\u0000-\u0009\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, " ");
+  return redactSecrets(withoutControls).replace(/[\r\n]/g, " ");
 }
 function array(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
@@ -91,32 +99,57 @@ async function readDocument(dir: DirHandle): Promise<unknown> {
   }
 }
 
-async function artifactExists(dir: DirHandle, name: string): Promise<boolean> {
+function isSafeArtifactPath(name: string): boolean {
   const parts = name.split("/");
   if (!parts.every(safeName)) return false;
+  return parts.length === 1 || (parts.length === 2 && parts[0] === "artifacts");
+}
+
+async function artifactExists(dir: DirHandle, name: string): Promise<boolean> {
+  if (!isSafeArtifactPath(name)) return false;
+  const parts = name.split("/");
   const isFile = async (parent: DirHandle, file: string): Promise<boolean> => {
     const stat = await parent.lstatChild(file);
     return stat !== undefined && stat.isFile() && !stat.isSymbolicLink();
   };
   try {
     if (parts.length === 1) return await isFile(dir, parts[0]!);
-    if (parts.length !== 2 || parts[0] !== "artifacts") return false;
     return await withDirHandle(dir.openChild("artifacts"), child => isFile(child, parts[1]!));
   } catch {
     return false;
   }
 }
 
-async function screenshots(dir: DirHandle, doc: JsonObject): Promise<string[]> {
-  const names = new Set<string>();
+function screenshotPaths(doc: JsonObject): string[] {
+  const paths: string[] = [];
   for (const phase of [doc.before, ...array(doc.steps), doc.after]) {
     for (const item of array(object(phase).artifacts)) {
       const artifact = object(item);
-      if (artifact.kind !== "screenshot" || typeof artifact.path !== "string") continue;
-      if (await artifactExists(dir, artifact.path)) names.add(text(artifact.path));
+      if (artifact.kind === "screenshot" && typeof artifact.path === "string") paths.push(artifact.path);
     }
   }
-  return [...names];
+  return paths;
+}
+
+async function readScreenshots(
+  dir: DirHandle,
+  doc: JsonObject,
+): Promise<{ screenshots: string[]; missingScreenshots: string[] }> {
+  const seen = new Set<string>();
+  const present: string[] = [];
+  const missing: string[] = [];
+  let hasInvalid = false;
+  for (const rawPath of screenshotPaths(doc)) {
+    if (seen.has(rawPath)) continue;
+    seen.add(rawPath);
+    if (await artifactExists(dir, rawPath)) present.push(text(rawPath));
+    else if (isSafeArtifactPath(rawPath)) missing.push(text(rawPath));
+    else if (!hasInvalid) {
+      hasInvalid = true;
+      missing.push(INVALID_SCREENSHOT_PATH);
+    }
+  }
+  return { screenshots: present, missingScreenshots: missing };
 }
 
 interface PhaseRef { phase: "before" | "step" | "after"; step?: string; value: JsonObject }
@@ -199,7 +232,7 @@ async function readEvidenceIn(dir: DirHandle): Promise<RustEvidenceRun | undefin
   const result: RustEvidenceRun = {
     source: "rust", state: "corrupt", runId: text(runId), projectId: "", createdAt: "",
     scenario: "", outcome: "corrupt", stepCount: 0, checks: [], limitations: [],
-    screenshots: [], captures: [], artifacts: [], dir: text(dir.dir),
+    screenshots: [], missingScreenshots: [], captures: [], artifacts: [], dir: text(dir.dir),
     reportPath: report?.isFile() === true && !report.isSymbolicLink() ? text(path.join(dir.dir, "report.md")) : "",
   };
   try {
@@ -214,7 +247,7 @@ async function readEvidenceIn(dir: DirHandle): Promise<RustEvidenceRun | undefin
         return { name: text(check.name), status: text(check.status), summary: text(check.summary) };
       }),
       limitations: array(doc.limitations).filter(item => typeof item === "string").map(text),
-      screenshots: await screenshots(dir, doc),
+      ...(await readScreenshots(dir, doc)),
       captures: captures(doc),
       artifacts: await textArtifacts(dir, doc),
     };
@@ -300,7 +333,9 @@ export function renderRustEvidenceReport(run: RustEvidenceRun): string[] {
     ...run.checks.map(check => `- ${check.name}: ${check.status} ${check.summary}`),
     "Limitations:", ...run.limitations.map(item => `- ${item}`),
     ...(run.reportPath === "" ? [] : [`Report: ${run.reportPath}`]),
-    "Screenshots:", ...run.screenshots.map(name => `- ${name}`),
+    "Screenshots:",
+    ...run.screenshots.map(name => `- ${name}`),
+    ...run.missingScreenshots.map(name => `- missing ${name}`.trimEnd()),
     ...(run.captures.length === 0 ? [] : ["Captures:", ...run.captures.flatMap(captureLines)]),
     ...(run.artifacts.length === 0 ? [] : ["Artifacts:", ...run.artifacts.map(artifactLine)]),
   ];
