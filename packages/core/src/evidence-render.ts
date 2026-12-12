@@ -51,6 +51,7 @@ import {
   type EvidenceRecord,
 } from "./evidence.js";
 import type { RecoveredEvidenceRun } from "./evidence-recovery.js";
+import { renderTestimonyBust, type TestimonyBustMood } from "./evidence-bust.js";
 
 export const EVIDENCE_REPORT = "report.html";
 export const EVIDENCE_SHARE_REPORT = "report-share.html";
@@ -384,7 +385,7 @@ const REPORT_MARK_SVG =
   `<path fill="#E9E6DF" fill-rule="evenodd" d="M3.765 22.5A24 24 0 0 1 40.484 21.607A10.2 10.2 0 0 0 27.817 30.904A24 24 0 0 1 3.765 22.5ZM22.5 17.9a4.6 4.6 0 1 0 0 9.2a4.6 4.6 0 1 0 0-9.2Z"/>` +
   `<circle cx="38.5" cy="32" r="6.3" fill="#FF7A1A"/></svg>`;
 
-const REPORT_STYLE = `:root{color-scheme:dark;--bg:#0A0A0B;--p1:#0F0F11;--p2:#17171A;--text:#F2F2F3;--muted:#8B8B93;--dim:#B8B8BF;--line:rgba(255,255,255,.10);--line2:rgba(255,255,255,.16);--marble:#E9E6DF;--on-marble:#0A0A0B;--ember:#FF7A1A;--pass:#55C993;--fail:#E77B86;--partial:#D9A441;--blocked:#9494B0;--unknown:#9494B0;--font-display:'GFS Didot','Bodoni Moda',Georgia,serif;--font-sans:Geist,Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;--font-mono:'Geist Mono','JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;--ease-forge:cubic-bezier(.16,1,.3,1)}
+const REPORT_STYLE = `:root{color-scheme:dark;--bg:#0A0A0B;--p1:#0F0F11;--p2:#17171A;--text:#F2F2F3;--muted:#8B8B93;--dim:#B8B8BF;--line:rgba(255,255,255,.10);--line2:rgba(255,255,255,.16);--marble:#E9E6DF;--on-marble:#0A0A0B;--ember:#FF7A1A;--font-display:'GFS Didot','Bodoni Moda',Georgia,serif;--font-sans:Geist,Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;--font-mono:'Geist Mono','JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;--ease-forge:cubic-bezier(.16,1,.3,1)}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 var(--font-sans)}
@@ -404,41 +405,51 @@ a{color:inherit}
 .count{margin-left:auto;font-size:11px;color:var(--muted)}
 .sidebar hr{border:0;height:14px;margin:8px 0}
 main{padding:32px 36px 64px;min-width:0}
-h1{font-family:var(--font-display);font-size:clamp(28px,3.2vw,38px);letter-spacing:-.012em;line-height:1.08;font-weight:400;margin:4px 0 18px}
+h1{font-family:var(--font-display);font-size:clamp(30px,3.6vw,44px);letter-spacing:-.014em;line-height:1.06;font-weight:400;margin:4px 0 16px}
 h2{font-size:16px;font-weight:600;margin:0}
-.panel{border:1px solid var(--line);border-radius:22px;background:var(--p1);padding:20px 22px;margin:0 0 20px}
+.panel{border:1px solid var(--line);border-radius:22px;background:var(--p1);padding:22px 24px;margin:0 0 20px}
+.testimony-hero{display:grid;grid-template-columns:136px minmax(0,1fr);gap:26px;align-items:center;padding:26px 28px}
+.bust{width:136px;height:162px;display:block;flex:none}
+.hero-body{min-width:0}
 dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:6px 20px;margin:0}
-dt{color:var(--muted);font-size:12px}
-dd{margin:0;overflow-wrap:anywhere;font-size:13px}
-.pill{display:inline-flex;align-items:center;gap:7px;font-size:10px;font-weight:500;letter-spacing:.10em;text-transform:uppercase;padding:5px 11px;border-radius:999px;border:1px solid currentColor}
+dt{color:var(--muted);font-size:11px;font-family:var(--font-mono);letter-spacing:.06em;text-transform:uppercase}
+dd{margin:0;overflow-wrap:anywhere;font-size:13px;color:var(--text)}
+.meta-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:10px 20px}
+.meta-pair{display:flex;flex-direction:column;gap:2px;min-width:0}
+.meta-pair.is-unknown{opacity:.42}
+.pill{display:inline-flex;align-items:center;gap:7px;font-size:10px;font-weight:500;letter-spacing:.12em;text-transform:uppercase;padding:5px 12px;border-radius:999px;border:1px solid var(--line2);background:var(--p2);color:var(--dim);vertical-align:middle}
 .pill::before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor}
-.outcome{border-left:2px solid currentColor}
-.outcome p{margin:8px 0 0;color:var(--dim);font-size:13px}
+.outcome h2{font-family:var(--font-display);font-size:26px;font-weight:400;letter-spacing:-.012em;line-height:1.15;display:flex;align-items:center;gap:12px;flex-wrap:wrap;color:var(--text)}
+.outcome p{margin:10px 0 12px;color:var(--dim);font-size:14px}
 .outcome ul{margin:8px 0 0;padding-left:18px;color:var(--dim);font-size:13px}
-.s-pass{color:var(--pass)}.s-fail{color:var(--fail)}.s-partial{color:var(--partial)}.s-blocked{color:var(--blocked)}.s-unknown{color:var(--unknown)}.s-none{color:var(--dim)}
-.outcome h2,.outcome dd{color:var(--text)}
-.warn{border:1px solid var(--partial);border-radius:20px;padding:14px 18px;margin:0 0 14px;color:var(--partial);font-size:13px;background:var(--p1)}
+.outcome dl{margin-top:10px}
+.s-pass{border-color:rgba(233,230,223,.22)}
+.s-pass .pill{background:var(--marble);border-color:var(--marble);color:var(--on-marble)}
+.s-fail,.s-blocked{border-top:2px solid var(--ember)}
+.s-fail .pill,.s-blocked .pill{background:var(--ember);border-color:var(--ember);color:var(--on-marble)}
+.s-partial .pill,.s-unknown .pill,.s-none .pill{background:var(--p2);border-color:var(--line2);color:var(--dim)}
+.warn{border:1px solid var(--line2);border-left:2px solid var(--ember);border-radius:16px;padding:14px 18px;margin:0 0 16px;color:var(--text);font-size:13px;background:var(--p2)}
 .toolbar{display:flex;align-items:center;justify-content:space-between;gap:14px;margin:28px 0 14px}
 .search-wrap{display:flex;align-items:center;gap:8px}
 body:not(.js) .search-wrap,body:not(.js) .js-only{display:none}
 #search{background:var(--p2);border:1px solid var(--line);border-radius:999px;padding:9px 14px;color:var(--text);font:inherit;font-size:13px;width:236px;max-width:100%}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}
-.cap{margin:0;border:1px solid var(--line);border-radius:20px;background:var(--p1);overflow:hidden;transition:border-color 220ms var(--ease-forge)}
+.cap{margin:0;border:1px solid var(--line);border-radius:16px;background:var(--p1);overflow:hidden;transition:border-color 220ms var(--ease-forge)}
 .cap:hover{border-color:var(--line2)}
 .cap a{display:block;text-decoration:none}
 .stage{height:${GALLERY_STAGE_HEIGHT}px;background:var(--p2);display:flex;align-items:center;justify-content:center;padding:${GALLERY_STAGE_PADDING}px;overflow:hidden}
-.stage img{max-width:100%;max-height:100%;object-fit:contain;object-position:top;border-radius:8px}
+.stage img{max-width:100%;max-height:100%;object-fit:contain;object-position:top;border-radius:10px}
 figcaption{padding:14px;font-size:12px;line-height:1.5;color:var(--dim)}
 figcaption b{display:block;color:var(--text);font-weight:550;overflow-wrap:anywhere}
 figcaption .mono{display:block;margin-top:4px;font-size:10px;color:var(--muted);overflow-wrap:anywhere}
 .cap[data-lens="mobile"] .stage,.cap[data-lens="android"] .stage{height:220px}
-.step{border:1px solid var(--line);border-radius:20px;background:var(--p1);padding:16px 20px;margin:0 0 10px}
+.step{border:1px solid var(--line);border-radius:20px 20px 20px 6px;background:var(--p2);padding:16px 20px;margin:0 0 12px}
 .step header{display:flex;align-items:baseline;gap:10px;margin-bottom:10px}
 .step-number{font-family:var(--font-mono);font-size:11px;color:var(--muted);white-space:nowrap}
 .step h2{font-size:14px;font-weight:550}
 .shots{margin-top:10px;display:flex;flex-wrap:wrap;gap:8px;font-size:12px}
 .shots a{color:var(--dim)}
-.status-error,.status-timeout,.status-truncated{border-color:var(--fail)}
+.status-error,.status-timeout,.status-truncated{border-color:rgba(255,122,26,.48);border-left:2px solid var(--ember)}
 .empty{padding:28px;text-align:center;color:var(--dim);border:1px dashed var(--line2);border-radius:20px}
 footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--line);color:var(--muted);font-size:11px}
 .inspect{display:none}
@@ -456,7 +467,7 @@ footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--line);color:v
 .inspect-stage img{max-width:100%;max-height:100%;object-fit:contain}
 .zoom:checked~.inspect-stage{display:block}
 .zoom:checked~.inspect-stage img{max-width:none;max-height:none;width:auto}
-@media (max-width:900px){.cols{display:block}.sidebar{min-height:0;border-right:0;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:6px;padding:10px 14px}.sidebar .eyebrow,.sidebar hr{display:none}.sidebar label{width:auto;min-height:44px}main{padding:24px 16px 48px}.toolbar{flex-direction:column;align-items:stretch}#search{width:100%}}
+@media (max-width:900px){.cols{display:block}.sidebar{min-height:0;border-right:0;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:6px;padding:10px 14px}.sidebar .eyebrow,.sidebar hr{display:none}.sidebar label{width:auto;min-height:44px}main{padding:24px 16px 48px}.testimony-hero{grid-template-columns:1fr;gap:16px;padding:20px}.bust{width:96px;height:114px}.toolbar{flex-direction:column;align-items:stretch}#search{width:100%}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}`;
 
 /** Emitted only when a pointer marker renders, so unmarked reports keep their bytes. */
@@ -584,27 +595,54 @@ function stringText(value: unknown): string {
   return typeof value === "string" && value.trim() !== "" ? value : "unknown";
 }
 
+function renderSummaryPair(label: string, value: unknown): string {
+  const unknown = value === "unknown";
+  return `<div class="meta-pair${unknown ? " is-unknown" : ""}">${renderMetadata(label, value)}</div>`;
+}
+
 function deviceRows(device: EvidenceDevice | undefined): string {
   const fields = (device ?? {}) as Record<string, unknown>;
   return [
-    renderMetadata("Device", deviceKind(fields.kind)),
-    renderMetadata("Viewport", viewportText(fields.viewport)),
-    renderMetadata("Image", viewportText(fields.image)),
-    renderMetadata("Scale", numberText(fields.scale)),
-    renderMetadata("Coordinates", stringText(fields.coordinateSpace)),
-    renderMetadata("Touch", booleanText(fields.touch)),
-    renderMetadata("Browser", stringText(fields.browser)),
-    renderMetadata("Platform", stringText(fields.platform)),
+    renderSummaryPair("Device", deviceKind(fields.kind)),
+    renderSummaryPair("Viewport", viewportText(fields.viewport)),
+    renderSummaryPair("Image", viewportText(fields.image)),
+    renderSummaryPair("Scale", numberText(fields.scale)),
+    renderSummaryPair("Coordinates", stringText(fields.coordinateSpace)),
+    renderSummaryPair("Touch", booleanText(fields.touch)),
+    renderSummaryPair("Browser", stringText(fields.browser)),
+    renderSummaryPair("Platform", stringText(fields.platform)),
   ].join("");
+}
+
+function summaryBustMood(
+  manifest: RunManifest,
+  latest: EvidenceOutcomeRecord | undefined,
+): TestimonyBustMood {
+  const status = latest === undefined ? "none" : outcomeStatus(latest.status);
+  if (status === "fail" || status === "blocked") return "needs-you";
+  if (manifest.status === "orphaned" || manifest.evidenceRecovery !== undefined) return "needs-you";
+  return "idle";
 }
 
 function renderSummary(
   manifest: RunManifest,
   latest: EvidenceOutcomeRecord | undefined,
 ): string {
-  return `<section class="panel" aria-label="Run summary">
+  const bust = renderTestimonyBust(summaryBustMood(manifest, latest));
+  const pairs = [
+    renderSummaryPair("Project", manifest.slug),
+    renderSummaryPair("Status", manifest.status),
+    renderSummaryPair("Created", manifest.createdAt),
+    renderSummaryPair("Session", manifest.sessionId ?? "unknown"),
+    deviceRows(manifest.device),
+    renderSummaryPair("Revision", stringText(latest?.revision)),
+    renderSummaryPair("Scenario", stringText(latest?.scenario)),
+  ].join("");
+  return `<section class="panel testimony-hero" aria-label="Run summary">
+${bust}
+<div class="hero-body"><span class="eyebrow">Evidence testimony</span>
 <h1>Run ${escapeHtml(manifest.runId)}</h1>
-<dl>${renderMetadata("Project", manifest.slug)}${renderMetadata("Status", manifest.status)}${renderMetadata("Created", manifest.createdAt)}${renderMetadata("Session", manifest.sessionId ?? "unknown")}${deviceRows(manifest.device)}${renderMetadata("Revision", stringText(latest?.revision))}${renderMetadata("Scenario", stringText(latest?.scenario))}</dl>
+<dl class="meta-grid">${pairs}</dl></div>
 </section>`;
 }
 
