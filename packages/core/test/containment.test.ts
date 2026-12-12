@@ -105,6 +105,7 @@ const itWithCgroup = it.skipIf(!cgroupAvailable);
  */
 function writeEscapingScript(name: string, pidFile: string): string {
   const script = path.join(root, name);
+  const tmpPidFile = `${pidFile}.tmp`;
   fs.writeFileSync(
     script,
     [
@@ -113,8 +114,8 @@ function writeEscapingScript(name: string, pidFile: string): string {
       // go to a log that escapeReport shows when the pid file never appears.
       `exec 2>>"${script}.log"`,
       "set -x",
-      `setsid /bin/sh -c 'echo $$ > "${pidFile}"; exec /bin/sleep 300' &`,
-      "sleep 300",
+      `setsid /bin/sh -c 'echo $$ > "${tmpPidFile}" && mv "${tmpPidFile}" "${pidFile}" && exec /bin/sleep 300' &`,
+      "exec /bin/sleep 300",
       "",
     ].join("\n"),
     { mode: 0o755 },
@@ -446,6 +447,11 @@ describe("containment scope creation", () => {
   });
 });
 
+// Under heavy CI load (many parallel workers sharing 2 vCPUs), spawning
+// `/bin/sh` -> `setsid` -> `/bin/sh` and publishing the pid file can take more
+// than waitFor's 5 s default (#464). Keep the bound well inside the 30 s test.
+const ESCAPEE_START_TIMEOUT_MS = 15_000;
+
 describe("containment cleanup of daemonising descendants", () => {
   it("kills a setsid escapee that left the process group (marker)", async () => {
     const scope = createContainmentScope({ id: "desk-esc01", useCgroup: false });
@@ -453,7 +459,10 @@ describe("containment cleanup of daemonising descendants", () => {
     const script = writeEscapingScript("escape-marker.sh", pidFile);
     const leader = spawnInScope(scope, script);
 
-    const started = await waitFor(() => readPidFile(pidFile) !== undefined);
+    const started = await waitFor(
+      () => readPidFile(pidFile) !== undefined,
+      ESCAPEE_START_TIMEOUT_MS,
+    );
     expect(started, started ? undefined : escapeReport(leader, script, pidFile)).toBe(true);
     const escapee = readPidFile(pidFile) as number;
     strays.add(escapee);
@@ -477,7 +486,10 @@ describe("containment cleanup of daemonising descendants", () => {
     const pidFile = path.join(root, "escapee-cgroup.pid");
     const script = writeEscapingScript("escape-cgroup.sh", pidFile);
     const leader = spawnInScope(scope, script);
-    const started = await waitFor(() => readPidFile(pidFile) !== undefined);
+    const started = await waitFor(
+      () => readPidFile(pidFile) !== undefined,
+      ESCAPEE_START_TIMEOUT_MS,
+    );
     expect(started, started ? undefined : escapeReport(leader, script, pidFile)).toBe(true);
     const escapee = readPidFile(pidFile) as number;
     strays.add(escapee);
