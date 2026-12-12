@@ -287,6 +287,9 @@ export async function captureDesktopScreenshot(opts: {
   run?: RunHandle;
   out?: string;
   runSlug?: string;
+  countWindows?: boolean;
+  inline?: boolean;
+  maxInlineDimension?: number;
   onCaptured?: (path: string) => void;
 }): Promise<{ data: Record<string, unknown>; extraContent: Awaited<ReturnType<typeof imageContent>>["content"] }> {
   await assertNoHumanLease(opts.ctx, opts.id);
@@ -300,6 +303,7 @@ export async function captureDesktopScreenshot(opts: {
       display: opts.display,
       outPath,
       env: opts.ctx.env,
+      countWindows: opts.countWindows,
     }));
     tool = result.tool;
     windowCount = result.windowCount;
@@ -350,7 +354,10 @@ export async function captureDesktopScreenshot(opts: {
   }
   if (windowCount === 0) warnings.push(noClientWindowsWarning(opts.display, opts.id));
   if (warnings.length > 0) data.warnings = warnings;
-  const image = await imageContent(outPath);
+  const image = await imageContent(outPath, {
+    inline: opts.inline,
+    maxInlineDimension: opts.maxInlineDimension,
+  });
   Object.assign(data, image.meta);
   return { data, extraContent: image.content };
 }
@@ -363,7 +370,8 @@ function registerScreenshotTool(server: McpServer, ctx: ServerContext): void {
       description:
         "Capture the desktop display as PNG. By default the image joins the " +
         "session's active evidence run, or creates a one-shot run when evidence " +
-        "is disabled or no session is selected. Small images return inline. Fails with busy during human control.",
+        "is disabled or no session is selected. Small images return inline. " +
+        "Input tools always use displaySize/imageSize coordinates, even when maxInlineDimension scales the inline preview. Fails with busy during human control.",
       inputSchema: {
         ...sessionArg,
         out: z
@@ -376,6 +384,21 @@ function registerScreenshotTool(server: McpServer, ctx: ServerContext): void {
           .min(1)
           .optional()
           .describe('Run slug (default "desktop")'),
+        inline: z
+          .boolean()
+          .optional()
+          .describe("Include the PNG inline as base64 image content (default true). Set false to save vision tokens when only the file path is needed."),
+        maxInlineDimension: z
+          .number()
+          .int()
+          .min(64)
+          .max(4096)
+          .optional()
+          .describe("Downscale only the inline preview so its longest side fits within this pixel bound (64-4096); the full-resolution PNG on disk and displaySize/imageSize click coordinates are unchanged."),
+        countWindows: z
+          .boolean()
+          .optional()
+          .describe("Count client windows via xdotool to warn about empty displays (default true). Set false in tight loops to skip the xdotool subprocess."),
       },
     },
     (args) =>
@@ -400,6 +423,9 @@ function registerScreenshotTool(server: McpServer, ctx: ServerContext): void {
               run,
               out: args.out,
               runSlug: args.runSlug,
+              inline: args.inline,
+              maxInlineDimension: args.maxInlineDimension,
+              countWindows: args.countWindows,
             }),
         );
       }),
@@ -506,6 +532,7 @@ async function withInputCapture(
       const shot = await captureDesktopScreenshot({
         ctx, id: options.sessionId!, display, type: "desktop", run,
         actionId: `${actionId}-${phase}`,
+        inline: false,
         onCaptured: (file) => artifacts.push(file),
       });
       captures.push({ phase, ...shot.data });
