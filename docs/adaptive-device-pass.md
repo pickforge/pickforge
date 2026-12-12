@@ -93,10 +93,13 @@ reset_android_state() {
     fi
   fi
   if [[ "$CHANGED_FONT_SCALE" -eq 1 ]]; then
-    local target_scale="${ORIG_FONT_SCALE:-1.0}"
-    [[ "$target_scale" == "null" || -z "$target_scale" ]] && target_scale="1.0"
-    if ! adb -s "$SERIAL" shell settings put system font_scale "$target_scale" >/dev/null; then
-      echo "cleanup error: failed to restore font_scale=$target_scale on $SERIAL" >&2
+    if [[ -z "$ORIG_FONT_SCALE" || "$ORIG_FONT_SCALE" == "null" ]]; then
+      if ! adb -s "$SERIAL" shell settings delete system font_scale >/dev/null; then
+        echo "cleanup error: failed to delete system font_scale on $SERIAL" >&2
+        cleanup_failed=1
+      fi
+    elif ! adb -s "$SERIAL" shell settings put system font_scale "$ORIG_FONT_SCALE" >/dev/null; then
+      echo "cleanup error: failed to restore font_scale=$ORIG_FONT_SCALE on $SERIAL" >&2
       cleanup_failed=1
     fi
   fi
@@ -120,10 +123,13 @@ reset_android_state() {
     fi
   fi
   if [[ "$CHANGED_FORCE_RTL" -eq 1 ]]; then
-    local target_rtl="${ORIG_FORCE_RTL:-0}"
-    [[ "$target_rtl" == "null" || -z "$target_rtl" ]] && target_rtl="0"
-    if ! adb -s "$SERIAL" shell settings put global debug.force_rtl "$target_rtl" >/dev/null; then
-      echo "cleanup error: failed to restore debug.force_rtl=$target_rtl on $SERIAL" >&2
+    if [[ -z "$ORIG_FORCE_RTL" || "$ORIG_FORCE_RTL" == "null" ]]; then
+      if ! adb -s "$SERIAL" shell settings delete global debug.force_rtl >/dev/null; then
+        echo "cleanup error: failed to delete global debug.force_rtl on $SERIAL" >&2
+        cleanup_failed=1
+      fi
+    elif ! adb -s "$SERIAL" shell settings put global debug.force_rtl "$ORIG_FORCE_RTL" >/dev/null; then
+      echo "cleanup error: failed to restore debug.force_rtl=$ORIG_FORCE_RTL on $SERIAL" >&2
       cleanup_failed=1
     fi
   fi
@@ -135,8 +141,32 @@ reset_android_state() {
 }
 trap reset_android_state EXIT
 
-# Case 1: Phone baseline (apply 1.0 font, light mode, LTR explicitly and verify
-# observed state; cleanup restores the pre-run baselines saved above).
+assert_portrait_phone() {
+  local json
+  json="$(pickforge-lab android device-state --session "$SESSION" --json)"
+  printf '%s' "$json" | node -e '
+    const d = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    const s = d.state ?? d;
+    const ds = String(s.deviceState ?? "").toLowerCase();
+    const unfolded = ds.includes("open") || ds.includes("unfold");
+    const wrongPreset = s.displayPreset && s.displayPreset !== "phone";
+    if (s.rotation !== 0 || !(s.width > 0 && s.height > 0 && s.width < s.height) || unfolded || wrongPreset) {
+      console.error("error: expected portrait phone baseline, observed:", JSON.stringify(s));
+      process.exit(1);
+    }
+  '
+}
+
+# Case 1: Phone baseline (enforce portrait phone geometry, 1.0 font, light mode,
+# and LTR explicitly; cleanup restores the pre-run baselines saved above).
+if ! assert_portrait_phone >/dev/null 2>&1; then
+  # Normalize foldable/Resizable/landscape emulators to portrait phone and arm --reset after success.
+  pickforge-lab android device-state --session "$SESSION" --rotation 0
+  CHANGED_DEVICE_STATE=1
+  pickforge-lab android device-state --session "$SESSION" --fold folded 2>/dev/null || \
+    pickforge-lab android device-state --session "$SESSION" --display-preset phone 2>/dev/null || true
+fi
+assert_portrait_phone
 CHANGED_FONT_SCALE=1
 adb -s "$SERIAL" shell settings put system font_scale 1.0
 CHANGED_NIGHT=1
@@ -149,20 +179,20 @@ CHANGED_FORCE_RTL=1
 adb -s "$SERIAL" shell settings put global debug.force_rtl 0
 adb -s "$SERIAL" shell am force-stop "$PKG"
 adb -s "$SERIAL" shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 >/dev/null
-# On a foldable AVD that started unfolded, fold it first (and arm --reset after success).
-pickforge-lab android device-state --session "$SESSION" --json
 # ... run journey, capture screenshot + UI tree + logcat ...
 
 # Case 2: Unfolded foldable (or --display-preset unfolded on a Resizable AVD)
-# Arm --reset only after the fold mutation succeeds and records its baseline.
+# Arm --reset only after a device-state mutation succeeds and records its baseline.
 pickforge-lab android device-state --session "$SESSION" --fold unfolded
 CHANGED_DEVICE_STATE=1
 pickforge-lab android device-state --session "$SESSION" --json
 # ... run journey, capture screenshot + UI tree + logcat ...
-pickforge-lab android device-state --session "$SESSION" --reset
-CHANGED_DEVICE_STATE=0
 
-# Case 3: Phone with 200% font, dark mode, and RTL locale
+# Case 3: Stress phone (return to portrait phone geometry, then apply 200% font,
+# dark mode, and RTL; the EXIT trap runs --reset once at the end to restore pre-run state).
+pickforge-lab android device-state --session "$SESSION" --fold folded 2>/dev/null || \
+  pickforge-lab android device-state --session "$SESSION" --display-preset phone 2>/dev/null || true
+assert_portrait_phone
 CHANGED_FONT_SCALE=1
 adb -s "$SERIAL" shell settings put system font_scale 2.0
 CHANGED_NIGHT=1
@@ -246,12 +276,17 @@ reset_state() {
     }
   fi
   if [[ "$CHANGED_FONT_SCALE" -eq 1 ]]; then
-    local target_scale="${ORIG_FONT_SCALE:-1.0}"
-    [[ "$target_scale" == "null" || -z "$target_scale" ]] && target_scale="1.0"
-    adb -s "$SERIAL" shell settings put system font_scale "$target_scale" >/dev/null || {
-      echo "cleanup error: failed to restore font_scale=$target_scale on $SERIAL" >&2
-      cleanup_failed=1
-    }
+    if [[ -z "$ORIG_FONT_SCALE" || "$ORIG_FONT_SCALE" == "null" ]]; then
+      adb -s "$SERIAL" shell settings delete system font_scale >/dev/null || {
+        echo "cleanup error: failed to delete system font_scale on $SERIAL" >&2
+        cleanup_failed=1
+      }
+    else
+      adb -s "$SERIAL" shell settings put system font_scale "$ORIG_FONT_SCALE" >/dev/null || {
+        echo "cleanup error: failed to restore font_scale=$ORIG_FONT_SCALE on $SERIAL" >&2
+        cleanup_failed=1
+      }
+    fi
   fi
   if [[ "$CHANGED_NIGHT" -eq 1 ]]; then
     adb -s "$SERIAL" shell cmd uimode night "$ORIG_NIGHT" >/dev/null || {
@@ -273,12 +308,17 @@ reset_state() {
     fi
   fi
   if [[ "$CHANGED_FORCE_RTL" -eq 1 ]]; then
-    local target_rtl="${ORIG_FORCE_RTL:-0}"
-    [[ "$target_rtl" == "null" || -z "$target_rtl" ]] && target_rtl="0"
-    adb -s "$SERIAL" shell settings put global debug.force_rtl "$target_rtl" >/dev/null || {
-      echo "cleanup error: failed to restore debug.force_rtl=$target_rtl on $SERIAL" >&2
-      cleanup_failed=1
-    }
+    if [[ -z "$ORIG_FORCE_RTL" || "$ORIG_FORCE_RTL" == "null" ]]; then
+      adb -s "$SERIAL" shell settings delete global debug.force_rtl >/dev/null || {
+        echo "cleanup error: failed to delete global debug.force_rtl on $SERIAL" >&2
+        cleanup_failed=1
+      }
+    else
+      adb -s "$SERIAL" shell settings put global debug.force_rtl "$ORIG_FORCE_RTL" >/dev/null || {
+        echo "cleanup error: failed to restore debug.force_rtl=$ORIG_FORCE_RTL on $SERIAL" >&2
+        cleanup_failed=1
+      }
+    fi
   fi
 
   if [[ "$rc" -eq 0 && "$cleanup_failed" -ne 0 ]]; then
@@ -288,8 +328,32 @@ reset_state() {
 }
 trap reset_state EXIT
 
-# 1. Phone baseline (apply 1.0 font, light mode, LTR explicitly so an emulator
-# that started dark or scaled is never mislabeled as a phone baseline).
+assert_portrait_phone() {
+  local json
+  json="$(pickforge-lab android device-state --session "$SESSION" --json)"
+  printf '%s' "$json" | node -e '
+    const d = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    const s = d.state ?? d;
+    const ds = String(s.deviceState ?? "").toLowerCase();
+    const unfolded = ds.includes("open") || ds.includes("unfold");
+    const wrongPreset = s.displayPreset && s.displayPreset !== "phone";
+    if (s.rotation !== 0 || !(s.width > 0 && s.height > 0 && s.width < s.height) || unfolded || wrongPreset) {
+      console.error("error: expected portrait phone baseline, observed:", JSON.stringify(s));
+      process.exit(1);
+    }
+  '
+}
+
+# 1. Phone baseline (enforce portrait phone geometry, 1.0 font, light mode, and
+# LTR explicitly so an unfolded, landscape, dark, or scaled emulator is never
+# mislabeled as a phone baseline).
+if ! assert_portrait_phone >/dev/null 2>&1; then
+  pickforge-lab android device-state --session "$SESSION" --rotation 0
+  CHANGED_DEVICE_STATE=1
+  pickforge-lab android device-state --session "$SESSION" --fold folded 2>/dev/null || \
+    pickforge-lab android device-state --session "$SESSION" --display-preset phone 2>/dev/null || true
+fi
+assert_portrait_phone
 CHANGED_FONT_SCALE=1
 adb -s "$SERIAL" shell settings put system font_scale 1.0
 CHANGED_NIGHT=1
@@ -301,19 +365,19 @@ fi
 CHANGED_FORCE_RTL=1
 adb -s "$SERIAL" shell settings put global debug.force_rtl 0
 adb -s "$SERIAL" shell am force-stop "$PKG"
-# Verify observed posture/geometry from device-state before running Case 1.
-pickforge-lab android device-state --session "$SESSION" --json
 maestro --device "$SERIAL" test "$FLOW"
 
 # 2. Unfolded foldable
-# Arm --reset only after the fold mutation succeeds and records its baseline.
+# Arm --reset only after a device-state mutation succeeds and records its baseline.
 pickforge-lab android device-state --session "$SESSION" --fold unfolded
 CHANGED_DEVICE_STATE=1
 maestro --device "$SERIAL" test "$FLOW"
-pickforge-lab android device-state --session "$SESSION" --reset
-CHANGED_DEVICE_STATE=0
 
-# 3. Stress phone (200% font, dark mode, RTL)
+# 3. Stress phone (return to portrait phone geometry, then apply 200% font,
+# dark mode, and RTL; the EXIT trap runs --reset once at the end to restore pre-run state).
+pickforge-lab android device-state --session "$SESSION" --fold folded 2>/dev/null || \
+  pickforge-lab android device-state --session "$SESSION" --display-preset phone 2>/dev/null || true
+assert_portrait_phone
 CHANGED_FONT_SCALE=1
 adb -s "$SERIAL" shell settings put system font_scale 2.0
 CHANGED_NIGHT=1
