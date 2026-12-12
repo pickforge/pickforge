@@ -8,7 +8,7 @@
 //! and atomically replaces the executable.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -325,32 +325,32 @@ fn select_asset<'a>(
     )))
 }
 
-struct LockGuard(PathBuf);
+struct LockGuard {
+    _file: File,
+}
 
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+fn open_lock_file(lock_path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
+    opts.open(lock_path)
 }
 
 fn acquire_lock(bin_dir: &Path) -> Result<LockGuard, UpdateError> {
     let lock_path = bin_dir.join(LOCK_FILE);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
-        .map_err(|err| {
-            if err.kind() == io::ErrorKind::AlreadyExists {
-                UpdateError::Message(format!(
-                    "another pickforge update is running ({})",
-                    lock_path.display()
-                ))
-            } else {
-                UpdateError::Io(err)
-            }
-        })?;
-    let _ = writeln!(file, "{}", std::process::id());
-    Ok(LockGuard(lock_path))
+    let file = open_lock_file(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(LockGuard { _file: file }),
+        Err(TryLockError::WouldBlock) => Err(UpdateError::Message(format!(
+            "another pickforge update is running ({})",
+            lock_path.display()
+        ))),
+        Err(TryLockError::Error(err)) => Err(UpdateError::Io(err)),
+    }
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -382,6 +382,27 @@ fn validate_target_files(target: &Path, previous: &Path) -> Result<(), UpdateErr
     Ok(())
 }
 
+fn parse_reported_version(output: &str) -> Option<&str> {
+    let trimmed = output.trim();
+    trimmed
+        .strip_prefix("pickforge ")
+        .or_else(|| trimmed.strip_prefix("brontes "))
+        .filter(|ver| parse_installed_semver(ver).is_some())
+}
+
+fn probe_installed_version(binary: &Path) -> Option<String> {
+    let output = Command::new(binary)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_reported_version(&stdout).map(str::to_string)
+}
+
 fn probe_staged_version(staged: &Path, expected_version: &str) -> Result<(), UpdateError> {
     let output = Command::new(staged)
         .arg("--version")
@@ -399,9 +420,7 @@ fn probe_staged_version(staged: &Path, expected_version: &str) -> Result<(), Upd
         )));
     }
     let reported = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let matches = reported == format!("pickforge {expected_version}")
-        || reported == format!("brontes {expected_version}");
-    if !matches {
+    if parse_reported_version(&reported) != Some(expected_version) {
         return Err(UpdateError::Message(format!(
             "the new binary reported \"{reported}\"; expected version {expected_version}"
         )));
@@ -463,6 +482,13 @@ pub fn run_standalone_update(
     validate_target_files(cfg.target_exe, &prev)?;
 
     let _lock = acquire_lock(bin_dir)?;
+    // Another updater may have finished while this process fetched update.json.
+    // Recheck the binary on disk under the lock so we never overwrite `.prev`.
+    if let Some(on_disk) = probe_installed_version(cfg.target_exe) {
+        if !is_newer(&manifest.version, &on_disk) {
+            return Ok(UpdateResult::Current { version: on_disk });
+        }
+    }
     let max_bytes = usize::try_from(entry.size)
         .map_err(|_| UpdateError::Message("release asset size exceeds platform limit".into()))?;
     let data = fetcher.fetch(
@@ -719,7 +745,45 @@ mod tests {
         );
         assert_eq!(fs::read(&target).unwrap(), TEST_BINARY);
         assert_eq!(fs::read(&prev).unwrap(), b"old-binary");
-        assert!(!temp.path().join(LOCK_FILE).exists());
+
+        // Simulating a second overlapping updater that started on 0.7.1: under
+        // the lock it sees 0.9.0 already on disk and preserves `.prev`.
+        let second = run_standalone_update(
+            &ok_fetcher,
+            &StandaloneUpdateConfig {
+                current_version: "0.7.1",
+                target_exe: &target,
+                os: "linux",
+                arch: "x86_64",
+                public_key: TEST_PUBLIC_KEY,
+                check_only: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            second,
+            UpdateResult::Current {
+                version: "0.9.0".into(),
+            }
+        );
+        assert_eq!(fs::read(&prev).unwrap(), b"old-binary");
+    }
+
+    #[test]
+    fn acquire_lock_blocks_concurrent_holder_and_recovers_after_drop() {
+        let temp = TempDir::new().unwrap();
+        // Even if a prior crashed process left the lock file on disk, the OS
+        // advisory lock is free and a retry succeeds.
+        fs::write(temp.path().join(LOCK_FILE), b"999999\n").unwrap();
+        let guard = acquire_lock(temp.path()).unwrap();
+        let err = acquire_lock(temp.path())
+            .err()
+            .expect("lock should be held");
+        assert!(err
+            .to_string()
+            .contains("another pickforge update is running"));
+        drop(guard);
+        assert!(acquire_lock(temp.path()).is_ok());
     }
 
     #[test]

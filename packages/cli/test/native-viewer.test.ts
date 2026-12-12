@@ -275,7 +275,7 @@ describe.skipIf(!available)("native viewer host", () => {
     env.XDG_RUNTIME_DIR = path.join(root, "runtime");
     await start();
     const install = fakes.calls().find((entry) => entry.tool === "hyprctl" && String(entry.args).includes("no_initial_focus"));
-    expect(String(install?.args)).toContain(`^pickforge-viewer-${host!.launchId}$`);
+    expect(String(install?.args)).toContain(`^(brontes|pickforge)-viewer-${host!.launchId}$`);
     expect(String(install?.args)).toContain("float=true, pin=true, no_initial_focus=true");
     expect(String(fakes.calls().find((entry) => entry.tool === "viewer")?.args)).toContain("placement,host");
     fakes.cueViewer({ event: "expandRequested" });
