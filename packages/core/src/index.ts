@@ -224,6 +224,7 @@ export {
   isProcessGroupAlive,
   listChildProcesses,
   listProcessGroupMembers,
+  parseProcStat,
   presentProcessIdentityMatches,
   processIdentityMatches,
   readProcessGroupLeaderIdentity,

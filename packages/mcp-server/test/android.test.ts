@@ -533,6 +533,33 @@ describe("android tools (fake adb)", () => {
   });
 });
 
+describe("android_start backend config", () => {
+  it("passes config android.backend to backend selection", async () => {
+    const configDirs = makeLabDirs();
+    fs.mkdirSync(path.join(configDirs.projectDir, ".picklab"), { recursive: true });
+    fs.writeFileSync(
+      path.join(configDirs.projectDir, ".picklab", "config.json"),
+      JSON.stringify({ android: { backend: "genymotion" } }),
+    );
+    // No gmtool on PATH: `auto` would fall back to the AVD, so only the
+    // configured `genymotion` backend fails this way.
+    const configLab = await connectLab({
+      projectDir: configDirs.projectDir,
+      env: { PICKFORGE_HOME: configDirs.home, PATH: configDirs.binDir },
+    });
+    try {
+      const result = await configLab.client.callTool({ name: "android_start", arguments: {} });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(parseToolJson(result))).toMatch(
+        /Genymotion backend requested but gmtool not found/,
+      );
+    } finally {
+      await configLab.close();
+      removeLabDirs(configDirs);
+    }
+  });
+});
+
 describe("android_start (fake sdk)", () => {
   // android_start without a port probes from the 5556 floor, like the CLI
   // lifecycle tests, so share their host-wide lock (#308).

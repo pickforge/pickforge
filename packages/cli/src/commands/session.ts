@@ -2,6 +2,7 @@ import {
   createAndroidSession,
   destroyAndroidSession,
   getAndroidSessionStatus,
+  parseAndroidBackend,
   teardownAndroidSession,
 } from "@pickforge/lab-android";
 import {
@@ -54,6 +55,7 @@ export interface SessionCreateOptions extends BaseCliOptions {
   vncControl?: boolean;
   inheritHome?: boolean;
   avdName?: string;
+  backend?: string;
   coldBoot?: boolean;
   readOnly?: boolean;
   viewer?: boolean;
@@ -108,6 +110,8 @@ function createRuntime(opts: SessionCreateOptions): LocalSessionCreateRuntime {
           projectDir,
           ...titled,
           ...(avdName === undefined ? {} : { avdName }),
+          ...(opts.backend === undefined ? {} : { backend: parseAndroidBackend(opts.backend, "--backend") }),
+          configBackend: config.android?.backend,
           ...(opts.coldBoot === true ? { coldBoot: true } : {}),
           ...(opts.readOnly === true ? { readOnly: true } : {}),
         });

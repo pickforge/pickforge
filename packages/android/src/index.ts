@@ -168,7 +168,50 @@ export {
 } from "./guest-readiness.js";
 
 export {
+  ANDROID_BACKEND_META_KEY,
+  ANDROID_BACKEND_SELECTIONS,
+  ANDROID_BACKENDS,
+  parseAndroidBackend,
+  selectAndroidBackend,
+  type AndroidBackendChoice,
+  type AndroidBackendName,
+  type AndroidBackendSelection,
+  type SelectAndroidBackendOptions,
+} from "./backend.js";
+
+export {
+  assertGenymotionDeviceName,
+  detectGenymotion,
+  findGenymotionPlayer,
+  findGenymotionPlayerPid,
+  genymotionPlayerMatches,
+  genymotionReservationPath,
+  GenymotionError,
+  GenymotionStartError,
+  listGenymotionDevices,
+  parseGmtoolList,
+  reserveGenymotionDevice,
+  resolveGmtool,
+  startGenymotionDevice,
+  stopGenymotionDevice,
+  usableGenymotionDevices,
+  type GenymotionDevice,
+  type GenymotionDeviceState,
+  type GenymotionHandle,
+  type GenymotionPartialOwnership,
+  type GenymotionPlayerMatcher,
+  type GenymotionPlayerProcess,
+  type GenymotionReservation,
+  type GenymotionStatus,
+  type GenymotionToolOptions,
+  type StartGenymotionOptions,
+  type StopGenymotionOptions,
+} from "./genymotion.js";
+
+export {
   ANDROID_START_FAILURE_META_KEY,
+  GENYMOTION_UUID_META_KEY,
+  androidSessionBackend,
   androidSessionLogDir,
   createAndroidSession,
   destroyAndroidSession,

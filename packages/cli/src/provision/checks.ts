@@ -221,6 +221,35 @@ function avdCheck(s: DetectionSnapshot): DoctorCheck {
   };
 }
 
+const GENYMOTION_TITLE = "Genymotion (optional lightweight backend)";
+
+function genymotionCheck(s: DetectionSnapshot): DoctorCheck {
+  const status = s.android.genymotion;
+  const base = { id: "genymotion", title: GENYMOTION_TITLE };
+  if (status.gmtool === null) {
+    return {
+      ...base, status: "ok", detail: "not installed; Android sessions use the AVD emulator",
+      hint: "optional: install Genymotion Desktop and put gmtool on PATH, or set BRONTES_GMTOOL_BIN",
+    };
+  }
+  if (!status.healthy) {
+    return {
+      ...base, status: "warn", detail: `gmtool at ${status.gmtool} failed: ${status.error ?? "unknown error"}`,
+      hint: "check Genymotion Desktop, its license and the hypervisor, then run: gmtool admin list",
+    };
+  }
+  if (status.usableDevices.length === 0) {
+    return {
+      ...base, status: "warn", detail: `gmtool at ${status.gmtool}; no stopped device to start`,
+      hint: "create a device in Genymotion Desktop; until then sessions use the AVD emulator",
+    };
+  }
+  return {
+    ...base, status: "ok",
+    detail: `gmtool at ${status.gmtool}; devices: ${status.usableDevices.join(", ")}`,
+  };
+}
+
 function labUserCheck(s: DetectionSnapshot): DoctorCheck {
   if (s.labUser.exists) {
     return {
@@ -246,6 +275,7 @@ export function evaluateChecks(s: DetectionSnapshot): DoctorCheck[] {
     systemImageCheck(s),
     kvmCheck(s),
     avdCheck(s),
+    genymotionCheck(s),
     labUserCheck(s),
   ];
 }

@@ -157,6 +157,10 @@ function registerSessionCommands(program: Command): void {
           "expose writable VNC for explicit manual secret entry (not coordinated)",
         )
         .option("--avd-name <name>", "Android AVD name")
+        .addOption(
+          new Option("--backend <backend>", "Android backend; auto prefers a ready Genymotion device")
+            .choices(["auto", "genymotion", "avd"]),
+        )
         .option("--cold-boot", "skip the AVD's saved state (emulator -no-snapshot-load)")
         .option(
           "--read-only",
@@ -475,6 +479,10 @@ function registerAndroidSessionCommands(android: Command): void {
         .command("start")
         .description("Start an Android emulator session (alias for session create)")
         .option("--avd-name <name>", "Android AVD name")
+        .addOption(
+          new Option("--backend <backend>", "Android backend; auto prefers a ready Genymotion device")
+            .choices(["auto", "genymotion", "avd"]),
+        )
         .option("--cold-boot", "skip the AVD's saved state (emulator -no-snapshot-load)")
         .option(
           "--read-only",

@@ -11,7 +11,7 @@ import {
   writeFileAtomic,
   type EnvLike,
 } from "./paths.js";
-import { isPidAlive, processIdentityMatches } from "./proc.js";
+import { identityIsAlive, isPidAlive, processIdentityMatches } from "./proc.js";
 import type { ContainmentScope } from "./containment.js";
 
 export type SessionType = "desktop" | "android" | "desktop+android" | "browser";
@@ -54,6 +54,8 @@ export interface AndroidSessionInfo {
   avdName: string;
   serial?: string;
   emulatorPid?: number;
+  /** The `/proc/<pid>/stat` start time of `emulatorPid`, to detect PID reuse. */
+  emulatorStartTimeTicks?: number;
   consolePort?: number;
   /** Whether the emulator restored a snapshot (`warm`) or booted fresh (`cold`). */
   bootMode?: "warm" | "cold" | "unknown";
@@ -281,6 +283,13 @@ export function isDisplaySocketAlive(display: string): boolean {
 }
 
 
+function isAndroidProcessAlive(android: AndroidSessionInfo | undefined): boolean {
+  return (
+    android?.emulatorPid !== undefined &&
+    identityIsAlive(android.emulatorPid, android.emulatorStartTimeTicks)
+  );
+}
+
 // oxlint-disable-next-line complexity -- Legacy gate debt: pickforge/pickforge#60
 export function isSessionProcessAlive(record: SessionRecord): boolean {
   if (record.type === "desktop") {
@@ -294,10 +303,7 @@ export function isSessionProcessAlive(record: SessionRecord): boolean {
         });
   }
   if (record.type === "android") {
-    return (
-      record.android?.emulatorPid !== undefined &&
-      isPidAlive(record.android.emulatorPid)
-    );
+    return isAndroidProcessAlive(record.android);
   }
   if (record.type === "browser") {
     const browser = record.browser;
@@ -335,9 +341,7 @@ export function isSessionProcessAlive(record: SessionRecord): boolean {
           });
   const alive = [
     desktopAlive,
-    record.android?.emulatorPid === undefined
-      ? false
-      : isPidAlive(record.android.emulatorPid),
+    isAndroidProcessAlive(record.android),
   ];
   return alive.some(Boolean);
 }

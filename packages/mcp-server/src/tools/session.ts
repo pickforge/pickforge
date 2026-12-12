@@ -127,6 +127,7 @@ function createRuntime(
           signal: lifecycle.signal,
           ...titled,
           ...(avdName === undefined ? {} : { avdName }),
+          configBackend: config.android?.backend,
           ...(args.coldBoot === true ? { coldBoot: true } : {}),
           ...(args.readOnly === true ? { readOnly: true } : {}),
         });
