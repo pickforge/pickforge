@@ -731,3 +731,55 @@ fn refuses_symlink_hardlink_and_nonregular_artifacts() {
         .is_err());
     }
 }
+
+#[test]
+fn records_unknown_check_status_for_heuristic_accessibility_checks() {
+    let (_temp, project, env, _state) = fixture();
+    let mut input: serde_json::Value = serde_json::from_slice(&envelope(&[], &[])).unwrap();
+    input["checks"] = serde_json::json!([
+        {
+            "name": "heuristic:android-small-touch-target",
+            "status": "failed",
+            "summary": "Heuristic flagged 1 of 4 clickable node(s) smaller than 48dp at 420dpi."
+        },
+        {
+            "name": "heuristic:android-unlabeled-clickable",
+            "status": "passed",
+            "summary": "Heuristic checked 4 clickable node(s): all had labels (not a replacement for ATF)."
+        },
+        {
+            "name": "heuristic:android-clipping",
+            "status": "unknown",
+            "summary": "Unknown from a uiautomator dump."
+        },
+        {
+            "name": "heuristic:android-overlap",
+            "status": "unknown",
+            "summary": "Unknown from a uiautomator dump."
+        },
+        {
+            "name": "heuristic:android-contrast",
+            "status": "unknown",
+            "summary": "Unknown from a uiautomator dump."
+        }
+    ]);
+    let result = record_at(
+        &project,
+        &env,
+        &serde_json::to_vec(&input).unwrap(),
+        UNIX_EPOCH + Duration::from_secs(1_704_067_200),
+    )
+    .unwrap();
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&result.evidence_path).unwrap()).unwrap();
+    let checks = doc["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 5);
+    assert_eq!(checks[2]["name"], "heuristic:android-clipping");
+    assert_eq!(checks[2]["status"], "unknown");
+    assert_eq!(checks[3]["status"], "unknown");
+    assert_eq!(checks[4]["status"], "unknown");
+    let report = std::fs::read_to_string(&result.report_path).unwrap();
+    assert!(report.contains("**heuristic:android-clipping** (Unknown)"));
+    assert!(report.contains("**heuristic:android-overlap** (Unknown)"));
+    assert!(report.contains("**heuristic:android-contrast** (Unknown)"));
+}

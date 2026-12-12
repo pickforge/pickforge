@@ -371,12 +371,51 @@ describe("android tools (fake adb)", () => {
         'TextView "token=[REDACTED]" pkg=a.b [0,70][100,90]',
     });
     expect(JSON.stringify(result)).not.toContain(PLANTED_TOKEN);
+    expect(report.accessibility).toMatchObject({
+      heuristic: true,
+      density: 420,
+      clickableNodes: 1,
+      counts: { smallTouchTarget: 1, unlabeledClickable: 0, unmeasuredBounds: 0 },
+      unknown: { clipping: "unknown", overlap: "unknown", contrast: "unknown" },
+    });
     expect(adbLogLines(adbLog)).toEqual([
       `-s ${FAKE_SERIAL} shell uiautomator dump /sdcard/pickforge-lab-ui.xml`,
       `-s ${FAKE_SERIAL} exec-out cat /sdcard/pickforge-lab-ui.xml`,
       `-s ${FAKE_SERIAL} shell rm -f /sdcard/pickforge-lab-ui.xml`,
       `-s ${FAKE_SERIAL} shell wm density`,
     ]);
+
+    const withoutA11y = parseToolJson(
+      await lab.client.callTool({
+        name: "android_get_ui_tree",
+        arguments: { accessibility: false },
+      }),
+    );
+    expect(withoutA11y.ok).toBe(true);
+    expect(withoutA11y.accessibility).toBeUndefined();
+  });
+
+  it("reports unknown touch-target status when screen density is unavailable", async () => {
+    const result = await lab.client.callTool({
+      name: "android_get_ui_tree",
+      arguments: {},
+    });
+    const report = parseToolJson(result);
+    expect(report.ok).toBe(true);
+    expect(report.density).toBeNull();
+    expect(report.accessibility).toMatchObject({
+      heuristic: true,
+      density: null,
+      unknown: { clipping: "unknown", overlap: "unknown", contrast: "unknown" },
+    });
+    const checks = report.accessibility.checks as Array<{
+      name: string;
+      status: string;
+    }>;
+    expect(
+      checks.find((c) => c.name === "heuristic:android-small-touch-target")?.status,
+    ).toBe("unknown");
+    expect(JSON.stringify(report.accessibility)).not.toContain(PLANTED_TOKEN);
   });
 
   it("returns raw ui tree xml on request, redacted and size limited", async () => {

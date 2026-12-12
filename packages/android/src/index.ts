@@ -152,6 +152,26 @@ export {
 } from "./ui-tree.js";
 
 export {
+  analyzeUiHierarchyAccessibility,
+  analyzeUiTreeAccessibility,
+  ANDROID_A11Y_HEURISTIC_CHECKS,
+  DEFAULT_MAX_A11Y_FINDINGS,
+  MIN_TOUCH_TARGET_DP,
+  parseUiBounds,
+  pxToDp,
+  toAndroidAccessibilityEvidenceChecks,
+  type AnalyzeAccessibilityOptions,
+  type AndroidAccessibilityCheckStatus,
+  type AndroidAccessibilityCounts,
+  type AndroidAccessibilityEvidenceCheck,
+  type AndroidAccessibilityFinding,
+  type AndroidAccessibilityFindingKind,
+  type AndroidAccessibilityReport,
+  type AndroidAccessibilityUnknownCategory,
+  type UiBounds,
+} from "./a11y-heuristics.js";
+
+export {
   DEFAULT_LMK_QUIET_S,
   DEFAULT_READY_POLL_MS,
   GUEST_ABORTED,

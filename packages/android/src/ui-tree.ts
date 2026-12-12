@@ -8,6 +8,23 @@
  * Bounds stay in device pixels, so they can go straight to `input tap`.
  */
 
+import {
+  analyzeUiHierarchyAccessibility,
+  type AndroidAccessibilityReport,
+} from "./a11y-heuristics.js";
+import {
+  effectiveClass,
+  flag,
+  isEditable,
+  keepUiNode,
+  parseUiHierarchy,
+  shortId,
+  type UiHierarchy,
+  type UiNode,
+} from "./ui-tree-parse.js";
+
+export type { UiHierarchy, UiNode } from "./ui-tree-parse.js";
+
 export const DEFAULT_COMPACT_MAX_CHARS = 20_000;
 export const DEFAULT_RAW_MAX_CHARS = 200_000;
 export const MIN_UI_TREE_MAX_CHARS = 1_000;
@@ -15,140 +32,12 @@ export const MAX_UI_TREE_MAX_CHARS = 1_000_000;
 /** Longer text and labels are cut, so one paragraph cannot fill the budget. */
 export const MAX_NODE_TEXT_CHARS = 200;
 
-export interface UiNode {
-  attrs: Record<string, string>;
-  children: UiNode[];
-}
-
-export interface UiHierarchy {
-  rotation?: number;
-  roots: UiNode[];
-  nodeCount: number;
-}
-
-const TAG_RE = /<(\/?)(hierarchy|node)\b((?:[^>"']|"[^"]*"|'[^']*')*?)(\/?)>/g;
-const ATTR_RE = /([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-
-function decodeEntities(value: string): string {
-  return value.replace(
-    /&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g,
-    (match, entity: string) => {
-      switch (entity) {
-        case "amp":
-          return "&";
-        case "lt":
-          return "<";
-        case "gt":
-          return ">";
-        case "quot":
-          return '"';
-        case "apos":
-          return "'";
-        default: {
-          const code = entity.startsWith("#x")
-            ? Number.parseInt(entity.slice(2), 16)
-            : Number.parseInt(entity.slice(1), 10);
-          return Number.isFinite(code) && code <= 0x10ffff
-            ? String.fromCodePoint(code)
-            : match;
-        }
-      }
-    },
-  );
-}
-
-function parseAttrs(source: string): Record<string, string> {
-  const attrs: Record<string, string> = {};
-  for (const match of source.matchAll(ATTR_RE)) {
-    attrs[match[1]] = decodeEntities(match[2] ?? match[3] ?? "");
-  }
-  return attrs;
-}
-
-/** Parse the flat XML that `uiautomator dump` writes. */
-function hierarchyRotation(attrSource: string): number | undefined {
-  const value = Number.parseInt(parseAttrs(attrSource).rotation ?? "", 10);
-  return Number.isInteger(value) ? value : undefined;
-}
-
-function parseUiHierarchy(xml: string): UiHierarchy {
-  const roots: UiNode[] = [];
-  const stack: UiNode[] = [];
-  let rotation: number | undefined;
-  let nodeCount = 0;
-  for (const match of xml.matchAll(TAG_RE)) {
-    const [, closing, tag, attrSource, selfClosing] = match;
-    if (tag === "hierarchy") {
-      if (closing === "") rotation = hierarchyRotation(attrSource);
-      continue;
-    }
-    if (closing === "/") {
-      stack.pop();
-      continue;
-    }
-    const node: UiNode = { attrs: parseAttrs(attrSource), children: [] };
-    nodeCount += 1;
-    (stack.at(-1)?.children ?? roots).push(node);
-    if (selfClosing === "") stack.push(node);
-  }
-  return { rotation, roots, nodeCount };
-}
-
-function flag(node: UiNode, name: string): boolean {
-  return node.attrs[name] === "true";
-}
-
-const CONTENT_ATTRS = ["text", "content-desc", "resource-id"];
-const ACTION_FLAGS = ["clickable", "long-clickable", "scrollable", "checkable"];
-const GENERIC_CONTAINER_CLASSES = new Set(["View", "ViewGroup"]);
-const FOLDABLE_ROLE_CLASSES = new Set([
-  "Button",
-  "ImageButton",
-  "CheckBox",
-  "RadioButton",
-  "Switch",
-  "ToggleButton",
-  "Spinner",
-  "SeekBar",
-  "ImageView",
-]);
-
-function hasContent(node: UiNode): boolean {
-  return CONTENT_ATTRS.some((name) => (node.attrs[name] ?? "") !== "");
-}
-
-function isEditable(node: UiNode): boolean {
-  return (node.attrs.class ?? "").endsWith("EditText");
-}
-
-function isActionable(node: UiNode): boolean {
-  return ACTION_FLAGS.some((name) => flag(node, name)) || isEditable(node);
-}
-
-function keep(node: UiNode): boolean {
-  return hasContent(node) || isActionable(node);
-}
-
 function quote(value: string): string {
   const cut =
     value.length > MAX_NODE_TEXT_CHARS
       ? `${value.slice(0, MAX_NODE_TEXT_CHARS)}…`
       : value;
   return JSON.stringify(cut);
-}
-
-function shortClass(className: string | undefined): string {
-  if (className === undefined || className === "") {
-    return "node";
-  }
-  return className.slice(className.lastIndexOf(".") + 1) || className;
-}
-
-function shortId(id: string, packageName: string | undefined): string {
-  const prefix = `${packageName ?? ""}:id/`;
-  return packageName !== undefined && id.startsWith(prefix)
-    ? id.slice(prefix.length)
-    : id;
 }
 
 function labelParts(
@@ -184,41 +73,6 @@ function stateParts(node: UiNode): string[] {
   return parts;
 }
 
-function isFoldableRoleChild(parent: UiNode, child: UiNode): boolean {
-  if (keep(child) || child.children.length > 0 || (child.attrs.hint ?? "") !== "") {
-    return false;
-  }
-  const role = shortClass(child.attrs.class);
-  if (!FOLDABLE_ROLE_CLASSES.has(role)) return false;
-  const parentBounds = parent.attrs.bounds;
-  const childBounds = child.attrs.bounds;
-  if (parentBounds !== undefined && childBounds !== undefined && parentBounds !== childBounds) {
-    return false;
-  }
-  return true;
-}
-
-/**
- * In Jetpack Compose, a clickable container (`android.view.View`) can hold an
- * unlabeled, non-clickable leaf child carrying the semantic role (such as
- * `android.widget.Button`) with the same bounds (#387). Fold an unambiguous
- * role child onto the container so the role is preserved in the compact tree.
- */
-function effectiveClass(node: UiNode): string {
-  const own = shortClass(node.attrs.class);
-  if (!GENERIC_CONTAINER_CLASSES.has(own) || !flag(node, "clickable")) {
-    return own;
-  }
-  let folded: string | undefined;
-  for (const child of node.children) {
-    if (!isFoldableRoleChild(node, child)) continue;
-    const role = shortClass(child.attrs.class);
-    if (folded !== undefined && folded !== role) return own;
-    folded = role;
-  }
-  return folded ?? own;
-}
-
 function formatNode(
   node: UiNode,
   depth: number,
@@ -248,7 +102,7 @@ function collectLines(hierarchy: UiHierarchy): CompactLine[] {
     depth: number,
     parentPackage: string | undefined,
   ): void => {
-    const kept = keep(node);
+    const kept = keepUiNode(node);
     if (kept) {
       lines.push({ depth, node, parentPackage });
     }
@@ -268,6 +122,12 @@ export interface CompactUiTreeOptions {
   maxChars?: number;
   /** Applied to each label value before quoting, then to each line. */
   redact?: (value: string) => string;
+  /** Screen density in dpi for heuristic 48dp touch-target checks (#358). */
+  density?: number | null;
+  /** When true, attach heuristic accessibility findings and #352 checks (#358). */
+  accessibility?: boolean;
+  /** Maximum individual heuristic findings kept when `accessibility` is true. */
+  maxAccessibilityFindings?: number;
 }
 
 export interface CompactUiTree {
@@ -281,6 +141,7 @@ export interface CompactUiTree {
   truncated: boolean;
   empty: boolean;
   rotation?: number;
+  accessibility?: AndroidAccessibilityReport;
 }
 
 export function assertUiTreeMaxChars(maxChars: number): void {
@@ -312,10 +173,19 @@ export function compactUiTree(
   const redact = opts.redact ?? ((line: string) => line);
   const hierarchy = parseUiHierarchy(xml);
   const lines = collectLines(hierarchy);
+  const accessibility =
+    opts.accessibility === true
+      ? analyzeUiHierarchyAccessibility(hierarchy, {
+          density: opts.density,
+          redact,
+          maxFindings: opts.maxAccessibilityFindings,
+        })
+      : undefined;
   const base = {
     keptNodes: lines.length,
     totalNodes: hierarchy.nodeCount,
     ...(hierarchy.rotation === undefined ? {} : { rotation: hierarchy.rotation }),
+    ...(accessibility === undefined ? {} : { accessibility }),
   };
   if (lines.length === 0) {
     const tree =

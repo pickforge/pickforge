@@ -1,0 +1,476 @@
+/**
+ * Heuristic accessibility checks over a `uiautomator dump` hierarchy (#358).
+ *
+ * These checks are intentionally labeled heuristic and never reuse Google's
+ * Android Accessibility Test Framework (ATF) check names. Clipping, overlap,
+ * and contrast cannot be measured reliably from a UI-tree dump and are always
+ * reported as `unknown`.
+ */
+
+import {
+  effectiveClass,
+  flag,
+  parseUiHierarchy,
+  shortId,
+  type UiHierarchy,
+  type UiNode,
+} from "./ui-tree-parse.js";
+
+export const MIN_TOUCH_TARGET_DP = 48;
+export const DEFAULT_MAX_A11Y_FINDINGS = 50;
+const MAX_EVIDENCE_SUMMARY_CHARS = 1000;
+const MAX_EVIDENCE_STEP_CHARS = 120;
+const MAX_NODE_DESCRIPTOR_LABEL_CHARS = 80;
+
+/** Heuristic check names for #352 evidence records (distinct from ATF check names). */
+export const ANDROID_A11Y_HEURISTIC_CHECKS = {
+  smallTouchTarget: "heuristic:android-small-touch-target",
+  unlabeledClickable: "heuristic:android-unlabeled-clickable",
+  clipping: "heuristic:android-clipping",
+  overlap: "heuristic:android-overlap",
+  contrast: "heuristic:android-contrast",
+} as const;
+
+export type AndroidAccessibilityFindingKind =
+  | "small-touch-target"
+  | "unlabeled-clickable";
+
+export type AndroidAccessibilityCheckStatus = "passed" | "failed" | "unknown";
+
+export type AndroidAccessibilityUnknownCategory =
+  | "clipping"
+  | "overlap"
+  | "contrast";
+
+export interface UiBounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  widthPx: number;
+  heightPx: number;
+}
+
+export interface AndroidAccessibilityFinding {
+  heuristic: true;
+  check:
+    | typeof ANDROID_A11Y_HEURISTIC_CHECKS.smallTouchTarget
+    | typeof ANDROID_A11Y_HEURISTIC_CHECKS.unlabeledClickable;
+  kind: AndroidAccessibilityFindingKind;
+  node: string;
+  bounds?: string;
+  widthPx?: number;
+  heightPx?: number;
+  widthDp?: number;
+  heightDp?: number;
+  minDp?: number;
+  message: string;
+}
+
+export interface AndroidAccessibilityEvidenceCheck {
+  name: string;
+  status: AndroidAccessibilityCheckStatus;
+  summary: string;
+  step?: string;
+}
+
+export interface AndroidAccessibilityCounts {
+  smallTouchTarget: number;
+  unlabeledClickable: number;
+  unmeasuredBounds: number;
+}
+
+export interface AndroidAccessibilityReport {
+  heuristic: true;
+  density: number | null;
+  clickableNodes: number;
+  findings: AndroidAccessibilityFinding[];
+  totalFindings: number;
+  truncatedFindings: boolean;
+  counts: AndroidAccessibilityCounts;
+  unknown: Record<AndroidAccessibilityUnknownCategory, "unknown">;
+  checks: AndroidAccessibilityEvidenceCheck[];
+}
+
+export interface AnalyzeAccessibilityOptions {
+  /** Screen density in dpi (from `wm density`). When absent, target size reports `unknown`. */
+  density?: number | null;
+  /** Applied to node text/label values before formatting into findings and summaries. */
+  redact?: (value: string) => string;
+  /** Maximum individual findings kept in `findings` (counts and checks always reflect all). */
+  maxFindings?: number;
+}
+
+const BOUNDS_RE = /^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$/;
+const CONTROL_OR_BIDI_RE =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+function sanitizeSingleLine(value: string, maxChars: number): string {
+  const cleaned = value.replace(CONTROL_OR_BIDI_RE, " ").replace(/\s+/g, " ").trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+/** Parse a uiautomator bounds string `[left,top][right,bottom]` into pixel dimensions. */
+export function parseUiBounds(raw: string | undefined): UiBounds | null {
+  if (raw === undefined) return null;
+  const match = BOUNDS_RE.exec(raw.trim());
+  if (match === null) return null;
+  const left = Number.parseInt(match[1]!, 10);
+  const top = Number.parseInt(match[2]!, 10);
+  const right = Number.parseInt(match[3]!, 10);
+  const bottom = Number.parseInt(match[4]!, 10);
+  if (![left, top, right, bottom].every(Number.isSafeInteger)) return null;
+  const widthPx = right - left;
+  const heightPx = bottom - top;
+  if (!Number.isSafeInteger(widthPx) || !Number.isSafeInteger(heightPx)) return null;
+  if (widthPx < 0 || heightPx < 0) return null;
+  return { left, top, right, bottom, widthPx, heightPx };
+}
+
+function validDensity(density: number | null | undefined): number | null {
+  if (typeof density !== "number" || !Number.isFinite(density) || density <= 0) {
+    return null;
+  }
+  return density;
+}
+
+/** Convert pixels to display-independent pixels (`dp = px * 160 / density`), rounded to 0.1dp. */
+export function pxToDp(px: number, density: number): number {
+  return Math.round((px * 1600) / density) / 10;
+}
+
+function isSmallerThanMinDp(px: number, density: number): boolean {
+  if (Number.isSafeInteger(px) && Number.isSafeInteger(density)) {
+    return BigInt(px) * 160n < BigInt(MIN_TOUCH_TARGET_DP) * BigInt(density);
+  }
+  return px * 160 < MIN_TOUCH_TARGET_DP * density;
+}
+
+function hasOwnLabel(node: UiNode): boolean {
+  return firstOwnLabel(node) !== undefined;
+}
+
+/**
+ * Walk non-clickable descendants of a clickable node to find an inherited label.
+ * Nested clickable descendants are separate interactive controls and do not
+ * lend their labels to an outer clickable container.
+ */
+function hasInheritedLabel(root: UiNode): boolean {
+  const stack: UiNode[] = [...root.children];
+  while (stack.length > 0) {
+    const child = stack.pop()!;
+    if (flag(child, "clickable")) continue;
+    if (hasOwnLabel(child)) return true;
+    for (const grandchild of child.children) {
+      stack.push(grandchild);
+    }
+  }
+  return false;
+}
+
+function hasAccessibleLabel(node: UiNode): boolean {
+  return hasOwnLabel(node) || hasInheritedLabel(node);
+}
+
+function firstOwnLabel(node: UiNode): string | undefined {
+  for (const attr of ["text", "content-desc", "hint"] as const) {
+    const value = (node.attrs[attr] ?? "").trim();
+    if (value !== "") return value;
+  }
+  return undefined;
+}
+
+function describeNode(node: UiNode, redact: (value: string) => string): string {
+  const parts: string[] = [effectiveClass(node)];
+  const label = firstOwnLabel(node);
+  if (label !== undefined) {
+    const safeLabel = sanitizeSingleLine(redact(label), MAX_NODE_DESCRIPTOR_LABEL_CHARS);
+    parts.push(JSON.stringify(safeLabel));
+  }
+  const id = node.attrs["resource-id"] ?? "";
+  if (id !== "") {
+    parts.push(`id=${sanitizeSingleLine(redact(shortId(id, node.attrs.package)), 64)}`);
+  }
+  if (node.attrs.bounds !== undefined) {
+    parts.push(sanitizeSingleLine(node.attrs.bounds, 48));
+  }
+  if (node.attrs.enabled === "false") {
+    parts.push("disabled");
+  }
+  return sanitizeSingleLine(redact(parts.join(" ")), 200);
+}
+
+function collectClickableNodes(hierarchy: UiHierarchy): UiNode[] {
+  const clickables: UiNode[] = [];
+  const stack: UiNode[] = [...hierarchy.roots].reverse();
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (flag(node, "clickable")) {
+      clickables.push(node);
+    }
+    for (let i = node.children.length - 1; i >= 0; i -= 1) {
+      stack.push(node.children[i]!);
+    }
+  }
+  return clickables;
+}
+
+function buildTouchTargetCheck(
+  nodeCount: number,
+  clickableNodes: number,
+  density: number | null,
+  counts: AndroidAccessibilityCounts,
+): AndroidAccessibilityEvidenceCheck {
+  const name = ANDROID_A11Y_HEURISTIC_CHECKS.smallTouchTarget;
+  if (nodeCount === 0) {
+    return {
+      name,
+      status: "unknown",
+      summary: "Heuristic not run: UI dump contains no nodes.",
+    };
+  }
+  if (density === null) {
+    return {
+      name,
+      status: "unknown",
+      summary:
+        `Heuristic unknown: screen density unavailable to convert bounds to dp ` +
+        `for ${clickableNodes} clickable node(s).`,
+    };
+  }
+  if (counts.smallTouchTarget > 0) {
+    const unmeasured =
+      counts.unmeasuredBounds > 0
+        ? ` (${counts.unmeasuredBounds} clickable node(s) had unparseable bounds)`
+        : "";
+    return {
+      name,
+      status: "failed",
+      summary: sanitizeSingleLine(
+        `Heuristic flagged ${counts.smallTouchTarget} of ${clickableNodes} clickable ` +
+          `node(s) smaller than ${MIN_TOUCH_TARGET_DP}dp at ${density}dpi${unmeasured}.`,
+        MAX_EVIDENCE_SUMMARY_CHARS,
+      ),
+    };
+  }
+  if (counts.unmeasuredBounds > 0) {
+    return {
+      name,
+      status: "unknown",
+      summary:
+        `Heuristic unknown: ${counts.unmeasuredBounds} of ${clickableNodes} clickable ` +
+        `node(s) had missing or invalid bounds; remaining targets met ${MIN_TOUCH_TARGET_DP}dp at ${density}dpi.`,
+    };
+  }
+  return {
+    name,
+    status: "passed",
+    summary:
+      `Heuristic checked ${clickableNodes} clickable node(s) at ${density}dpi: ` +
+      `none smaller than ${MIN_TOUCH_TARGET_DP}dp (not a replacement for ATF).`,
+  };
+}
+
+function buildUnlabeledCheck(
+  nodeCount: number,
+  clickableNodes: number,
+  unlabeledCount: number,
+): AndroidAccessibilityEvidenceCheck {
+  const name = ANDROID_A11Y_HEURISTIC_CHECKS.unlabeledClickable;
+  if (nodeCount === 0) {
+    return {
+      name,
+      status: "unknown",
+      summary: "Heuristic not run: UI dump contains no nodes.",
+    };
+  }
+  if (unlabeledCount > 0) {
+    return {
+      name,
+      status: "failed",
+      summary:
+        `Heuristic flagged ${unlabeledCount} of ${clickableNodes} clickable node(s) ` +
+        "with no text, content-desc, or hint on the node or non-clickable descendants.",
+    };
+  }
+  return {
+    name,
+    status: "passed",
+    summary:
+      `Heuristic checked ${clickableNodes} clickable node(s): all had text, ` +
+      "content-desc, or hint on the node or a non-clickable descendant (not a replacement for ATF).",
+  };
+}
+
+function unknownCategoryChecks(): AndroidAccessibilityEvidenceCheck[] {
+  return [
+    {
+      name: ANDROID_A11Y_HEURISTIC_CHECKS.clipping,
+      status: "unknown",
+      summary:
+        "Unknown from a uiautomator dump: text or view clipping requires visual review or Android Accessibility Test Framework.",
+    },
+    {
+      name: ANDROID_A11Y_HEURISTIC_CHECKS.overlap,
+      status: "unknown",
+      summary:
+        "Unknown from a uiautomator dump: visual overlap or occlusion requires visual review or Android Accessibility Test Framework.",
+    },
+    {
+      name: ANDROID_A11Y_HEURISTIC_CHECKS.contrast,
+      status: "unknown",
+      summary:
+        "Unknown from a uiautomator dump: color contrast cannot be measured without rendered pixels; use Android Accessibility Test Framework.",
+    },
+  ];
+}
+
+function maybeSmallTargetFinding(
+  node: UiNode,
+  density: number,
+  redact: (value: string) => string,
+  counts: AndroidAccessibilityCounts,
+): AndroidAccessibilityFinding | undefined {
+  const bounds = parseUiBounds(node.attrs.bounds);
+  if (bounds === null) {
+    counts.unmeasuredBounds += 1;
+    return undefined;
+  }
+  const smallWidth = isSmallerThanMinDp(bounds.widthPx, density);
+  const smallHeight = isSmallerThanMinDp(bounds.heightPx, density);
+  if (!smallWidth && !smallHeight) return undefined;
+  counts.smallTouchTarget += 1;
+  const widthDp = pxToDp(bounds.widthPx, density);
+  const heightDp = pxToDp(bounds.heightPx, density);
+  const descriptor = describeNode(node, redact);
+  return {
+    heuristic: true,
+    check: ANDROID_A11Y_HEURISTIC_CHECKS.smallTouchTarget,
+    kind: "small-touch-target",
+    node: descriptor,
+    bounds: node.attrs.bounds,
+    widthPx: bounds.widthPx,
+    heightPx: bounds.heightPx,
+    widthDp,
+    heightDp,
+    minDp: MIN_TOUCH_TARGET_DP,
+    message:
+      `Heuristic: clickable ${descriptor} is ${widthDp}x${heightDp}dp ` +
+      `(${bounds.widthPx}x${bounds.heightPx}px at ${density}dpi), smaller than ${MIN_TOUCH_TARGET_DP}dp.`,
+  };
+}
+
+function maybeUnlabeledFinding(
+  node: UiNode,
+  redact: (value: string) => string,
+  counts: AndroidAccessibilityCounts,
+): AndroidAccessibilityFinding | undefined {
+  if (hasAccessibleLabel(node)) return undefined;
+  counts.unlabeledClickable += 1;
+  const descriptor = describeNode(node, redact);
+  return {
+    heuristic: true,
+    check: ANDROID_A11Y_HEURISTIC_CHECKS.unlabeledClickable,
+    kind: "unlabeled-clickable",
+    node: descriptor,
+    ...(node.attrs.bounds === undefined ? {} : { bounds: node.attrs.bounds }),
+    message:
+      `Heuristic: clickable ${descriptor} has no text, content-desc, or hint ` +
+      "on itself or its non-clickable descendants.",
+  };
+}
+
+/** Run the two UI-tree accessibility heuristics on a parsed Android hierarchy. */
+export function analyzeUiHierarchyAccessibility(
+  hierarchy: UiHierarchy,
+  opts: AnalyzeAccessibilityOptions = {},
+): AndroidAccessibilityReport {
+  const density = validDensity(opts.density);
+  const redact = opts.redact ?? ((value: string) => value);
+  const maxFindings =
+    opts.maxFindings === undefined
+      ? DEFAULT_MAX_A11Y_FINDINGS
+      : Math.max(0, Math.floor(opts.maxFindings));
+  const clickables = collectClickableNodes(hierarchy);
+  const counts: AndroidAccessibilityCounts = {
+    smallTouchTarget: 0,
+    unlabeledClickable: 0,
+    unmeasuredBounds: 0,
+  };
+  const findings: AndroidAccessibilityFinding[] = [];
+  let totalFindings = 0;
+
+  const pushFinding = (finding: AndroidAccessibilityFinding | undefined): void => {
+    if (finding === undefined) return;
+    totalFindings += 1;
+    if (findings.length < maxFindings) {
+      findings.push(finding);
+    }
+  };
+
+  for (const node of clickables) {
+    if (density !== null) {
+      pushFinding(maybeSmallTargetFinding(node, density, redact, counts));
+    }
+    pushFinding(maybeUnlabeledFinding(node, redact, counts));
+  }
+
+  const checks: AndroidAccessibilityEvidenceCheck[] = [
+    buildTouchTargetCheck(hierarchy.nodeCount, clickables.length, density, counts),
+    buildUnlabeledCheck(hierarchy.nodeCount, clickables.length, counts.unlabeledClickable),
+    ...unknownCategoryChecks(),
+  ];
+
+  return {
+    heuristic: true,
+    density,
+    clickableNodes: clickables.length,
+    findings,
+    totalFindings,
+    truncatedFindings: totalFindings > findings.length,
+    counts,
+    unknown: {
+      clipping: "unknown",
+      overlap: "unknown",
+      contrast: "unknown",
+    },
+    checks,
+  };
+}
+
+/** Run the two UI-tree accessibility heuristics directly on raw `uiautomator dump` XML. */
+export function analyzeUiTreeAccessibility(
+  xml: string,
+  opts: AnalyzeAccessibilityOptions = {},
+): AndroidAccessibilityReport {
+  return analyzeUiHierarchyAccessibility(parseUiHierarchy(xml), opts);
+}
+
+/**
+ * Format heuristic report checks for #352 evidence documents (`checks` array),
+ * optionally attaching a step label validated against the evidence schema bounds.
+ */
+export function toAndroidAccessibilityEvidenceChecks(
+  report: AndroidAccessibilityReport,
+  opts: { step?: string } = {},
+): AndroidAccessibilityEvidenceCheck[] {
+  const step = opts.step;
+  if (step !== undefined) {
+    if (
+      step.length === 0 ||
+      step.length > MAX_EVIDENCE_STEP_CHARS ||
+      CONTROL_OR_BIDI_RE.test(step)
+    ) {
+      throw new Error(
+        `Invalid evidence step label: must be nonempty, single-line, control-free, and at most ${MAX_EVIDENCE_STEP_CHARS} characters`,
+      );
+    }
+  }
+  return report.checks.map((check) => ({
+    name: check.name,
+    status: check.status,
+    summary: sanitizeSingleLine(check.summary, MAX_EVIDENCE_SUMMARY_CHARS),
+    ...(step === undefined ? {} : { step }),
+  }));
+}
