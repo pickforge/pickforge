@@ -379,8 +379,8 @@ jobs:
           VERSION: ${{ needs.npm-tarball.outputs.version }}
         run: |
           actual="$(./candidate/assets/pickforge-macos-arm64 --version)"
-          test "$actual" = "pickforge $VERSION" \
-            || { echo "asset reported \"$actual\", expected \"pickforge $VERSION\"" >&2; exit 1; }
+          test "$actual" = "brontes $VERSION" \
+            || { echo "asset reported \"$actual\", expected \"brontes $VERSION\"" >&2; exit 1; }
           echo "$actual" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/setup-node@v4
