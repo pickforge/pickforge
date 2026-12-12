@@ -621,6 +621,17 @@ impl App {
         }
     }
 
+    fn thumbnail_border(&self) -> Option<StripStatus> {
+        if self.mode != Mode::Thumbnail {
+            return None;
+        }
+        // A hidden card keeps its hollow dot, but attention still lights its edge.
+        if !self.ended && self.controller.attention().is_some() {
+            return Some(StripStatus::Attention);
+        }
+        Some(self.strip_status())
+    }
+
     fn stack_behind(&self) -> u32 {
         if self.stack_front && !self.stack_fanned && self.stack_count > 1 {
             self.stack_count - 1
@@ -1651,23 +1662,27 @@ impl App {
             self.request_redraw();
         }
         if let Some((image, pos)) = cursor {
-            if let Some(rect) = self.cursor_drawn {
-                self.damage_rows(rect.y, rect.bottom());
-            }
-            if self.cursor.is_some() && self.cursor_pos != pos && !self.controller.controlling() {
-                self.cursor_moved = Some(Instant::now());
-            }
-            self.cursor = image;
-            self.cursor_pos = pos;
-            if let Some(rect) = self.cursor_rect() {
-                self.damage_rows(rect.y, rect.bottom());
-            }
+            self.update_cursor(image, pos);
         }
         if let Some(reason) = ended {
             if !self.ended {
                 emit(&Event::SessionEnded { reason });
                 self.end_session();
             }
+        }
+    }
+
+    fn update_cursor(&mut self, image: Option<Arc<CursorImage>>, pos: (i32, i32)) {
+        if let Some(rect) = self.cursor_drawn {
+            self.damage_rows(rect.y, rect.bottom());
+        }
+        if self.cursor.is_some() && self.cursor_pos != pos && !self.controller.controlling() {
+            self.cursor_moved = Some(Instant::now());
+        }
+        self.cursor = image;
+        self.cursor_pos = pos;
+        if let Some(rect) = self.cursor_rect() {
+            self.damage_rows(rect.y, rect.bottom());
         }
     }
 
@@ -1830,13 +1845,8 @@ impl App {
         let frame = Rect::new(0, 0, w, h);
         let clip = Rect::new(0, y0, w, (y1 - y0) as u32);
         let now = Instant::now();
-        let status = self.status_text();
-        let strip_status = self.strip_status();
-        let border_status = if !self.ended && self.controller.attention().is_some() {
-            StripStatus::Attention
-        } else {
-            strip_status
-        };
+        let status = self.status_text().filter(|_| !self.user_hidden);
+        let border_status = self.thumbnail_border();
         let hover_t = self.hover_anim.value;
         let m = self.metrics;
         let gutter = self.control_gutter();
@@ -1872,36 +1882,38 @@ impl App {
                     age,
                 );
             }
-            canvas.clip = gutter.map_or(clip, |area| clip.intersect(&area));
-            if let Some(banner) = &self.banner {
-                canvas.round_frame(self.image, m.px(22.0));
-                canvas.blend_fill(clip, palette::SURFACE, 207);
-                banner.draw(
-                    &mut canvas,
-                    m,
-                    &mut self.text,
-                    self.hover,
-                    self.pressed,
-                    self.step,
-                );
-            }
-            if let Some(bar) = &self.bar {
-                bar.draw(
-                    &mut canvas,
-                    m,
-                    &mut self.text,
-                    self.hover,
-                    self.pressed,
-                    hold.map(|c| c.0),
-                );
-            }
-            if let Some(label) = status {
-                let rect = ui::status_rect(frame, label, m, &mut self.text);
-                // Float transient messages without moving the guest under the pointer.
-                canvas.clip = clip;
-                ui::draw_status(&mut canvas, rect, label, m, &mut self.text);
-                canvas.clip = gutter.map_or(clip, |area| clip.intersect(&area));
-            }
+        }
+        // Hidden cards have no banner or control bar.
+        let control_clip = gutter.map_or(clip, |area| clip.intersect(&area));
+        canvas.clip = control_clip;
+        if let Some(banner) = &self.banner {
+            canvas.round_frame(self.image, m.px(22.0));
+            canvas.blend_fill(clip, palette::SURFACE, 207);
+            banner.draw(
+                &mut canvas,
+                m,
+                &mut self.text,
+                self.hover,
+                self.pressed,
+                self.step,
+            );
+        }
+        if let Some(bar) = &self.bar {
+            bar.draw(
+                &mut canvas,
+                m,
+                &mut self.text,
+                self.hover,
+                self.pressed,
+                hold.map(|c| c.0),
+            );
+        }
+        if let Some(label) = status {
+            let rect = ui::status_rect(frame, label, m, &mut self.text);
+            // Float transient messages without moving the guest under the pointer.
+            canvas.clip = clip;
+            ui::draw_status(&mut canvas, rect, label, m, &mut self.text);
+            canvas.clip = control_clip;
         }
         if let Some(strip) = &self.strip {
             strip.draw(
@@ -1913,8 +1925,8 @@ impl App {
                 hover_t,
             );
         }
-        if self.mode == Mode::Thumbnail {
-            ui::draw_thumbnail_border(&mut canvas, frame, m, border_status, hover_t);
+        if let Some(status) = border_status {
+            ui::draw_thumbnail_border(&mut canvas, frame, m, status, hover_t);
         }
         if let Some((_, fraction)) = hold {
             let width = (fraction * w as f32).round() as u32;
