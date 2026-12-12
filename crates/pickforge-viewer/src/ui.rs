@@ -649,6 +649,10 @@ pub enum Button {
     Paste,
     /// Take control in the attention banner.
     BannerTake,
+    /// Hide the thumbnail to a compact restore pill and pause capture (#534).
+    Hide,
+    /// Restore a hidden thumbnail and resume capture (#534).
+    Show,
 }
 
 /// Which buttons the bar shows.
@@ -710,6 +714,8 @@ fn label(button: Button, fullscreen: bool) -> &'static str {
         Button::TakeControl | Button::BannerTake => "Take control",
         Button::ReturnControl => "Return control",
         Button::Paste => "Paste",
+        Button::Hide => "Hide",
+        Button::Show => "Show",
     }
 }
 
@@ -1246,11 +1252,15 @@ fn fit_pair(
 }
 
 /// The thumbnail's title strip at the top of `area`: the title at the
-/// left and the muted session id at the right, or the label alone.
+/// left, optional muted session id, and an unobtrusive Hide/Show action button
+/// at the right (#534). When `hidden` is true it renders as a compact restore pill.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TitleStrip {
     pub rect: Rect,
     pub pieces: Vec<Piece>,
+    pub button: Option<(Button, Rect)>,
+    pub hidden: bool,
+    pub dot: Option<(f32, f32, f32)>,
 }
 
 /// The strip height in logical pixels. The host stacks thumbnails so that
@@ -1261,9 +1271,10 @@ impl TitleStrip {
     /// `None` when `area` is too small for the strip.
     pub fn layout(
         area: Rect,
-        heading: &Heading,
+        heading: Option<&Heading>,
         metrics: Metrics,
         text: &mut Text,
+        hidden: bool,
     ) -> Option<TitleStrip> {
         let h = metrics.round(STRIP_HEIGHT);
         if area.h < h {
@@ -1271,42 +1282,98 @@ impl TitleStrip {
         }
         let rect = Rect::new(area.x, area.y, area.w, h);
         let pad = metrics.round(10.0) as f32;
-        let gap = metrics.round(12.0) as f32;
+        let gap = metrics.round(8.0) as f32;
         let (main_px, id_px) = (metrics.font_px(), metrics.small_font_px());
-        let max_w = area.w as f32 - 2.0 * pad;
-        let (main, id) = fit_pair(
-            &heading.main,
-            heading.id.as_deref(),
-            (main_px, id_px),
-            gap,
-            max_w,
-            text,
-        )?;
         let center_y = rect.y as f32 + h as f32 / 2.0;
-        let left = rect.x as f32 + pad;
-        let mut pieces = vec![Piece {
-            text: main.0,
-            x: left,
-            center_y,
-            width: main.1,
-            px: main_px,
-            color: palette::TEXT,
-        }];
-        if let Some((id, width)) = id {
+
+        let action = if hidden { Button::Show } else { Button::Hide };
+        let btn_h = metrics.round(20.0).min(h.saturating_sub(4));
+        let btn_pad = metrics.px(7.0);
+        let btn_w = (text.width(label(action, false), id_px) + 2.0 * btn_pad).ceil() as u32;
+        let button = (area.w > btn_w + (2.0 * pad) as u32 + 24).then(|| {
+            let bx = rect.right() - pad as i32 - btn_w as i32;
+            let by = rect.y + ((h - btn_h) / 2) as i32;
+            (action, Rect::new(bx, by, btn_w, btn_h))
+        });
+
+        let dot_r = metrics.px(3.0);
+        let (left, dot) = if hidden {
+            let cx = rect.x as f32 + pad + dot_r;
+            (cx + dot_r + gap, Some((cx, center_y, dot_r)))
+        } else {
+            (rect.x as f32 + pad, None)
+        };
+        let right = button.map_or(rect.right() as f32 - pad, |(_, r)| r.x as f32 - gap);
+        let max_w = (right - left).max(0.0);
+
+        let mut pieces = Vec::new();
+        let fallback_main;
+        let (main_text, id_text) = match heading {
+            Some(heading) => (
+                heading.main.as_str(),
+                (!hidden).then_some(heading.id.as_deref()).flatten(),
+            ),
+            None if hidden => {
+                fallback_main = "PiP hidden";
+                (fallback_main, None)
+            }
+            None => {
+                return Some(TitleStrip {
+                    rect,
+                    pieces,
+                    button,
+                    hidden,
+                    dot,
+                })
+            }
+        };
+        if let Some((main, id)) = fit_pair(main_text, id_text, (main_px, id_px), gap, max_w, text) {
             pieces.push(Piece {
-                text: id,
-                x: (rect.right() as f32 - pad - width).floor(),
+                text: main.0,
+                x: left,
                 center_y,
-                width,
-                px: id_px,
-                color: palette::MUTED,
+                width: main.1,
+                px: main_px,
+                color: palette::TEXT,
             });
+            if let Some((id, width)) = id {
+                pieces.push(Piece {
+                    text: id,
+                    x: (right - width).floor(),
+                    center_y,
+                    width,
+                    px: id_px,
+                    color: palette::MUTED,
+                });
+            }
         }
-        Some(TitleStrip { rect, pieces })
+        Some(TitleStrip {
+            rect,
+            pieces,
+            button,
+            hidden,
+            dot,
+        })
     }
 
-    pub fn draw(&self, canvas: &mut Canvas, metrics: Metrics, text: &mut Text) {
-        canvas.blend_fill(self.rect, palette::SURFACE, 224);
+    pub fn hit(&self, px: f64, py: f64) -> Option<Button> {
+        self.button
+            .and_then(|(b, r)| r.contains(px, py).then_some(b))
+    }
+
+    pub fn draw(
+        &self,
+        canvas: &mut Canvas,
+        metrics: Metrics,
+        text: &mut Text,
+        hover: Option<Button>,
+        pressed: Option<Button>,
+    ) {
+        if self.hidden {
+            canvas.fill(self.rect, palette::SURFACE_1);
+        } else {
+            canvas.blend_fill(self.rect, palette::SURFACE, 224);
+        }
         let line = metrics.round(1.0);
         let bottom = Rect::new(
             self.rect.x,
@@ -1315,7 +1382,31 @@ impl TitleStrip {
             line,
         );
         canvas.blend_fill(bottom, palette::WHITE, palette::HAIRLINE);
+        if let Some((cx, cy, r)) = self.dot {
+            canvas.ring((cx, cy), r * 0.5, r, palette::EMBER, 230);
+        }
         draw_pieces(canvas, &self.pieces, text);
+        if let Some((button, r)) = self.button {
+            let is_pressed = pressed == Some(button);
+            let is_hover = hover == Some(button);
+            let radius = metrics.px(4.0);
+            if is_pressed {
+                canvas.rounded(r, radius, palette::WHITE, palette::PRESSED);
+            } else if is_hover || self.hidden {
+                canvas.rounded(r, radius, palette::WHITE, palette::HOVER);
+            }
+            let color = if is_hover || is_pressed || self.hidden {
+                palette::TEXT
+            } else {
+                palette::MUTED
+            };
+            let px = metrics.small_font_px();
+            let text_label = label(button, false);
+            let w = text.width(text_label, px);
+            let cx = r.x as f32 + r.w as f32 / 2.0;
+            let cy = r.y as f32 + r.h as f32 / 2.0;
+            text.draw(canvas, text_label, (cx - w / 2.0).round(), cy, px, color);
+        }
     }
 }
 
@@ -1844,5 +1935,40 @@ mod tests {
                 assert_eq!(buf[y * 20 + x] != 0, inside, "{x},{y}");
             }
         }
+    }
+
+    #[test]
+    fn title_strip_lays_out_hide_and_show_buttons_within_bounds() {
+        let mut text = Text::new();
+        let heading = Heading::new(Some("Checkout flow"), Some("desk-1a2b3c · my-app")).unwrap();
+        let metrics = Metrics { scale: 1.0 };
+        let area = Rect::new(0, 0, 384, 216);
+
+        let visible = TitleStrip::layout(area, Some(&heading), metrics, &mut text, false).unwrap();
+        let (btn, btn_rect) = visible.button.expect("Hide button fits");
+        assert_eq!(btn, Button::Hide);
+        assert_eq!(
+            visible.hit(btn_rect.x as f64 + 1.0, btn_rect.y as f64 + 1.0),
+            Some(Button::Hide)
+        );
+        assert_eq!(visible.hit(5.0, 5.0), None);
+        assert_inside(&visible.pieces, 0.0, btn_rect.x as f32);
+
+        let pill = TitleStrip::layout(
+            Rect::new(0, 0, 384, 32),
+            Some(&heading),
+            metrics,
+            &mut text,
+            true,
+        )
+        .unwrap();
+        let (show_btn, show_rect) = pill.button.expect("Show button fits");
+        assert_eq!(show_btn, Button::Show);
+        assert!(pill.dot.is_some());
+        assert_eq!(
+            pill.hit(show_rect.x as f64 + 1.0, show_rect.y as f64 + 1.0),
+            Some(Button::Show)
+        );
+        assert_inside(&pill.pieces, 0.0, show_rect.x as f32);
     }
 }

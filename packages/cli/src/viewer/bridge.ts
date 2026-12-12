@@ -16,7 +16,7 @@ import {
 } from "@pickforge/lab-desktop-linux";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import { resolveViewerAssets, type ViewerAssetDirs } from "./assets.js";
-import { applyHyprlandWindowMode } from "./hyprland.js";
+import { applyHyprlandWindowMode, HIDDEN_STRIP_HEIGHT } from "./hyprland.js";
 import {
   VIEWER_HOST,
   VIEWER_CLOSE_CODES,
@@ -269,7 +269,11 @@ function readMode(
             mode?: unknown;
           }
         ).mode;
-        resolve(mode === "thumbnail" || mode === "expanded" ? mode : undefined);
+        resolve(
+          mode === "thumbnail" || mode === "expanded" || mode === "hidden"
+            ? mode
+            : undefined,
+        );
       } catch {
         resolve(undefined);
       }
@@ -334,7 +338,11 @@ async function windowRequest(
     launch,
     mode,
   );
-  respond(response, 200, JSON.stringify({ applied, size: launch[mode] }));
+  const size =
+    mode === "hidden"
+      ? { width: launch.thumbnail.width, height: HIDDEN_STRIP_HEIGHT }
+      : launch[mode];
+  respond(response, 200, JSON.stringify({ applied, size }));
 }
 
 /** POSTs need an exact Origin; the bearer-only GET endpoints answer 405 instead. */

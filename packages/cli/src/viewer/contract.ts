@@ -8,7 +8,7 @@ import path from "node:path";
 /** The bridge binds and is reached only on this address, never `localhost`. */
 export const VIEWER_HOST = "127.0.0.1";
 
-export type ViewerWindowMode = "thumbnail" | "expanded";
+export type ViewerWindowMode = "thumbnail" | "expanded" | "hidden";
 
 /** Bundled page assets (`page/`): `index.html` is served for `viewerPagePath`. */
 export const VIEWER_ASSET_PREFIX = "/viewer-assets/";

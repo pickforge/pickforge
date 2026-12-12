@@ -307,6 +307,8 @@ struct App {
 
     occluded: bool,
     hidden: bool,
+    /// User-toggled PiP hide state (#534): pauses capture and shows a compact restore pill.
+    user_hidden: bool,
     redraw_since: Option<Instant>,
 
     exit: Option<i32>,
@@ -375,6 +377,7 @@ impl App {
             ready_sent: false,
             occluded: false,
             hidden: false,
+            user_hidden: false,
             redraw_since: None,
             exit: None,
         }
@@ -406,7 +409,7 @@ impl App {
             .with_resizable(true)
             .with_active(false)
             .with_inner_size(LogicalSize::new(w, h))
-            .with_min_inner_size(LogicalSize::new(64, 36));
+            .with_min_inner_size(LogicalSize::new(64, ui::STRIP_HEIGHT as u32));
         // Both set the Wayland app_id or the X11 WM_CLASS.
         let attributes = if event_loop.is_wayland() {
             self.backend = Backend::Wayland;
@@ -468,7 +471,7 @@ impl App {
     /// window, if any. Only a thumbnail hovers, and each change reports
     /// once.
     fn hover_change(&mut self, inside: bool) -> Option<Event> {
-        let inside = inside && self.mode == Mode::Thumbnail;
+        let inside = inside && self.mode == Mode::Thumbnail && !self.user_hidden;
         if inside == self.hovering {
             return None;
         }
@@ -585,12 +588,7 @@ impl App {
         });
         let top = self.bar.as_ref().map_or(0, |b| b.rect.h).min(h);
         let content = Rect::new(0, top as i32, w, h - top);
-        self.strip = match &heading {
-            Some(heading) if self.mode == Mode::Thumbnail => {
-                TitleStrip::layout(content, heading, self.metrics, &mut self.text)
-            }
-            _ => None,
-        };
+        self.strip = self.layout_strip(content, heading.as_ref());
         // A thumbnail that asks for help still shows which session it is.
         let banner_area = match &self.strip {
             Some(strip) => Rect::new(
@@ -622,6 +620,19 @@ impl App {
         self.damage_all();
     }
 
+    fn layout_strip(&mut self, content: Rect, heading: Option<&ui::Heading>) -> Option<TitleStrip> {
+        if self.mode != Mode::Thumbnail || (heading.is_none() && !self.user_hidden) {
+            return None;
+        }
+        TitleStrip::layout(
+            content,
+            heading,
+            self.metrics,
+            &mut self.text,
+            self.user_hidden,
+        )
+    }
+
     fn sync_ime(&mut self) {
         // IME commits are text for the session, so IME is on only then.
         let ime = self.controller.forwarding(self.mode);
@@ -639,7 +650,7 @@ impl App {
         // message only, because a thumbnail click only expands.
         let with_button = self.mode != Mode::Thumbnail && self.controller.can_take();
         self.banner = match self.controller.attention() {
-            Some(message) if !self.controller.controlling() => {
+            Some(message) if !self.controller.controlling() && !self.user_hidden => {
                 Banner::layout(content, message, self.metrics, with_button, &mut self.text)
             }
             _ => None,
@@ -657,9 +668,16 @@ impl App {
             .x11_visibility
             .as_ref()
             .is_some_and(X11Visibility::is_hidden);
-        let paused = [self.occluded, self.hidden, zero, minimized, x11_hidden]
-            .into_iter()
-            .any(|paused| paused);
+        let paused = [
+            self.occluded,
+            self.hidden,
+            self.user_hidden,
+            zero,
+            minimized,
+            x11_hidden,
+        ]
+        .into_iter()
+        .any(|paused| paused);
         self.control.set_paused(paused);
     }
 
@@ -705,11 +723,8 @@ impl App {
             self.keys.clear();
         }
         self.mode = mode;
-        // A thumbnail that expands while hovered ends its hover.
         if mode != Mode::Thumbnail {
-            if let Some(event) = self.hover_change(false) {
-                emit(&event);
-            }
+            self.leave_thumbnail_state();
         }
         window.set_cursor(if mode == Mode::Thumbnail {
             CursorIcon::Pointer
@@ -780,11 +795,81 @@ impl App {
         self.exit = Some(0);
     }
 
+    /// A thumbnail that expands while hovered or hidden ends hover and unhides.
+    fn leave_thumbnail_state(&mut self) {
+        if let Some(event) = self.hover_change(false) {
+            emit(&event);
+        }
+        if self.user_hidden {
+            self.user_hidden = false;
+        }
+    }
+
+    fn resize_self_placed_hidden(&mut self, hidden: bool) {
+        if self.config.placement != Placement::SelfPlaced {
+            return;
+        }
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let (w, h) = if hidden {
+            (self.config.thumbnail_width, ui::STRIP_HEIGHT as u32)
+        } else {
+            self.thumbnail_logical()
+        };
+        if let Some(size) = window.request_inner_size(LogicalSize::new(w, h)) {
+            self.size = size;
+        }
+    }
+
+    fn set_user_hidden(&mut self, hidden: bool) {
+        self.apply_user_hidden(hidden, true);
+    }
+
+    fn apply_user_hidden(&mut self, hidden: bool, emit_event: bool) {
+        if hidden
+            && (self.mode != Mode::Thumbnail
+                || self.controller.controlling()
+                || self.controller.taking())
+        {
+            return;
+        }
+        if self.user_hidden == hidden {
+            return;
+        }
+        self.user_hidden = hidden;
+        if hidden {
+            if let Some(event) = self.hover_change(false) {
+                emit(&event);
+            }
+        }
+        self.pressed = None;
+        self.thumb_press = false;
+        self.resize_self_placed_hidden(hidden);
+        self.relayout();
+        if emit_event {
+            emit(&Event::Hidden { hidden });
+        }
+    }
+
+    fn is_hide_shortcut(&self, event: &KeyEvent) -> bool {
+        if self.mode != Mode::Thumbnail || event.state != ElementState::Pressed || event.repeat {
+            return false;
+        }
+        let mods = self.modifiers.state();
+        if mods.control_key() || mods.alt_key() || mods.super_key() {
+            return false;
+        }
+        matches!(&event.logical_key, Key::Character(ch) if ch.eq_ignore_ascii_case("h"))
+    }
+
     fn activate(&mut self, button: Button) {
         match button {
             Button::Fullscreen => self.toggle_fullscreen(),
             Button::Collapse => self.collapse(),
             Button::Close => self.close(),
+            Button::Hide => self.set_user_hidden(true),
+            Button::Show => self.set_user_hidden(false),
             Button::TakeControl | Button::BannerTake => {
                 if let Some(event) = self.controller.take(Instant::now()) {
                     emit(&event);
@@ -987,6 +1072,7 @@ impl App {
     fn hit(&self, x: f64, y: f64) -> Option<Button> {
         let bar = self.bar.as_ref().and_then(|bar| bar.hit(x, y));
         bar.or_else(|| self.banner.as_ref().and_then(|b| b.hit(x, y)))
+            .or_else(|| self.strip.as_ref().and_then(|s| s.hit(x, y)))
     }
 
     fn update_hover(&mut self) {
@@ -1000,6 +1086,10 @@ impl App {
     fn damage_all_controls(&mut self) {
         if let Some(banner) = &self.banner {
             let rect = banner.rect;
+            self.damage_rows(rect.y, rect.bottom());
+        }
+        if let Some(strip) = &self.strip {
+            let rect = strip.rect;
             self.damage_rows(rect.y, rect.bottom());
         }
         self.damage_bar();
@@ -1016,17 +1106,43 @@ impl App {
             return;
         };
         match (state, self.mode) {
-            (ElementState::Pressed, Mode::Thumbnail) => self.thumb_press = true,
-            (ElementState::Released, Mode::Thumbnail) => {
-                if std::mem::take(&mut self.thumb_press) {
-                    self.expand();
-                }
-            }
+            (ElementState::Pressed, Mode::Thumbnail) => self.press_thumbnail(x, y),
+            (ElementState::Released, Mode::Thumbnail) => self.release_thumbnail(),
             (ElementState::Pressed, _) => {
                 self.press_bar(x, y);
             }
             (ElementState::Released, _) => {
                 self.release_bar();
+            }
+        }
+    }
+
+    fn press_thumbnail(&mut self, x: f64, y: f64) {
+        if self.user_hidden {
+            self.thumb_press = true;
+            return;
+        }
+        if let Some(Button::Hide) = self.strip.as_ref().and_then(|s| s.hit(x, y)) {
+            self.pressed = Some(Button::Hide);
+            self.damage_all_controls();
+            return;
+        }
+        self.thumb_press = true;
+    }
+
+    fn release_thumbnail(&mut self) {
+        if let Some(pressed) = self.pressed.take() {
+            self.damage_all_controls();
+            if self.hover == Some(pressed) {
+                self.activate(pressed);
+            }
+            return;
+        }
+        if std::mem::take(&mut self.thumb_press) {
+            if self.user_hidden {
+                self.set_user_hidden(false);
+            } else {
+                self.expand();
             }
         }
     }
@@ -1198,6 +1314,7 @@ impl App {
             Command::Shutdown => self.quit(),
             Command::Pulse { x, y } => self.start_pulse(x, y, Instant::now()),
             Command::SetTitle { title } => self.set_title(title),
+            Command::SetHidden { hidden } => self.apply_user_hidden(hidden, false),
             Command::Unknown(name) => log(&format!("ignored unknown command {name:?}")),
             command @ (Command::Attention { .. }
             | Command::ClearAttention
@@ -1424,6 +1541,19 @@ impl App {
         let image = self.image;
         let status = self.status_text();
         let mut canvas = Canvas::new(&mut self.canvas, w, h, clip);
+        if self.user_hidden {
+            canvas.fill(clip, palette::SURFACE_1);
+            if let Some(strip) = &self.strip {
+                strip.draw(
+                    &mut canvas,
+                    self.metrics,
+                    &mut self.text,
+                    self.hover,
+                    self.pressed,
+                );
+            }
+            return;
+        }
         canvas.fill(clip, palette::SURFACE);
         canvas.blit(image, &self.scaled, image.w as usize);
         if let (Some((x, y, factor)), Some(c)) = (cursor, &self.cursor) {
@@ -1454,7 +1584,13 @@ impl App {
             ui::draw_status(&mut canvas, rect, label, self.metrics, &mut self.text);
         }
         if let Some(strip) = &self.strip {
-            strip.draw(&mut canvas, self.metrics, &mut self.text);
+            strip.draw(
+                &mut canvas,
+                self.metrics,
+                &mut self.text,
+                self.hover,
+                self.pressed,
+            );
         }
         if let Some(banner) = &self.banner {
             banner.draw(
@@ -1582,6 +1718,15 @@ impl ApplicationHandler<UserEvent> for App {
                 Mode::Expanded => self.collapse(),
                 Mode::Thumbnail => {}
             },
+            WindowEvent::KeyboardInput { ref event, .. } if self.is_hide_shortcut(event) => {
+                if self.modifiers.state().shift_key() {
+                    emit(&Event::StackHiddenRequested {
+                        hidden: !self.user_hidden,
+                    });
+                } else {
+                    self.set_user_hidden(!self.user_hidden);
+                }
+            }
             _ => {}
         }
         if self.exit.is_some() {

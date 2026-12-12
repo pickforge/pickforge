@@ -9,6 +9,7 @@ export type NativeViewerCommand =
   | { cmd: "attention"; message: string }
   | { cmd: "clearAttention" }
   | { cmd: "setTitle"; title: string }
+  | { cmd: "setHidden"; hidden: boolean }
   | { cmd: "pulse"; x: number; y: number }
   | { cmd: "control"; state: "granted"; leaseId: string; grantMs: number }
   | { cmd: "control"; state: "revoked"; leaseId: string; reason: ControlRevokeReason };
@@ -21,6 +22,10 @@ export type NativeViewerEvent =
   | { event: "takeRequested" }
   /** Thumbnail mode only. Hover never grants control or reaches the session. */
   | { event: "hover"; inside: boolean }
+  /** Thumbnail mode only. Hide/show pauses capture and never grants control (#534). */
+  | { event: "hidden"; hidden: boolean }
+  /** Thumbnail mode only. Group hide/show for the collapsed stack (#534). */
+  | { event: "stackHiddenRequested"; hidden: boolean }
   | { event: "returnRequested"; reason: "button" | "closed" }
   | { event: "controlAck"; leaseId: string; state: "granted" | "revoked" }
   | { event: "error"; code: string; message: string };
@@ -33,6 +38,10 @@ export interface ViewerHostOperations {
   status: Record<never, never>;
   expand: Record<never, never>;
   collapse: Record<never, never>;
+  hide: Record<never, never>;
+  show: Record<never, never>;
+  hideStack: Record<never, never>;
+  showStack: Record<never, never>;
   shutdown: Record<never, never>;
   requestTakeover: { message: string; timeoutMs: number };
   cancelRequest: { requestId: string };
@@ -57,7 +66,7 @@ export interface NativeViewerHostIdentity {
   socketCtimeNs?: string;
 }
 export type ViewerHostResponse =
-  | { ok: true; host: NativeViewerHostIdentity; mode: NativeViewerMode | "fullscreen"; sessionEnded: boolean; requestId?: string; requestState?: ViewerControlEvent }
+  | { ok: true; host: NativeViewerHostIdentity; mode: NativeViewerMode | "fullscreen"; hidden?: boolean; sessionEnded: boolean; requestId?: string; requestState?: ViewerControlEvent }
   | { ok: false; error: "unknown-operation" | "invalid-request" | "operation-failed" };
 
 export type ViewerRequestOutcome = "returned" | "timeout" | "cancelled" | "viewer_closed";

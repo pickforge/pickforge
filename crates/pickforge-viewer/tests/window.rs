@@ -225,9 +225,13 @@ fn shows_the_title_and_reports_hover() {
         "strip {dark:06x}"
     );
     assert_near(&shot, thumb, 200, 40, BLUE, "image below the strip");
-    let id = ink_over(&shot, thumb, (280, 0, 100, 32), MUTED_FLOOR);
+    let id = ink_over(&shot, thumb, (230, 0, 95, 32), MUTED_FLOOR);
     assert!(id > INK, "id ink {id}");
-    assert_eq!(ink(&shot, thumb, 280, 0, 100, 32), 0, "the id is muted");
+    assert_eq!(ink(&shot, thumb, 230, 0, 95, 32), 0, "the id is muted");
+    assert!(
+        ink_over(&shot, thumb, (326, 0, 56, 32), MUTED_FLOOR) > 0,
+        "hide button at the right"
+    );
     save(&shot, thumb, "title-strip.png");
 
     // setTitle changes the window title and the strip.
@@ -250,7 +254,7 @@ fn shows_the_title_and_reports_hover() {
         "label alone"
     );
     let gone = wait_until(WAIT, || {
-        ink_over(&screen.shot(), thumb, (280, 0, 100, 32), MUTED_FLOOR) == 0
+        ink_over(&screen.shot(), thumb, (230, 0, 95, 32), MUTED_FLOOR) == 0
     });
     assert!(gone, "no id at the right without a title");
     save(&screen.shot(), thumb, "title-strip-label.png");
