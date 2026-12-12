@@ -429,6 +429,9 @@ each client decides whether to surface. The paths every agent gets are the
 `device-pass.md`, which `pickforge-lab agents install <agent>` and `agents link
 <agent>` write under the Pickforge agents directory, printing its path. Both
 carry the full workflow: visible interaction, inspection of saved screenshots,
+the adaptive layout matrix (phone, unfolded foldable, and 200% font / dark / RTL
+stress recipes with reset-on-failure; see
+[docs/adaptive-device-pass.md](docs/adaptive-device-pass.md)),
 and an explicit `evidence_outcome`, including the native desktop loop described
 in [Running development commands in a desktop
 session](#running-development-commands-in-a-desktop-session). Recording alone does not establish

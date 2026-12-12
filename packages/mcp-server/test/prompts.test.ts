@@ -92,7 +92,17 @@ describe("prompts", () => {
 
   it("keeps omitted device and revision unknown and requires a scenario", async () => {
     const result = await lab.client.getPrompt({ name: "device_pass", arguments: { scenario: "Login" } });
-    expect(promptText(result)).toBe(`Scenario: Login\nRevision: unknown\nDevice: unknown\n\n${DEVICE_PASS_WORKFLOW}`);
+    const text = promptText(result);
+    expect(text).toBe(`Scenario: Login\nRevision: unknown\nDevice: unknown\n\n${DEVICE_PASS_WORKFLOW}`);
+    expect(text).toContain("Adaptive layout matrix");
+    expect(text).toContain("Unfolded foldable");
+    expect(text).toContain("200% font scale, dark mode, and an RTL locale");
+    expect(text).toContain("maestro --device <serial> test");
+    expect(text).toContain("Android CLI Journeys are agent-interpreted tests, not deterministic replay");
+    expect(text).toContain("resize_page");
+    expect(text).toContain("never present a Lighthouse report as proof of the journey's interactive device state");
+    expect(text).toContain("LANG alone does not guarantee RTL");
+    expect(text).toContain("always reset even after a failure");
     await expect(lab.client.getPrompt({ name: "device_pass" })).rejects.toThrow();
   });
 
