@@ -272,6 +272,17 @@ function registerAndroidTool4(server: McpServer, ctx: ServerContext): void {
           .min(1)
           .optional()
           .describe('Run slug (default "android")'),
+        inline: z
+          .boolean()
+          .optional()
+          .describe("Include the PNG inline as base64 image content (default true). Set false to save vision tokens when only the file path is needed."),
+        maxInlineDimension: z
+          .number()
+          .int()
+          .min(64)
+          .max(4096)
+          .optional()
+          .describe("Downscale only the inline preview so its longest side fits within this pixel bound (64-4096); the full-resolution PNG on disk and tap coordinates are unchanged."),
       },
     },
     (args) =>
@@ -321,7 +332,10 @@ function registerAndroidTool4(server: McpServer, ctx: ServerContext): void {
               outPath = destination.outPath;
             }
             Object.assign(data, targetData(target));
-            const image = await imageContent(outPath);
+            const image = await imageContent(outPath, {
+              inline: args.inline,
+              maxInlineDimension: args.maxInlineDimension,
+            });
             Object.assign(data, image.meta);
             return { data, extraContent: image.content };
           },
