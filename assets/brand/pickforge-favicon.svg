@@ -1,13 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" role="img" aria-label="Pickforge favicon">
-  <title>Pickforge favicon</title>
-  <rect width="32" height="32" rx="6" fill="#0A0A0B"/>
-
-  <g stroke="#F2F2F3" stroke-width="1.5" stroke-linecap="square" fill="none">
-    <path d="M7.5 12 V8 H11.5"/>
-    <path d="M7.5 20 V24 H11.5"/>
-    <path d="M20.5 24 H24.5 V20"/>
-    <path d="M20.5 8 H24.5 V12"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <rect width="32" height="32" rx="7" fill="#0A0A0B"/>
+  <g transform="translate(4 4) scale(0.5)">
+    <mask id="chip-eye-fav">
+      <rect width="48" height="48" fill="#fff"/>
+      <circle cx="22.5" cy="22.5" r="4.6" fill="#000"/>
+      <circle cx="38" cy="31.5" r="10.2" fill="#000"/>
+    </mask>
+    <g fill="#E9E6DF" mask="url(#chip-eye-fav)"><path d="M3.765 22.5A24 24 0 0 1 41.235 22.5A24 24 0 0 1 3.765 22.5Z"/></g>
+    <circle cx="38.5" cy="32" r="6.3" fill="#FF7A1A"/>
   </g>
-  <rect x="12" y="12.5" width="8" height="7" rx="1" stroke="#F2F2F3" stroke-width="1" opacity="0.6" fill="none"/>
-  <circle cx="17.5" cy="17" r="2.4" fill="#FF7A1A"/>
 </svg>
