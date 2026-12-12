@@ -318,6 +318,155 @@ fn parse_pubspec(raw: &str) -> Result<(), FrameworkError> {
     }
 }
 
+const GRADLE_MAX_BYTES: usize = 256 * 1024;
+const MONOREPO_SCAN_LIMIT: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Framework {
+    Flutter,
+    Android,
+}
+
+impl fmt::Display for Framework {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Flutter => "flutter",
+            Self::Android => "android",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectDetection {
+    Single(Framework),
+    Ambiguous(Vec<Framework>),
+    None,
+}
+
+fn file_contains_android_plugin(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut raw = Vec::new();
+    if file
+        .take(GRADLE_MAX_BYTES as u64)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return false;
+    };
+    text.contains("com.android.application") || text.contains("com.android.library")
+}
+
+/// Cautiously detect a standalone native Android Gradle project at `project_dir`.
+/// Requires a Gradle root file (`settings.gradle[.kts]` or `build.gradle[.kts]`)
+/// alongside an Android manifest or Android Gradle plugin declaration at root or
+/// `app/`, so a Flutter repo's `android/` subfolder never false-matches.
+pub fn detect_android(project_dir: &Path) -> bool {
+    let has_gradle_root = [
+        "settings.gradle",
+        "settings.gradle.kts",
+        "build.gradle",
+        "build.gradle.kts",
+    ]
+    .iter()
+    .any(|name| project_dir.join(name).is_file());
+    if !has_gradle_root {
+        return false;
+    }
+    if project_dir
+        .join("app/src/main/AndroidManifest.xml")
+        .is_file()
+        || project_dir.join("src/main/AndroidManifest.xml").is_file()
+    {
+        return true;
+    }
+    [
+        "build.gradle",
+        "build.gradle.kts",
+        "app/build.gradle",
+        "app/build.gradle.kts",
+    ]
+    .iter()
+    .any(|rel| file_contains_android_plugin(&project_dir.join(rel)))
+}
+
+fn root_frameworks(project_dir: &Path) -> Result<Vec<Framework>, FrameworkError> {
+    let mut found = Vec::new();
+    match detect_flutter(project_dir) {
+        Ok(()) => found.push(Framework::Flutter),
+        Err(FrameworkError::PubspecMissing | FrameworkError::NotFlutter) => {}
+        Err(error) => return Err(error),
+    }
+    if detect_android(project_dir) {
+        found.push(Framework::Android);
+    }
+    Ok(found)
+}
+
+fn skipped_subdir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules" | "target" | "build" | "dist" | "vendor"
+        )
+}
+
+fn monorepo_child_frameworks(project_dir: &Path) -> Vec<Framework> {
+    let Ok(entries) = std::fs::read_dir(project_dir) else {
+        return Vec::new();
+    };
+    let mut children = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let text = name.to_str()?;
+            if skipped_subdir(text) {
+                return None;
+            }
+            let path = entry.path();
+            path.is_dir().then_some(path)
+        })
+        .collect::<Vec<_>>();
+    children.sort();
+    let mut found = std::collections::BTreeSet::new();
+    for child in children.into_iter().take(MONOREPO_SCAN_LIMIT) {
+        if detect_flutter(&child).is_ok() {
+            found.insert(Framework::Flutter);
+        }
+        if detect_android(&child) {
+            found.insert(Framework::Android);
+        }
+        if found.len() > 1 {
+            break;
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Cautiously detect a single framework at `project_dir`, or report ambiguity
+/// when multiple frameworks exist at the root or across immediate monorepo
+/// subdirectories. Never auto-promotes a single nested subdirectory (for
+/// example, a React Native project's `android/` folder stays `None`).
+pub fn detect_project_framework(project_dir: &Path) -> Result<ProjectDetection, FrameworkError> {
+    let root = root_frameworks(project_dir)?;
+    match root.len() {
+        1 => Ok(ProjectDetection::Single(root[0])),
+        2.. => Ok(ProjectDetection::Ambiguous(root)),
+        0 => {
+            let nested = monorepo_child_frameworks(project_dir);
+            if nested.len() > 1 {
+                Ok(ProjectDetection::Ambiguous(nested))
+            } else {
+                Ok(ProjectDetection::None)
+            }
+        }
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::normalize_windows_canonical_path;

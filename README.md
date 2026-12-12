@@ -87,8 +87,8 @@ prompt reads your input, not the next command:
 
 ```sh
 pickforge doctor                  # Run from your Flutter project
-pickforge init --dry-run           # Preview generated Dart MCP and workflow setup
-pickforge init                    # Apply for Claude Code, Codex and Pi
+pickforge init --dry-run                 # Auto-detect pack (or pass --pack flutter|android|base)
+pickforge init                           # Apply for Claude Code, Codex and Pi
 pickforge-lab agents install codex   # use claude-code or pi when appropriate
 pickforge-lab init --profile flutter-desktop --yes
 pickforge-lab session create --type desktop
@@ -858,8 +858,10 @@ unverified and unsupported.
 
 | Surface | Host → target | Support and limits |
 | --- | --- | --- |
-| Flutter deep integration | Linux x86_64 → Flutter Linux desktop | Verified Rust `pickforge doctor/init/evidence` and generated official Dart MCP configuration. The desktop fixture separately proved counter interaction and state-preserving hot reload through `flutter run`, not a Dart MCP reload call. Flutter and Dart must be installed. |
+| Flutter deep integration | Linux x86_64 → Flutter Linux desktop | Verified Rust `pickforge doctor/init/evidence` (`--pack flutter`, auto-detected from `pubspec.yaml`) and generated official Dart MCP configuration. The desktop fixture separately proved counter interaction and state-preserving hot reload through `flutter run`, not a Dart MCP reload call. Flutter and Dart must be installed. |
 | Flutter integration CLI | macOS arm64 → Flutter macOS fixture | Verified Rust `doctor/init/evidence` and generated Dart MCP. The fixture GUI was driven by an external sandboxed driver, not the Pickforge lab. No macOS lab support. |
+| Native Android pack | Linux x86_64 / macOS arm64 → native Android Gradle project | Framework-neutral `pickforge doctor/init/evidence` with `--pack android` (auto-detected cautiously from root Gradle + Android manifest/plugin). Requires Google's `android` CLI on `PATH`, installs the `pickforge-android` workflow skill (pairing `android` / `android skills` with Pickforge Lab), and adds no MCP server. Multi-framework monorepos require explicit `--pack <flutter\|android\|base>`. |
+| Base (framework-neutral) pack | Linux x86_64 / macOS arm64 → any non-Flutter APK or generic project | `pickforge init --pack base` (or auto-selected when no framework marker is present, including React Native roots) writes only the project receipt with no framework SDK requirement, allowing `pickforge evidence record` alongside `pickforge-lab`. |
 | Desktop lab | Linux x86_64 → isolated X11/Xvfb desktop | Verified native app journeys against the published 0.6.0 package: zenity form editing with ASCII and Unicode text, a file dialog, LibreOffice Writer scrolling and drag selection, a focus change to a second window, failed actions, pause, takeover and resume, and cancellation with cleanup, each with a recorded evidence outcome and an independent image review. Earlier packets verified Flutter fixture screenshots, clicks and teardown; Flutter hot reload was driven separately, not by the lab. Requires Xvfb, xdotool and screenshot tooling; x11vnc is needed for VNC observation. Not native Wayland (tracked in #155), not the user's existing desktop, and not certification of arbitrary desktop apps. |
 | Headed browser lab | Linux → isolated headed Chrome/Chromium | Available lab surface, but no successful browser journey is proved by these packets. Unverified for stable support. Requires desktop dependencies, Chrome/Chromium and a live browser session before the DevTools relay starts. |
 | Android APK/emulator lab | Linux x86_64 → API 37 x86_64 emulator | Verified Flutter release APK install, launch, taps, screenshots, UI tree, logcat and background/hot resume. Requires Android SDK command-line tools, platform-tools/ADB, emulator, system image, a dedicated AVD and working KVM for the tested setup. Use 3072 MiB guest RAM to reproduce the passing beta.1 setup: 2 GB failed twice, with one confirmed low-memory kill. The beta.1 3 GB result is one run, not a portable minimum or automatic default. No Android hot-reload proof. |

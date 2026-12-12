@@ -16,8 +16,10 @@ mod tools;
 pub mod transaction;
 pub mod update;
 
-pub use doctor::diagnose;
+pub use doctor::{diagnose, diagnose_with_pack};
 pub use env::Environment;
 pub use evidence::{record, EvidenceError, RecordResult};
-pub use init::{apply_init, plan_init, ApplyReport, InitPlan, InitPlanReport, InitRequest};
+pub use init::{
+    apply_init, plan_init, resolve_init_pack, ApplyReport, InitPlan, InitPlanReport, InitRequest,
+};
 pub use report::{Check, CheckStatus, DoctorReport, ProjectInfo, SCHEMA_VERSION};

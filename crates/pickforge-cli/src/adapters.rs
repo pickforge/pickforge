@@ -43,6 +43,49 @@ impl FromStr for Harness {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PackChoice {
+    Flutter,
+    Android,
+    Base,
+}
+
+impl PackChoice {
+    pub fn into_pack(self) -> IntegrationPack {
+        match self {
+            Self::Flutter => IntegrationPack::flutter(),
+            Self::Android => IntegrationPack::android(),
+            Self::Base => IntegrationPack::base(),
+        }
+    }
+}
+
+impl fmt::Display for PackChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Flutter => "flutter",
+            Self::Android => "android",
+            Self::Base => "base",
+        })
+    }
+}
+
+impl FromStr for PackChoice {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "flutter" => Ok(Self::Flutter),
+            "android" => Ok(Self::Android),
+            "base" => Ok(Self::Base),
+            _ => Err(format!(
+                "unknown pack {value:?}; expected one of: flutter, android, base"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessArgsSpec {
@@ -93,9 +136,9 @@ pub struct IntegrationPack {
 }
 
 impl IntegrationPack {
-    /// The empty pack: only the project receipt, no servers, tools, or
-    /// workflows. Not a user-facing mode; `pickforge init` always uses
-    /// [`IntegrationPack::flutter`].
+    /// Framework-neutral base pack: writes only the project receipt, with no
+    /// framework MCP server, CLI requirement, or framework skill. Works for any
+    /// non-Flutter APK, React Native, or generic project.
     pub fn base() -> Self {
         Self {
             name: "pickforge-base".into(),
@@ -130,20 +173,25 @@ impl IntegrationPack {
                 name: "pickforge-flutter".into(),
                 content: include_bytes!("../assets/skills/pickforge-flutter/SKILL.md").to_vec(),
                 ownership_marker: "<!-- pickforge-managed: pickforge-flutter -->".into(),
-                targets: vec![
-                    WorkflowTargetSpec {
-                        harness: Harness::ClaudeCode,
-                        root: WorkflowRoot::ClaudeSkills,
-                    },
-                    WorkflowTargetSpec {
-                        harness: Harness::Codex,
-                        root: WorkflowRoot::SharedAgentSkills,
-                    },
-                    WorkflowTargetSpec {
-                        harness: Harness::Pi,
-                        root: WorkflowRoot::SharedAgentSkills,
-                    },
-                ],
+                targets: default_workflow_targets(),
+            }],
+        }
+    }
+
+    /// Native Android pack: requires Google's `android` CLI and installs one
+    /// short workflow skill that pairs `android` / `android skills` with
+    /// Pickforge Lab and evidence recording.
+    pub fn android() -> Self {
+        Self {
+            name: "pickforge-android".into(),
+            version: 1,
+            mcp_servers: Vec::new(),
+            required_tools: vec!["android".into()],
+            workflows: vec![WorkflowSpec {
+                name: "pickforge-android".into(),
+                content: include_bytes!("../assets/skills/pickforge-android/SKILL.md").to_vec(),
+                ownership_marker: "<!-- pickforge-managed: pickforge-android -->".into(),
+                targets: default_workflow_targets(),
             }],
         }
     }
@@ -280,6 +328,23 @@ pub enum AdapterError {
         "Codex config manages {0} outside the Pickforge block; move or remove that entry first"
     )]
     ManagedTableOutsideBlock(String),
+}
+
+fn default_workflow_targets() -> Vec<WorkflowTargetSpec> {
+    vec![
+        WorkflowTargetSpec {
+            harness: Harness::ClaudeCode,
+            root: WorkflowRoot::ClaudeSkills,
+        },
+        WorkflowTargetSpec {
+            harness: Harness::Codex,
+            root: WorkflowRoot::SharedAgentSkills,
+        },
+        WorkflowTargetSpec {
+            harness: Harness::Pi,
+            root: WorkflowRoot::SharedAgentSkills,
+        },
+    ]
 }
 
 fn server_args(server: &McpServerSpec, harness: Harness) -> Vec<String> {

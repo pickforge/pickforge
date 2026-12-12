@@ -290,7 +290,10 @@ fn init_is_the_flutter_integration_by_default_and_requires_dart() {
         !help_text.contains("mobile-integration-alpha"),
         "{help_text}"
     );
-    assert!(help_text.contains("Flutter integration"), "{help_text}");
+    assert!(
+        help_text.contains("Pickforge integration") && help_text.contains("--pack"),
+        "{help_text}"
+    );
 
     // No `dart` on PATH: the Flutter pack is required, so init refuses before
     // writing anything. (`fake_bin` accumulates tools under the same root, so
@@ -494,4 +497,230 @@ fn evidence_record_supports_stdin_path_human_json_and_errors() {
         status_before
     );
     assert_eq!(snapshot_without_git(&project_dir), project_before);
+}
+
+fn android_project(root: &Path, name: &str) -> PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(dir.join("app/src/main")).unwrap();
+    std::fs::write(
+        dir.join("settings.gradle.kts"),
+        "rootProject.name = \"Demo\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app/src/main/AndroidManifest.xml"),
+        "<manifest package=\"com.example.demo\"/>\n",
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn non_flutter_apk_and_react_native_projects_use_base_pack_and_record_evidence() {
+    let temp = TempDir::new().unwrap();
+    let rn_project = temp.path().join("rn-app");
+    std::fs::create_dir_all(rn_project.join("android/app/src/main")).unwrap();
+    std::fs::write(rn_project.join("package.json"), "{\"name\":\"rn-app\"}\n").unwrap();
+    std::fs::write(
+        rn_project.join("android/settings.gradle"),
+        "rootProject.name='rn'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        rn_project.join("android/app/src/main/AndroidManifest.xml"),
+        "<manifest package=\"com.example.rn\"/>\n",
+    )
+    .unwrap();
+
+    // Cautious detection must NOT misclassify React Native's android/ subfolder as native Android.
+    let init = pickforge(temp.path(), &[])
+        .args(["init", "--json", "--project-dir"])
+        .arg(&rn_project)
+        .assert()
+        .success();
+    let init_json: serde_json::Value = serde_json::from_slice(&init.get_output().stdout).unwrap();
+    assert_eq!(init_json["plan"]["pack"]["name"], "pickforge-base");
+    assert_eq!(init_json["outcome"]["outcome"], "success");
+
+    // Doctor with --pack base succeeds when at least one harness is present.
+    let doc = pickforge(temp.path(), &["claude"])
+        .args(["doctor", "--pack", "base", "--json", "--project-dir"])
+        .arg(&rn_project)
+        .assert()
+        .success();
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc.get_output().stdout).unwrap();
+    assert_eq!(doc_json["ready"], true);
+    assert_eq!(doc_json["project"]["framework"], "base");
+
+    // Evidence recording works without Flutter.
+    let input = serde_json::json!({
+        "schemaVersion": 4,
+        "scenario": "APK launch check",
+        "outcome": "passed",
+        "before": {"summary": "Cold start", "observations": [], "artifacts": []},
+        "after": {"summary": "Home screen visible", "observations": [], "artifacts": []},
+        "sourceChanges": [],
+        "checks": [],
+        "limitations": []
+    })
+    .to_string();
+    let rec = pickforge(temp.path(), &[])
+        .args(["evidence", "record", "--json", "--project-dir"])
+        .arg(&rn_project)
+        .write_stdin(input.as_bytes())
+        .assert()
+        .success();
+    let rec_json: serde_json::Value = serde_json::from_slice(&rec.get_output().stdout).unwrap();
+    assert!(rec_json["runId"].as_str().unwrap().ends_with("-base"));
+    let report = std::fs::read_to_string(rec_json["reportPath"].as_str().unwrap()).unwrap();
+    assert!(report.starts_with("# Pickforge evidence: APK launch check\n"));
+}
+
+#[test]
+fn native_android_pack_detects_requires_android_cli_installs_skill_and_records_evidence() {
+    let temp = TempDir::new().unwrap();
+    let project_dir = android_project(temp.path(), "native-android");
+
+    // Missing `android` CLI gives an actionable diagnostic and writes nothing.
+    let missing = pickforge(temp.path(), &[])
+        .args(["init", "--project-dir"])
+        .arg(&project_dir)
+        .assert()
+        .code(1);
+    let missing_out = String::from_utf8_lossy(&missing.get_output().stdout);
+    assert!(
+        missing_out.contains("requires android on PATH")
+            && missing_out.contains("Android CLI")
+            && missing_out.contains("pickforge doctor"),
+        "{missing_out}"
+    );
+    assert!(!temp.path().join("state").exists());
+
+    // Doctor reports android framework and checks android + adb.
+    let doc = pickforge(temp.path(), &["android", "adb", "codex"])
+        .args(["doctor", "--json", "--project-dir"])
+        .arg(&project_dir)
+        .assert()
+        .success();
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc.get_output().stdout).unwrap();
+    assert_eq!(doc_json["ready"], true);
+    assert_eq!(doc_json["project"]["framework"], "android");
+
+    // Init installs pickforge-android skill and receipt without creating MCP server configs.
+    let init = pickforge(temp.path(), &["android"])
+        .args(["init", "--harness", "codex", "--json", "--project-dir"])
+        .arg(&project_dir)
+        .assert()
+        .success();
+    let init_json: serde_json::Value = serde_json::from_slice(&init.get_output().stdout).unwrap();
+    assert_eq!(init_json["plan"]["pack"]["name"], "pickforge-android");
+    assert_eq!(init_json["plan"]["actions"].as_array().unwrap().len(), 2);
+    assert!(temp
+        .path()
+        .join("home/.agents/skills/pickforge-android/SKILL.md")
+        .is_file());
+    assert!(!temp.path().join("home/.codex/config.toml").exists());
+
+    // Evidence recording works for pickforge-android.
+    let input = serde_json::json!({
+        "schemaVersion": 4,
+        "scenario": "Native Android settings toggle",
+        "outcome": "passed",
+        "before": {"summary": "Off", "observations": [], "artifacts": []},
+        "after": {"summary": "On", "observations": [], "artifacts": []},
+        "sourceChanges": [],
+        "checks": [],
+        "limitations": []
+    })
+    .to_string();
+    let rec = pickforge(temp.path(), &[])
+        .args(["evidence", "record", "--project-dir"])
+        .arg(&project_dir)
+        .write_stdin(input.as_bytes())
+        .assert()
+        .success();
+    let rec_out = String::from_utf8_lossy(&rec.get_output().stdout);
+    assert!(
+        rec_out.contains("recorded Android evidence run"),
+        "{rec_out}"
+    );
+    assert!(rec_out.contains("-android"), "{rec_out}");
+}
+
+#[test]
+fn monorepo_and_hybrid_projects_require_explicit_pack_while_flutter_android_subdir_stays_flutter() {
+    let temp = TempDir::new().unwrap();
+
+    // 1. Standard Flutter repo with android/ subdir detects uniquely as flutter.
+    let flutter_with_android = flutter_project(temp.path());
+    std::fs::create_dir_all(flutter_with_android.join("android/app/src/main")).unwrap();
+    std::fs::write(
+        flutter_with_android.join("android/settings.gradle"),
+        "include ':app'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        flutter_with_android.join("android/app/src/main/AndroidManifest.xml"),
+        "<manifest package=\"com.example.flutter\"/>\n",
+    )
+    .unwrap();
+    let fl = pickforge(temp.path(), &["dart"])
+        .args(["init", "--dry-run", "--json", "--project-dir"])
+        .arg(&flutter_with_android)
+        .assert()
+        .success();
+    let fl_json: serde_json::Value = serde_json::from_slice(&fl.get_output().stdout).unwrap();
+    assert_eq!(fl_json["plan"]["pack"]["name"], "pickforge-flutter");
+
+    // 2. Monorepo root with both flutter-app/ and android-app/ asks for explicit --pack.
+    let mono = temp.path().join("monorepo");
+    std::fs::create_dir_all(mono.join("flutter-app")).unwrap();
+    std::fs::write(mono.join("flutter-app/pubspec.yaml"), FLUTTER_PUBSPEC).unwrap();
+    android_project(&mono, "android-app");
+
+    let amb = pickforge(temp.path(), &["dart", "android"])
+        .args(["init", "--project-dir"])
+        .arg(&mono)
+        .assert()
+        .code(1);
+    let amb_out = String::from_utf8_lossy(&amb.get_output().stdout);
+    assert!(
+        amb_out.contains("multiple frameworks detected")
+            && amb_out.contains("--pack <flutter|android|base>"),
+        "{amb_out}"
+    );
+    assert!(!temp.path().join("state").exists());
+
+    // Explicit --pack resolves the monorepo cleanly.
+    let explicit = pickforge(temp.path(), &["android"])
+        .args([
+            "init",
+            "--dry-run",
+            "--pack",
+            "android",
+            "--json",
+            "--project-dir",
+        ])
+        .arg(&mono)
+        .assert()
+        .success();
+    let explicit_json: serde_json::Value =
+        serde_json::from_slice(&explicit.get_output().stdout).unwrap();
+    assert_eq!(explicit_json["plan"]["pack"]["name"], "pickforge-android");
+
+    // 3. Hybrid root with both pubspec.yaml and root Gradle Android also asks for --pack.
+    let hybrid = android_project(temp.path(), "hybrid");
+    std::fs::write(hybrid.join("pubspec.yaml"), FLUTTER_PUBSPEC).unwrap();
+    let hybrid_amb = pickforge(temp.path(), &["dart", "android"])
+        .args(["doctor", "--json", "--project-dir"])
+        .arg(&hybrid)
+        .assert()
+        .code(1);
+    let hybrid_json: serde_json::Value =
+        serde_json::from_slice(&hybrid_amb.get_output().stdout).unwrap();
+    assert_eq!(hybrid_json["ready"], false);
+    assert!(hybrid_json["checks"][1]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("multiple frameworks detected"));
 }

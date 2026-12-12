@@ -6,21 +6,34 @@
 
 use std::path::Path;
 
+use crate::adapters::PackChoice;
 use crate::env::Environment;
 use crate::project::{
-    canonical_project_path, derive_project_id, detect_flutter, FrameworkError, ProjectIdentityError,
+    canonical_project_path, derive_project_id, detect_flutter, detect_project_framework, Framework,
+    FrameworkError, ProjectDetection, ProjectIdentityError,
 };
 use crate::report::{Check, CheckStatus, DoctorReport, ProjectInfo};
 use crate::state::{project_state_dir, state_root, StateError, HOME_ENV_VAR};
 
-/// Required build tools, in report order.
-const REQUIRED_TOOLS: [&str; 2] = ["flutter", "dart"];
+/// Required build tools per framework, in report order.
+const FLUTTER_TOOLS: [&str; 2] = ["flutter", "dart"];
+const ANDROID_TOOLS: [&str; 2] = ["android", "adb"];
 /// Supported agent harnesses, in report order. At least one must exist.
 const HARNESSES: [&str; 3] = ["claude", "codex", "pi"];
 
 /// Diagnose `project_dir` against `env`, returning a fully resolved report.
 /// Never panics and never mutates anything.
 pub fn diagnose(project_dir: &Path, env: &Environment) -> DoctorReport {
+    diagnose_with_pack(project_dir, env, None)
+}
+
+/// Diagnose `project_dir` against `env` using an explicit `--pack` choice or
+/// cautious framework detection. Never panics and never mutates anything.
+pub fn diagnose_with_pack(
+    project_dir: &Path,
+    env: &Environment,
+    explicit_pack: Option<PackChoice>,
+) -> DoctorReport {
     let canonical = canonical_project_path(project_dir);
     let project_id = derive_project_id(&canonical);
     let mut checks = Vec::new();
@@ -33,14 +46,11 @@ pub fn diagnose(project_dir: &Path, env: &Environment) -> DoctorReport {
         is_directory,
     ));
 
-    let framework = if is_directory {
-        detect_flutter(&canonical)
-    } else {
-        Err(FrameworkError::PubspecMissing)
-    };
-    checks.push(framework_check(&canonical, &framework));
+    let (framework_name, fw_check, required_tools) =
+        resolve_framework_check(&canonical, is_directory, explicit_pack);
+    checks.push(fw_check);
 
-    for tool in REQUIRED_TOOLS {
+    for tool in required_tools {
         checks.push(required_tool_check(env, tool));
     }
     let mut found_harnesses = Vec::new();
@@ -68,11 +78,129 @@ pub fn diagnose(project_dir: &Path, env: &Environment) -> DoctorReport {
     DoctorReport::new(
         ProjectInfo {
             path: canonical.to_string_lossy().to_string(),
-            framework: framework.is_ok().then(|| "flutter".to_string()),
+            framework: framework_name,
             project_id: project_id.ok(),
             state_dir,
         },
         checks,
+    )
+}
+
+fn resolve_framework_check(
+    canonical: &Path,
+    is_directory: bool,
+    explicit_pack: Option<PackChoice>,
+) -> (Option<String>, Check, &'static [&'static str]) {
+    if !is_directory {
+        let check = Check::new(
+            "project.framework",
+            CheckStatus::Fail,
+            "no project framework detected",
+        )
+        .with_detail(format!("{}: directory unavailable", canonical.display()))
+        .with_remediation("point --project-dir at an accessible project directory");
+        return (None, check, &FLUTTER_TOOLS);
+    }
+    match explicit_pack {
+        Some(PackChoice::Flutter) => match detect_flutter(canonical) {
+            Ok(()) => (
+                Some("flutter".to_string()),
+                Check::new(
+                    "project.framework",
+                    CheckStatus::Pass,
+                    "Flutter project detected (pubspec.yaml declares the Flutter SDK)",
+                ),
+                &FLUTTER_TOOLS,
+            ),
+            Err(error) => (None, flutter_error_check(canonical, &error), &FLUTTER_TOOLS),
+        },
+        Some(PackChoice::Android) => (
+            Some("android".to_string()),
+            Check::new(
+                "project.framework",
+                CheckStatus::Pass,
+                "native Android pack selected (--pack android)",
+            ),
+            &ANDROID_TOOLS,
+        ),
+        Some(PackChoice::Base) => (
+            Some("base".to_string()),
+            Check::new(
+                "project.framework",
+                CheckStatus::Pass,
+                "framework-neutral base pack selected (--pack base)",
+            ),
+            &[],
+        ),
+        None => auto_framework_check(canonical),
+    }
+}
+
+fn auto_framework_check(canonical: &Path) -> (Option<String>, Check, &'static [&'static str]) {
+    match detect_project_framework(canonical) {
+        Ok(ProjectDetection::Single(Framework::Flutter)) => (
+            Some("flutter".to_string()),
+            Check::new(
+                "project.framework",
+                CheckStatus::Pass,
+                "Flutter project detected (pubspec.yaml declares the Flutter SDK)",
+            ),
+            &FLUTTER_TOOLS,
+        ),
+        Ok(ProjectDetection::Single(Framework::Android)) => (
+            Some("android".to_string()),
+            Check::new(
+                "project.framework",
+                CheckStatus::Pass,
+                "Native Android project detected (Gradle + Android manifest/plugin)",
+            ),
+            &ANDROID_TOOLS,
+        ),
+        Ok(ProjectDetection::Ambiguous(found)) => {
+            let names = found
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let check = Check::new(
+                "project.framework",
+                CheckStatus::Fail,
+                format!("multiple frameworks detected ({names})"),
+            )
+            .with_remediation(
+                "pass --pack <flutter|android|base> or point --project-dir at one app",
+            );
+            (None, check, &[])
+        }
+        Ok(ProjectDetection::None) => {
+            let check = Check::new(
+                "project.framework",
+                CheckStatus::Fail,
+                "no Flutter or native Android project detected",
+            )
+            .with_detail(format!("{}: no supported framework marker", canonical.display()))
+            .with_remediation(
+                "run against a Flutter or native Android project, or pass --pack base for another APK/project",
+            );
+            (None, check, &FLUTTER_TOOLS)
+        }
+        Err(error) => (None, flutter_error_check(canonical, &error), &FLUTTER_TOOLS),
+    }
+}
+
+fn flutter_error_check(canonical: &Path, error: &FrameworkError) -> Check {
+    Check::new(
+        "project.framework",
+        CheckStatus::Fail,
+        "no Flutter project detected",
+    )
+    .with_detail(format!(
+        "{}: {error}",
+        canonical.join("pubspec.yaml").display()
+    ))
+    .with_remediation(
+        "run this against a Flutter app whose pubspec.yaml has \
+         dependencies.flutter.sdk: flutter",
     )
 }
 
@@ -89,37 +217,23 @@ fn directory_check(canonical: &Path, error: Option<&std::io::Error>, is_director
             CheckStatus::Fail,
             format!("project path is not a directory: {display}"),
         )
-        .with_remediation("point --project-dir at a Flutter project directory"),
+        .with_remediation("point --project-dir at a project directory"),
         (Some(error), _) => Check::new(
             "project.directory",
             CheckStatus::Fail,
             format!("project directory could not be accessed: {display}"),
         )
         .with_detail(error.to_string())
-        .with_remediation("point --project-dir at an accessible Flutter project directory"),
+        .with_remediation("point --project-dir at an accessible project directory"),
     }
 }
 
-fn framework_check(canonical: &Path, framework: &Result<(), FrameworkError>) -> Check {
-    match framework {
-        Ok(()) => Check::new(
-            "project.framework",
-            CheckStatus::Pass,
-            "Flutter project detected (pubspec.yaml declares the Flutter SDK)",
-        ),
-        Err(error) => Check::new(
-            "project.framework",
-            CheckStatus::Fail,
-            "no Flutter project detected",
-        )
-        .with_detail(format!(
-            "{}: {error}",
-            canonical.join("pubspec.yaml").display()
-        ))
-        .with_remediation(
-            "run this against a Flutter app whose pubspec.yaml has \
-             dependencies.flutter.sdk: flutter",
-        ),
+fn tool_remediation(tool: &str) -> &'static str {
+    match tool {
+        "flutter" | "dart" => "install the Flutter SDK and put its bin directory on PATH",
+        "android" => "install Google's Android CLI (https://developer.android.com/tools/android-cli) and put it on PATH",
+        "adb" => "install Android SDK platform-tools and put adb on PATH",
+        _ => "install the required tool and put it on PATH",
     }
 }
 
@@ -136,7 +250,7 @@ fn required_tool_check(env: &Environment, tool: &str) -> Check {
             CheckStatus::Fail,
             format!("{tool} not found on PATH"),
         )
-        .with_remediation("install the Flutter SDK and put its bin directory on PATH"),
+        .with_remediation(tool_remediation(tool)),
     }
 }
 
