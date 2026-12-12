@@ -55,13 +55,18 @@ fi
 read_app_locales() {
   local raw
   raw="$(adb -s "$SERIAL" shell cmd locale get-app-locales "$PKG" 2>/dev/null | tr -d '\r')" || return 1
+  [[ "$raw" == *"["*"]"* ]] || return 1
   printf '%s' "$raw" | sed -n 's/.*\[\([^]]*\)\].*/\1/p' | tr -d ' '
 }
 
 ORIG_FONT_SCALE="$(adb -s "$SERIAL" shell settings get system font_scale | tr -d '\r')"
 ORIG_NIGHT="$(adb -s "$SERIAL" shell cmd uimode night | awk '{print $NF}' | tr -d '\r')"
 ORIG_FORCE_RTL="$(adb -s "$SERIAL" shell settings get global debug.force_rtl | tr -d '\r')"
-ORIG_APP_LOCALES="$(read_app_locales || true)"
+HAVE_ORIG_APP_LOCALES=0
+ORIG_APP_LOCALES=""
+if ORIG_APP_LOCALES="$(read_app_locales)"; then
+  HAVE_ORIG_APP_LOCALES=1
+fi
 
 CHANGED_DEVICE_STATE=0
 CHANGED_FONT_SCALE=0
@@ -127,8 +132,9 @@ pickforge-lab android device-state --session "$SESSION" --json
 # ... run journey, capture screenshot + UI tree + logcat ...
 
 # Case 2: Unfolded foldable (or --display-preset unfolded on a Resizable AVD)
-CHANGED_DEVICE_STATE=1
+# Arm --reset only after the fold mutation succeeds and records its baseline.
 pickforge-lab android device-state --session "$SESSION" --fold unfolded
+CHANGED_DEVICE_STATE=1
 pickforge-lab android device-state --session "$SESSION" --json
 # ... run journey, capture screenshot + UI tree + logcat ...
 pickforge-lab android device-state --session "$SESSION" --reset
@@ -139,7 +145,8 @@ CHANGED_FONT_SCALE=1
 adb -s "$SERIAL" shell settings put system font_scale 2.0
 CHANGED_NIGHT=1
 adb -s "$SERIAL" shell cmd uimode night yes
-if adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" --locales ar-EG; then
+if [[ "$HAVE_ORIG_APP_LOCALES" -eq 1 ]] && \
+  adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" --locales ar-EG; then
   CHANGED_APP_LOCALES=1
 else
   CHANGED_FORCE_RTL=1
@@ -179,13 +186,18 @@ fi
 read_app_locales() {
   local raw
   raw="$(adb -s "$SERIAL" shell cmd locale get-app-locales "$PKG" 2>/dev/null | tr -d '\r')" || return 1
+  [[ "$raw" == *"["*"]"* ]] || return 1
   printf '%s' "$raw" | sed -n 's/.*\[\([^]]*\)\].*/\1/p' | tr -d ' '
 }
 
 ORIG_FONT_SCALE="$(adb -s "$SERIAL" shell settings get system font_scale | tr -d '\r')"
 ORIG_NIGHT="$(adb -s "$SERIAL" shell cmd uimode night | awk '{print $NF}' | tr -d '\r')"
 ORIG_FORCE_RTL="$(adb -s "$SERIAL" shell settings get global debug.force_rtl | tr -d '\r')"
-ORIG_APP_LOCALES="$(read_app_locales || true)"
+HAVE_ORIG_APP_LOCALES=0
+ORIG_APP_LOCALES=""
+if ORIG_APP_LOCALES="$(read_app_locales)"; then
+  HAVE_ORIG_APP_LOCALES=1
+fi
 
 CHANGED_DEVICE_STATE=0
 CHANGED_FONT_SCALE=0
@@ -250,8 +262,9 @@ trap reset_state EXIT
 maestro --device "$SERIAL" test "$FLOW"
 
 # 2. Unfolded foldable
-CHANGED_DEVICE_STATE=1
+# Arm --reset only after the fold mutation succeeds and records its baseline.
 pickforge-lab android device-state --session "$SESSION" --fold unfolded
+CHANGED_DEVICE_STATE=1
 maestro --device "$SERIAL" test "$FLOW"
 pickforge-lab android device-state --session "$SESSION" --reset
 CHANGED_DEVICE_STATE=0
@@ -261,7 +274,8 @@ CHANGED_FONT_SCALE=1
 adb -s "$SERIAL" shell settings put system font_scale 2.0
 CHANGED_NIGHT=1
 adb -s "$SERIAL" shell cmd uimode night yes
-if adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" --locales ar-EG; then
+if [[ "$HAVE_ORIG_APP_LOCALES" -eq 1 ]] && \
+  adb -s "$SERIAL" shell cmd locale set-app-locales "$PKG" --locales ar-EG; then
   CHANGED_APP_LOCALES=1
 else
   CHANGED_FORCE_RTL=1
