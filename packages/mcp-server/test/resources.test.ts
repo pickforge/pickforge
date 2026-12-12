@@ -99,6 +99,29 @@ describe("resource listing", () => {
     );
     expect(uris).toContain(`pickforge://runs/${RUN_ID}/logs/app.log`);
     expect(uris).toContain(`pickforge://sessions/${sessionId}/status`);
+    expect(uris).toContain("brontes://runs");
+    expect(uris).toContain(`brontes://runs/${RUN_ID}/manifest`);
+    expect(uris).toContain(`brontes://runs/${RUN_ID}/actions`);
+    expect(uris).toContain(`brontes://runs/${RUN_ID}/report`);
+    expect(uris).toContain(`brontes://runs/${RUN_ID}/screenshots/screenshot.png`);
+    expect(uris).toContain(`brontes://runs/${RUN_ID}/logs/app.log`);
+    expect(uris).toContain(`brontes://sessions/${sessionId}/status`);
+  });
+
+  it("reads brontes:// resource aliases with identical redaction and data", async () => {
+    const manifestRes = await lab.client.readResource({
+      uri: `brontes://runs/${RUN_ID}/manifest`,
+    });
+    expect(JSON.parse(first(manifestRes.contents).text as string).runId).toBe(RUN_ID);
+    const logRes = await lab.client.readResource({
+      uri: `brontes://runs/${RUN_ID}/logs/app.log`,
+    });
+    expect(first(logRes.contents).text as string).toContain("[REDACTED]");
+    expect(first(logRes.contents).text as string).not.toContain(PLANTED_TOKEN);
+    const statusRes = await lab.client.readResource({
+      uri: `brontes://sessions/${sessionId}/status`,
+    });
+    expect(JSON.parse(first(statusRes.contents).text as string).id).toBe(sessionId);
   });
 });
 

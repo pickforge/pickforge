@@ -209,10 +209,16 @@ async function listRunFiles(
   return entries;
 }
 
-function registerResource1(server: McpServer, ctx: ServerContext): void {
+type ResourceScheme = "pickforge" | "brontes";
+
+function resourceName(scheme: ResourceScheme, base: string): string {
+  return scheme === "pickforge" ? base : `${scheme}-${base}`;
+}
+
+function registerResource1(server: McpServer, ctx: ServerContext, scheme: ResourceScheme): void {
   server.registerResource(
-    "runs",
-    "pickforge://runs",
+    resourceName(scheme, "runs"),
+    `${scheme}://runs`,
     {
       title: "Pickforge runs",
       description: "Index of recorded runs (see pickforge-lab doctor for the resolved storage path)",
@@ -234,15 +240,15 @@ function registerResource1(server: McpServer, ctx: ServerContext): void {
   );
 }
 
-function registerResource2(server: McpServer, ctx: ServerContext): void {
+function registerResource2(server: McpServer, ctx: ServerContext, scheme: ResourceScheme): void {
   server.registerResource(
-    "run-manifest",
-    new ResourceTemplate("pickforge://runs/{runId}/manifest", {
+    resourceName(scheme, "run-manifest"),
+    new ResourceTemplate(`${scheme}://runs/{runId}/manifest`, {
       list: async () => ({
         resources: (
           await (await openRunCatalog(ctx.projectDir, ctx.env)).list()
         ).map(({ manifest }) => ({
-          uri: `pickforge://runs/${manifest.runId}/manifest`,
+          uri: `${scheme}://runs/${manifest.runId}/manifest`,
           name: `Run ${manifest.runId} manifest`,
           mimeType: "application/json",
         })),
@@ -273,14 +279,14 @@ function registerResource2(server: McpServer, ctx: ServerContext): void {
   );
 }
 
-function registerResource3(server: McpServer, ctx: ServerContext): void {
+function registerResource3(server: McpServer, ctx: ServerContext, scheme: ResourceScheme): void {
   server.registerResource(
-    "run-actions",
-    new ResourceTemplate("pickforge://runs/{runId}/actions", {
+    resourceName(scheme, "run-actions"),
+    new ResourceTemplate(`${scheme}://runs/{runId}/actions`, {
       list: async () => ({
         resources: (await listEvidenceRunFiles(ctx, EVIDENCE_ACTION_LOG)).map(
           (runId) => ({
-            uri: `pickforge://runs/${runId}/actions`,
+            uri: `${scheme}://runs/${runId}/actions`,
             name: `Run ${runId} actions`,
             mimeType: "application/json",
           }),
@@ -328,14 +334,14 @@ function registerResource3(server: McpServer, ctx: ServerContext): void {
   );
 }
 
-function registerResource4(server: McpServer, ctx: ServerContext): void {
+function registerResource4(server: McpServer, ctx: ServerContext, scheme: ResourceScheme): void {
   server.registerResource(
-    "run-report",
-    new ResourceTemplate("pickforge://runs/{runId}/report", {
+    resourceName(scheme, "run-report"),
+    new ResourceTemplate(`${scheme}://runs/{runId}/report`, {
       list: async () => ({
         resources: (await listEvidenceRunFiles(ctx, EVIDENCE_REPORT)).map(
           (runId) => ({
-            uri: `pickforge://runs/${runId}/report`,
+            uri: `${scheme}://runs/${runId}/report`,
             name: `Run ${runId} HTML report`,
             mimeType: "text/html",
           }),
@@ -373,13 +379,13 @@ function registerResource4(server: McpServer, ctx: ServerContext): void {
   );
 }
 
-function registerResource5(server: McpServer, ctx: ServerContext): void {
+function registerResource5(server: McpServer, ctx: ServerContext, scheme: ResourceScheme): void {
   server.registerResource(
-    "run-screenshot",
-    new ResourceTemplate("pickforge://runs/{runId}/screenshots/{name}", {
+    resourceName(scheme, "run-screenshot"),
+    new ResourceTemplate(`${scheme}://runs/{runId}/screenshots/{name}`, {
       list: async () => ({
         resources: (await listRunFiles(ctx, "screenshots")).map((entry) => ({
-          uri: `pickforge://runs/${entry.runId}/screenshots/${entry.name}`,
+          uri: `${scheme}://runs/${entry.runId}/screenshots/${entry.name}`,
           name: `Run ${entry.runId} screenshot ${entry.name}`,
           mimeType: "image/png",
         })),
@@ -448,13 +454,13 @@ function registerResource5(server: McpServer, ctx: ServerContext): void {
   );
 }
 
-function registerResource6(server: McpServer, ctx: ServerContext): void {
+function registerResource6(server: McpServer, ctx: ServerContext, scheme: ResourceScheme): void {
   server.registerResource(
-    "run-log",
-    new ResourceTemplate("pickforge://runs/{runId}/logs/{name}", {
+    resourceName(scheme, "run-log"),
+    new ResourceTemplate(`${scheme}://runs/{runId}/logs/{name}`, {
       list: async () => ({
         resources: (await listRunFiles(ctx, "logs")).map((entry) => ({
-          uri: `pickforge://runs/${entry.runId}/logs/${entry.name}`,
+          uri: `${scheme}://runs/${entry.runId}/logs/${entry.name}`,
           name: `Run ${entry.runId} log ${entry.name}`,
           mimeType: "text/plain",
         })),
@@ -515,13 +521,13 @@ function registerResource6(server: McpServer, ctx: ServerContext): void {
   );
 }
 
-function registerResource7(server: McpServer, ctx: ServerContext): void {
+function registerResource7(server: McpServer, ctx: ServerContext, scheme: ResourceScheme): void {
   server.registerResource(
-    "session-status",
-    new ResourceTemplate("pickforge://sessions/{sessionId}/status", {
+    resourceName(scheme, "session-status"),
+    new ResourceTemplate(`${scheme}://sessions/{sessionId}/status`, {
       list: async () => ({
         resources: (await listSessions(ctx.env)).map((record) => ({
-          uri: `pickforge://sessions/${record.id}/status`,
+          uri: `${scheme}://sessions/${record.id}/status`,
           name: `Session ${record.id} status`,
           mimeType: "application/json",
         })),
@@ -553,11 +559,13 @@ function registerResource7(server: McpServer, ctx: ServerContext): void {
 }
 
 export function registerResources(server: McpServer, ctx: ServerContext): void {
-  registerResource1(server, ctx);
-  registerResource2(server, ctx);
-  registerResource3(server, ctx);
-  registerResource4(server, ctx);
-  registerResource5(server, ctx);
-  registerResource6(server, ctx);
-  registerResource7(server, ctx);
+  for (const scheme of ["pickforge", "brontes"] as const) {
+    registerResource1(server, ctx, scheme);
+    registerResource2(server, ctx, scheme);
+    registerResource3(server, ctx, scheme);
+    registerResource4(server, ctx, scheme);
+    registerResource5(server, ctx, scheme);
+    registerResource6(server, ctx, scheme);
+    registerResource7(server, ctx, scheme);
+  }
 }

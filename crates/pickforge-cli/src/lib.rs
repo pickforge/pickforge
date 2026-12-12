@@ -14,6 +14,7 @@ pub mod report;
 pub mod state;
 mod tools;
 pub mod transaction;
+pub mod update;
 
 pub use doctor::diagnose;
 pub use env::Environment;

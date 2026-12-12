@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-/// The only state-root override in this PR.
+/// The primary state-root override for Pickforge Brontes.
+pub const BRONTES_HOME_ENV_VAR: &str = "BRONTES_HOME";
+
+/// The long-lived state-root override alias.
 pub const HOME_ENV_VAR: &str = "PICKFORGE_HOME";
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -24,18 +27,21 @@ pub enum StateError {
     NoHomeDirectory,
 }
 
-/// The state root: `PICKFORGE_HOME` when set to a non-empty absolute path,
-/// otherwise `<home>/.pickforge/pickforge`. An empty override behaves as unset.
+/// The state root: `BRONTES_HOME` when set to a non-empty absolute path,
+/// falling back to `PICKFORGE_HOME`, otherwise `<home>/.pickforge/pickforge`.
+/// An empty override behaves as unset.
 pub fn state_root(env: &crate::env::Environment) -> Result<PathBuf, StateError> {
-    if let Some(raw) = env.var(HOME_ENV_VAR) {
-        if !raw.is_empty() {
-            let path = PathBuf::from(raw);
-            if !path.is_absolute() {
-                return Err(StateError::RelativeOverride(
-                    path.to_string_lossy().to_string(),
-                ));
+    for var in [BRONTES_HOME_ENV_VAR, HOME_ENV_VAR] {
+        if let Some(raw) = env.var(var) {
+            if !raw.is_empty() {
+                let path = PathBuf::from(raw);
+                if !path.is_absolute() {
+                    return Err(StateError::RelativeOverride(
+                        path.to_string_lossy().to_string(),
+                    ));
+                }
+                return Ok(path);
             }
-            return Ok(path);
         }
     }
 

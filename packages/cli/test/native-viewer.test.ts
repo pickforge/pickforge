@@ -431,6 +431,19 @@ it("detects only a graphical, version-matched native viewer", async () => {
   expect(await launcher.launch(sessionId, env)).toBeUndefined();
 });
 
+it("prefers a version-matched brontes-viewer alias over pickforge-viewer", async () => {
+  env.DISPLAY = ":45678";
+  env.PATH = fakes.binDir;
+  fakes.installViewer({ version: nativeViewerVersion });
+  const brontesViewer = path.join(fakes.binDir, "brontes-viewer");
+  fs.writeFileSync(
+    brontesViewer,
+    `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "brontes-viewer ${nativeViewerVersion}"; exit 0; fi\nif [ "$1" = "--protocol-version" ]; then echo "brontes-viewer-protocol ${nativeViewerProtocolVersion}"; exit 0; fi\nexit 1\n`,
+    { mode: 0o755 },
+  );
+  expect(await detectNativeViewer(env)).toBe(brontesViewer);
+});
+
 it("keeps TypeScript and Rust native viewer protocol versions in sync (#491)", () => {
   const protocolRs = fs.readFileSync(
     fileURLToPath(new URL("../../../crates/pickforge-viewer/src/protocol.rs", import.meta.url)),

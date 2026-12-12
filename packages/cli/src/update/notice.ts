@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { pickforgeHome, type EnvLike } from "@pickforge/lab-core";
+import { pickforgeHome, readPickforgeEnv, type EnvLike } from "@pickforge/lab-core";
 import { z } from "zod";
 import { leftBehind, lock } from "./lock.js";
 import { isNewer, latestRelease, type Fetch } from "./release.js";
@@ -10,7 +10,7 @@ const NOTICE_TIMEOUT_MS = 3_000;
 /** A lookup that stored no answer for this long is over: its command stopped or lost the state lock. */
 const LOST_LOOKUP_MS = 60_000;
 const STATE_FILE = "update-check.json";
-/** Any value of this variable turns the lookup and the notice off. */
+/** Any value of this variable (or BRONTES_NO_UPDATE_CHECK) turns the lookup and the notice off. */
 export const NO_CHECK_VAR = "PICKFORGE_NO_UPDATE_CHECK";
 
 const stateSchema = z.object({
@@ -37,7 +37,7 @@ function isSet(value: string | undefined): boolean {
  * that proxy and keep its time limit; `pickforge-lab update` does use it.
  */
 function offReason(env: EnvLike): string | undefined {
-  if (isSet(env.CI) || isSet(env[NO_CHECK_VAR])) {
+  if (isSet(env.CI) || isSet(readPickforgeEnv(env, "NO_UPDATE_CHECK"))) {
     return `CI or ${NO_CHECK_VAR} is set`;
   }
   if (env.NODE_USE_ENV_PROXY === "1" && (isSet(env.HTTPS_PROXY) || isSet(env.https_proxy))) {

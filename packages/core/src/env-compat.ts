@@ -2,11 +2,20 @@ export type EnvLike = Record<string, string | undefined>;
 
 const warnedLegacyNames = new Set<string>();
 
-/** Read a PICKFORGE_* variable, falling back to its deprecated PICKLAB_* name. */
+/**
+ * Read a BRONTES_* variable, falling back silently to PICKFORGE_* and then to
+ * its deprecated PICKLAB_* name (warning once per process).
+ */
 export function readPickforgeEnv(
   env: EnvLike,
   suffix: string,
 ): string | undefined {
+  const brontesName = `BRONTES_${suffix}`;
+  const brontes = env[brontesName];
+  if (brontes !== undefined) {
+    return brontes;
+  }
+
   const currentName = `PICKFORGE_${suffix}`;
   const current = env[currentName];
   if (current !== undefined) {
