@@ -366,6 +366,7 @@ fn open_regular_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
 enum GradleToken {
     Ident(String),
     Str(String),
+    Number,
     Punct(char),
 }
 
@@ -495,7 +496,16 @@ fn can_start_groovy_slashy(prev: Option<&GradleToken>) -> bool {
         Some(GradleToken::Ident(name)) => {
             matches!(name.as_str(), "return" | "case" | "in" | "assert" | "throw")
         }
-        Some(GradleToken::Str(_)) => false,
+        Some(GradleToken::Str(_) | GradleToken::Number) => false,
+    }
+}
+
+fn skip_gradle_number(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(&next) = chars.peek() {
+        if !(next.is_ascii_alphanumeric() || next == '_') {
+            break;
+        }
+        chars.next();
     }
 }
 
@@ -529,6 +539,10 @@ fn next_gradle_token(
     }
     if matches!(ch, '"' | '\'') {
         return Some(GradleToken::Str(read_gradle_string(chars, ch)));
+    }
+    if ch.is_ascii_digit() {
+        skip_gradle_number(chars);
+        return Some(GradleToken::Number);
     }
     if ch.is_ascii_alphabetic() || ch == '_' {
         return Some(GradleToken::Ident(read_gradle_ident(chars, ch)));

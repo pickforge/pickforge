@@ -782,7 +782,7 @@ fn monorepo_and_hybrid_projects_require_explicit_pack_while_flutter_android_subd
     assert_eq!(jvm_init_json["plan"]["pack"]["name"], "pickforge-base");
 
     // 3c. Groovy slashy strings stay base, while Groovy non-nested block comments
-    // containing `/*` still allow following Android library plugins to detect android.
+    // and numeric division still allow following Android library plugins to detect android.
     let groovy_jvm = temp.path().join("groovy-jvm");
     std::fs::create_dir_all(&groovy_jvm).unwrap();
     std::fs::write(
@@ -813,7 +813,7 @@ fn monorepo_and_hybrid_projects_require_explicit_pack_while_flutter_android_subd
     .unwrap();
     std::fs::write(
         groovy_android.join("build.gradle"),
-        "/* To start a block comment, type /* here. */\nplugins { id 'com.android.library' }\n",
+        "/* To start a block comment, type /* here. */\ndef ratio = 4 / 2\napply plugin: 'com.android.library'\n",
     )
     .unwrap();
     let groovy_android_doc = pickforge(temp.path(), &["android", "adb", "claude"])
