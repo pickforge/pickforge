@@ -558,10 +558,24 @@ function tryRedactQuotedCandidate(
 }
 
 const INCOMPLETE_UNICODE_TAIL_RE = /\\u[0-9a-f]{0,3}$/i;
+const CONSOLE_ARG_BREAK_RE = /^\r?\nArg #\d+:/;
 
-function findNextConsoleArgOrEnd(text: string, start: number): number {
-  const match = /\r?\nArg #\d+:/.exec(text.slice(start));
-  return match === null ? text.length : start + match.index;
+function isConsoleArgLineBreak(text: string, pos: number): boolean {
+  const ch = text[pos];
+  if (ch !== "\n" && ch !== "\r") return false;
+  return CONSOLE_ARG_BREAK_RE.test(text.slice(pos, pos + 20));
+}
+
+function findNextConsoleArgOrEnd(
+  text: string,
+  start: number,
+  budget: ScanBudget,
+): number {
+  for (let i = start; i < text.length; i += 1) {
+    if (--budget.remaining < 0) return -1;
+    if (isConsoleArgLineBreak(text, i)) return i;
+  }
+  return text.length;
 }
 
 function trimIncompleteJsonEscape(raw: string): string {
@@ -590,9 +604,8 @@ function tryRedactTruncatedQuotedString(
   depth: number,
   budget: ScanBudget,
 ): { replaced: string; limit: number } | undefined {
-  const limit = findNextConsoleArgOrEnd(value, start + 1);
-  budget.remaining -= limit - start;
-  if (budget.remaining < 0) return undefined;
+  const limit = findNextConsoleArgOrEnd(value, start + 1, budget);
+  if (limit < 0) return undefined;
   const raw = value.slice(start, limit);
   if (!ESCAPED_QUOTE_RE.test(raw)) return undefined;
   const repaired = trimIncompleteJsonEscape(raw);
@@ -690,12 +703,12 @@ function scanRawJsonValueEnd(
   if (ch === '"') {
     const end = skipJsonString(text, start, budget);
     if (budget.remaining < 0) return -1;
-    return end < 0 ? findNextConsoleArgOrEnd(text, start + 1) : end + 1;
+    return end < 0 ? findNextConsoleArgOrEnd(text, start + 1, budget) : end + 1;
   }
   if (ch === "{" || ch === "[") {
     const end = findBalancedJsonEnd(text, start, budget);
     if (budget.remaining < 0) return -1;
-    return end < 0 ? findNextConsoleArgOrEnd(text, start + 1) : end + 1;
+    return end < 0 ? findNextConsoleArgOrEnd(text, start + 1, budget) : end + 1;
   }
   return scanPrimitiveEnd(text, start, false);
 }
@@ -792,13 +805,13 @@ function skipEscapedJsonString(
   openLen: number,
   budget: ScanBudget,
 ): number {
-  const limit = findNextConsoleArgOrEnd(text, start + openLen);
-  for (let i = start + openLen; i < limit; i += 1) {
+  for (let i = start + openLen; i < text.length; i += 1) {
     if (--budget.remaining < 0) return -1;
+    if (isConsoleArgLineBreak(text, i)) return i;
     const closed = escapedStringCloseAt(text, i, budget);
     if (closed !== undefined) return closed;
   }
-  return limit;
+  return text.length;
 }
 
 function unescapedQuoteTokenLen(
@@ -827,13 +840,15 @@ function skipEscapedContainerString(
 function stepEscapedContainerChar(
   text: string,
   pos: number,
-  limit: number,
   stack: string[],
+  budget: ScanBudget,
 ): number | undefined {
-  if (text[pos] === '"') return pos;
+  if (text[pos] === '"' || isConsoleArgLineBreak(text, pos)) return pos;
   const step = stepBalancedDelimiter(stack, text[pos]!);
   if (step === "done") return pos + 1;
-  return step === "mismatch" ? limit : undefined;
+  return step === "mismatch"
+    ? findNextConsoleArgOrEnd(text, pos, budget)
+    : undefined;
 }
 
 function scanEscapedContainerEnd(
@@ -842,8 +857,7 @@ function scanEscapedContainerEnd(
   budget: ScanBudget,
 ): number {
   const stack: string[] = [];
-  const limit = findNextConsoleArgOrEnd(text, start + 1);
-  for (let i = start; i < limit; i += 1) {
+  for (let i = start; i < text.length; i += 1) {
     if (--budget.remaining < 0) return -1;
     const skipped = skipEscapedContainerString(text, i, budget);
     if (skipped !== undefined) {
@@ -851,10 +865,10 @@ function scanEscapedContainerEnd(
       i = skipped - 1;
       continue;
     }
-    const done = stepEscapedContainerChar(text, i, limit, stack);
+    const done = stepEscapedContainerChar(text, i, stack, budget);
     if (done !== undefined) return done;
   }
-  return limit;
+  return text.length;
 }
 
 function scanEscapedJsonValueEnd(
