@@ -8,6 +8,7 @@ import { pngPixelDigest } from "./png.js";
 import { screenshot } from "./screenshot.js";
 import { sleep } from "./util.js";
 import { WaitScratch } from "./wait-scratch.js";
+import { captureX11RgbDigest } from "./x11-capture.js";
 
 export const DEFAULT_DESKTOP_WAIT_TIMEOUT_MS = 10_000;
 export const MAX_DESKTOP_WAIT_TIMEOUT_MS = 300_000;
@@ -90,8 +91,31 @@ async function digestFile(
   return pngPixelDigest(filePath, { env, timeoutMs });
 }
 
-/** Captures under the sample permit, then digests the file outside it. */
-async function sampleDigest(opts: DesktopWaitOptions, samplePath: string, deadline: number): Promise<string> {
+interface SampledDigest {
+  digest: string;
+  source: "x11" | "screenshot";
+}
+
+/** Captures under the sample permit, preferring direct X11 GetImage when enabled and available. */
+async function sampleDigest(
+  opts: DesktopWaitOptions,
+  samplePath: string,
+  deadline: number,
+  useX11 = true,
+): Promise<SampledDigest> {
+  if (useX11) {
+    const direct = await withSamplePermit(opts, (signal) => {
+      const timeoutMs = remainingMs(deadline);
+      observationBudget(deadline);
+      return captureX11RgbDigest(opts.display, { timeoutMs, signal });
+    });
+    if (direct !== undefined) return { digest: direct, source: "x11" };
+  }
+  return { digest: await sampleScreenshotDigest(opts, samplePath, deadline), source: "screenshot" };
+}
+
+/** Captures via the external screenshot tool, matching its cursor policy against a PNG baseline. */
+async function sampleScreenshotDigest(opts: DesktopWaitOptions, samplePath: string, deadline: number): Promise<string> {
   await withSamplePermit(opts, (signal) => {
     const timeoutMs = remainingMs(deadline);
     observationBudget(deadline);
@@ -152,40 +176,79 @@ async function timeoutResult(samples: number): Promise<DesktopWaitResult> {
   return { reason: "timeout", elapsedMs: 0, samples, sampled: true };
 }
 
+interface ChangeTracker {
+  baseline: string;
+  useX11: boolean;
+}
+
+/**
+ * Check whether `sample` represents a real pixel change against `tracker`.
+ * A `maim` baseline can include the X cursor whereas X11 GetImage omits it;
+ * confirm an X11 mismatch through the screenshot tool. If confirmation still
+ * matches the baseline, disable X11 for the rest of this wait instead of
+ * caching the mismatched X11 frame (which could have been a transient frame).
+ */
+async function isChangedSample(
+  sample: SampledDigest,
+  tracker: ChangeTracker,
+  opts: DesktopWaitOptions,
+  samplePath: string,
+  deadline: number,
+  scratch: WaitScratch,
+): Promise<"changed" | "same" | "timeout"> {
+  if (sample.digest === tracker.baseline) return "same";
+  if (sample.source !== "x11") return "changed";
+  const confirmed = await sampleScreenshotDigest(opts, samplePath, deadline);
+  await scratch.verify("sample.png");
+  if (remainingMs(deadline) <= 0) return "timeout";
+  if (confirmed !== tracker.baseline) return "changed";
+  tracker.useX11 = false;
+  return "same";
+}
+
+async function prepareBaseline(
+  opts: DesktopWaitOptions & { mode: Extract<DesktopWaitMode, { type: "changed" }> },
+  deadline: number,
+  scratch: WaitScratch,
+): Promise<{ baseline: string; samplePath: string }> {
+  observationBudget(deadline);
+  const bytes = "baseline" in opts.mode ? opts.mode.baseline :
+    await (opts.readBaseline ?? readBaselineFile)(opts.mode.baselinePath, deadline);
+  if (bytes.length > MAX_BASELINE_BYTES) throw new Error("Baseline exceeds byte limit");
+  observationBudget(deadline);
+  const baselinePath = await scratch.write("baseline.png", bytes);
+  const samplePath = await scratch.file("sample.png");
+  const baseline = await digestFile(baselinePath, deadline, opts.env);
+  await scratch.verify("baseline.png");
+  return { baseline, samplePath };
+}
+
 async function waitForChange(
   opts: DesktopWaitOptions & { mode: Extract<DesktopWaitMode, { type: "changed" }> },
   deadline: number,
   scratch: WaitScratch,
 ): Promise<DesktopWaitResult> {
-  let baseline: string;
-  let samplePath: string;
+  let prepared: { baseline: string; samplePath: string };
   try {
-    observationBudget(deadline);
-    const bytes = "baseline" in opts.mode ? opts.mode.baseline :
-      await (opts.readBaseline ?? readBaselineFile)(opts.mode.baselinePath, deadline);
-    if (bytes.length > MAX_BASELINE_BYTES) throw new Error("Baseline exceeds byte limit");
-    observationBudget(deadline);
-    const baselinePath = await scratch.write("baseline.png", bytes);
-    samplePath = await scratch.file("sample.png");
-    baseline = await digestFile(baselinePath, deadline, opts.env);
-    await scratch.verify("baseline.png");
+    prepared = await prepareBaseline(opts, deadline, scratch);
   } catch (error) {
     if (timedOutError(error)) return timeoutResult(0);
     throw error;
   }
+  const tracker: ChangeTracker = { baseline: prepared.baseline, useX11: true };
   let samples = 0;
   for (;;) {
     if (remainingMs(deadline) <= 0) return timeoutResult(samples);
     try {
       await scratch.verify("sample.png");
       await opts.busyCheck?.();
-      const digest = await sampleDigest(opts, samplePath, deadline);
+      const sample = await sampleDigest(opts, prepared.samplePath, deadline, tracker.useX11);
       await scratch.verify("sample.png");
       samples += 1;
       if (remainingMs(deadline) <= 0) return timeoutResult(samples);
-      if (digest !== baseline) {
-        return { reason: "changed", elapsedMs: 0, samples, sampled: true };
-      }
+      const outcome = await isChangedSample(sample, tracker, opts, prepared.samplePath, deadline, scratch);
+      if (outcome === "timeout") return timeoutResult(samples);
+      if (outcome === "changed") return { reason: "changed", elapsedMs: 0, samples, sampled: true };
     } catch (error) {
       if (timedOutError(error)) return timeoutResult(samples);
       throw error;
@@ -210,7 +273,7 @@ async function waitForStable(
     try {
       await scratch.verify("sample.png");
       await opts.busyCheck?.();
-      const digest = await sampleDigest(opts, samplePath, deadline);
+      const { digest } = await sampleDigest(opts, samplePath, deadline);
       await scratch.verify("sample.png");
       const now = Date.now();
       samples += 1;
