@@ -87,7 +87,7 @@ async function browserCdp(session: BrowserSessionHandle, method: string, params 
 }
 
 interface CdpClient {
-  send(method: string, params?: object): Promise<any>;
+  send(method: string, params?: object, sessionId?: string): Promise<any>;
   close(): Promise<void>;
 }
 
@@ -107,7 +107,7 @@ async function openCdpClient(session: BrowserSessionHandle): Promise<CdpClient> 
   });
   let nextId = 1;
   return {
-    send(method, params = {}) {
+    send(method, params = {}, sessionId) {
       const id = nextId++;
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error(`CDP ${method} timed out`)), 10_000);
@@ -116,7 +116,9 @@ async function openCdpClient(session: BrowserSessionHandle): Promise<CdpClient> 
           if (message.error) reject(new Error(message.error.message));
           else resolve(message.result);
         });
-        socket.send(JSON.stringify({ id, method, params }));
+        socket.send(
+          JSON.stringify(sessionId === undefined ? { id, method, params } : { id, method, params, sessionId }),
+        );
       });
     },
     async close() {
@@ -182,6 +184,21 @@ function chromeBrowserProcess(session: BrowserSessionHandle): { pid: number; arg
     }
   }
   return undefined;
+}
+
+async function openCommittedPage(client: CdpClient, url: string): Promise<void> {
+  const { targetId } = await client.send("Target.createTarget", { url });
+  const { sessionId } = await client.send("Target.attachToTarget", { targetId, flatten: true });
+  try {
+    // Target.getTargets reports the pending URL before NavigationController commits it;
+    // Browser.close only persists committed navigations into the profile's Session_* file (#507).
+    await vi.waitFor(async () => {
+      const { currentIndex, entries } = await client.send("Page.getNavigationHistory", {}, sessionId);
+      expect(entries[currentIndex]?.url).toBe(url);
+    }, { timeout: 10_000, interval: 50 });
+  } finally {
+    await client.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+  }
 }
 
 async function pageUrls(client: CdpClient): Promise<string[]> {
@@ -322,7 +339,7 @@ describe.skipIf(!ready)("real headed Chrome under Xvfb", () => {
             name: "pickforge_handoff", value: "kept", domain: "example.test", path: "/",
             expires: Math.floor(Date.now() / 1000) + 3600,
           }] });
-          for (const url of urls) await before.send("Target.createTarget", { url });
+          for (const url of urls) await openCommittedPage(before, url);
           await vi.waitFor(async () => expect(await pageUrls(before)).toEqual(expect.arrayContaining(urls)), {
             timeout: 10_000,
           });
