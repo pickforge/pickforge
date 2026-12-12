@@ -121,6 +121,13 @@ impl MultilineJsonState {
     }
 
     fn mark_secret(&mut self) {
+        // Child frames inherit `secret` when pushed, so a secret root guarantees the whole stack.
+        if matches!(
+            self.frames.first(),
+            Some(Frame::Object { secret: true, .. } | Frame::Array { secret: true, .. })
+        ) {
+            return;
+        }
         for frame in &mut self.frames {
             match frame {
                 Frame::Object { secret, .. } | Frame::Array { secret, .. } => *secret = true,
@@ -3069,6 +3076,21 @@ mod tests {
         assert!(
             elapsed.as_secs() < 30,
             "4 MiB bare-CR prefix scan took {elapsed:?}"
+        );
+
+        // Deeply nested secret-tagged opener followed by many blank lines stays linear.
+        let deep_cookie = format!(
+            "D/Cookie: items {}\n{}",
+            "[".repeat(40_000),
+            "D/Cookie: \n".repeat(40_000)
+        );
+        let started = std::time::Instant::now();
+        let stored = redact_text_artifact(&deep_cookie, ArtifactOrigin::AndroidLogcat);
+        let elapsed = started.elapsed();
+        assert!(stored.ends_with("D/Cookie: \n"));
+        assert!(
+            elapsed.as_secs() < 10,
+            "deep secret-tag blank-line scan took {elapsed:?}"
         );
     }
 }
