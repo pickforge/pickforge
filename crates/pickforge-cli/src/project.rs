@@ -371,13 +371,64 @@ enum GradleToken {
     Punct(char),
 }
 
+const MAX_GRADLE_INTERP_DEPTH: usize = 32;
+
+fn skip_gradle_interp(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    is_kotlin: bool,
+    depth: usize,
+) {
+    if depth >= MAX_GRADLE_INTERP_DEPTH {
+        return;
+    }
+    let mut braces = 1usize;
+    while braces > 0 {
+        match chars.next() {
+            Some('{') => braces += 1,
+            Some('}') => braces -= 1,
+            Some('/') if skip_gradle_comment(chars, is_kotlin) => {}
+            Some(q @ ('"' | '\'')) => {
+                let _ = read_gradle_string(chars, q, is_kotlin, depth + 1);
+            }
+            Some('$') if !is_kotlin && chars.peek() == Some(&'/') => {
+                chars.next();
+                let _ = read_groovy_dollar_slashy(chars, depth + 1);
+            }
+            None => break,
+            _ => {}
+        }
+    }
+}
+
+fn push_gradle_triple_char(
+    value: &mut String,
+    ch: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    quote: char,
+    is_kotlin: bool,
+    depth: usize,
+) {
+    if !is_kotlin && ch == '\\' {
+        if let Some(escaped) = chars.next() {
+            value.push(escaped);
+        }
+    } else if quote == '"' && ch == '$' && chars.peek() == Some(&'{') {
+        chars.next();
+        skip_gradle_interp(chars, is_kotlin, depth);
+    } else {
+        value.push(ch);
+    }
+}
+
 fn read_gradle_triple_string(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     quote: char,
+    is_kotlin: bool,
+    depth: usize,
 ) -> String {
     let mut value = String::new();
     let mut run = 0usize;
-    for ch in chars.by_ref() {
+    while let Some(ch) = chars.next() {
         if ch == quote {
             run += 1;
             if run == 3 {
@@ -389,21 +440,24 @@ fn read_gradle_triple_string(
             }
             continue;
         }
-        for _ in 0..run {
-            value.push(quote);
-        }
+        value.extend(std::iter::repeat_n(quote, run));
         run = 0;
-        value.push(ch);
+        push_gradle_triple_char(&mut value, ch, chars, quote, is_kotlin, depth);
     }
     value
 }
 
-fn read_gradle_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, quote: char) -> String {
+fn read_gradle_string(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    quote: char,
+    is_kotlin: bool,
+    depth: usize,
+) -> String {
     if chars.peek() == Some(&quote) {
         chars.next();
         if chars.peek() == Some(&quote) {
             chars.next();
-            return read_gradle_triple_string(chars, quote);
+            return read_gradle_triple_string(chars, quote, is_kotlin, depth);
         }
         return String::new();
     }
@@ -413,6 +467,9 @@ fn read_gradle_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, quot
             if let Some(escaped) = chars.next() {
                 value.push(escaped);
             }
+        } else if quote == '"' && ch == '$' && chars.peek() == Some(&'{') {
+            chars.next();
+            skip_gradle_interp(chars, is_kotlin, depth);
         } else if ch == quote {
             break;
         } else {
@@ -460,12 +517,18 @@ fn skip_gradle_comment(
     false
 }
 
-fn read_groovy_slashy_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+fn read_groovy_slashy_string(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    depth: usize,
+) -> String {
     let mut value = String::new();
     while let Some(ch) = chars.next() {
         if ch == '\\' && chars.peek() == Some(&'/') {
             chars.next();
             value.push('/');
+        } else if ch == '$' && chars.peek() == Some(&'{') {
+            chars.next();
+            skip_gradle_interp(chars, false, depth);
         } else if ch == '/' {
             break;
         } else {
@@ -475,11 +538,17 @@ fn read_groovy_slashy_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>
     value
 }
 
-fn read_groovy_dollar_slashy(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+fn read_groovy_dollar_slashy(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    depth: usize,
+) -> String {
     let mut value = String::new();
     while let Some(ch) = chars.next() {
         if ch == '$' && matches!(chars.peek(), Some('$' | '/')) {
             value.push(chars.next().unwrap());
+        } else if ch == '$' && chars.peek() == Some(&'{') {
+            chars.next();
+            skip_gradle_interp(chars, false, depth);
         } else if ch == '/' && chars.peek() == Some(&'$') {
             chars.next();
             break;
@@ -532,14 +601,16 @@ fn next_gradle_token(
         return None;
     }
     if !is_kotlin && ch == '/' && can_start_groovy_slashy(prev) {
-        return Some(GradleToken::Str(read_groovy_slashy_string(chars)));
+        return Some(GradleToken::Str(read_groovy_slashy_string(chars, 0)));
     }
     if !is_kotlin && ch == '$' && chars.peek() == Some(&'/') {
         chars.next();
-        return Some(GradleToken::Str(read_groovy_dollar_slashy(chars)));
+        return Some(GradleToken::Str(read_groovy_dollar_slashy(chars, 0)));
     }
     if matches!(ch, '"' | '\'') {
-        return Some(GradleToken::Str(read_gradle_string(chars, ch)));
+        return Some(GradleToken::Str(read_gradle_string(
+            chars, ch, is_kotlin, 0,
+        )));
     }
     if matches!(ch, '+' | '-') && chars.peek() == Some(&ch) {
         chars.next();
