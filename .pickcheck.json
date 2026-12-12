@@ -1,0 +1,7 @@
+{
+  "tests": {
+    "budget": {
+      "max_ratio": 1.06
+    }
+  }
+}
