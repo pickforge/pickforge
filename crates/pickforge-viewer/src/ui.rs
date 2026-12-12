@@ -1,7 +1,7 @@
-//! Software drawing for the bar, the status pill and the cursor. Colors come
-//! from the Pickforge design tokens. Text uses the embedded Geist Medium
-//! (SIL Open Font License 1.1, see `assets/OFL.txt`), and host fonts for
-//! characters it lacks.
+//! Floating controls and software drawing. Geist and Geist Mono use
+//! assets/OFL.txt. GFS Didot uses ui/OFL-Didot.txt.
+mod bust;
+pub(crate) mod cursor;
 
 use crate::fallback::Fallback;
 use crate::geometry::Rect;
@@ -20,7 +20,7 @@ const FONT: &[u8] = include_bytes!("../assets/Geist-Medium.ttf");
 pub mod palette {
     /// `--color-ground` (`--color-surface`), the letterbox.
     pub const SURFACE: u32 = 0x000a_0a0b;
-    /// `--color-surface-1`, the bar and title strip.
+    /// `--color-surface-1`, behind the collapsed pill.
     pub const SURFACE_1: u32 = 0x000f_0f11;
     /// `--color-surface-2`, floating pills, cards, and secondary controls.
     pub const SURFACE_2: u32 = 0x0017_171a;
@@ -42,13 +42,9 @@ pub mod palette {
     pub const HOVER: u8 = 18;
     /// Pressed fill opacity.
     pub const PRESSED: u8 = 34;
-    /// `--color-ember`, the one highlight: Take control in the banner and
-    /// the control state.
+    /// `--color-ember`, the forge light, click feedback and lease fuse.
     pub const EMBER: u32 = 0x00ff_7a1a;
 }
-
-/// Bar height in logical pixels.
-pub const BAR_HEIGHT: u32 = 32;
 
 /// Blends `src` over `dst` with `alpha` from 0 to 255.
 pub fn blend(dst: u32, src: u32, alpha: u32) -> u32 {
@@ -201,29 +197,31 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Draws premultiplied ARGB pixels scaled by `factor` with nearest
-    /// sampling.
-    pub fn premultiplied(&mut self, x: i32, y: i32, w: u32, h: u32, pixels: &[u32], factor: f64) {
-        let dw = ((w as f64 * factor).round() as u32).max(1);
-        let dh = ((h as f64 * factor).round() as u32).max(1);
-        let r = self.clipped(Rect::new(x, y, dw, dh));
-        for py in r.y..r.bottom() {
-            let sy = (((py - y) as f64 / factor) as u32).min(h - 1);
-            for px in r.x..r.right() {
-                let sx = (((px - x) as f64 / factor) as u32).min(w - 1);
-                let s = pixels[(sy * w + sx) as usize];
-                let a = s >> 24;
-                if a == 0 {
-                    continue;
-                }
-                let i = (py as u32 * self.width + px as u32) as usize;
-                let d = self.buf[i];
-                let inv = 255 - a;
-                let mix = |shift: u32| {
-                    let v = ((s >> shift) & 0xff) + (((d >> shift) & 0xff) * inv + 127) / 255;
-                    v.min(255) << shift
-                };
-                self.buf[i] = mix(16) | mix(8) | mix(0);
+    fn float(&mut self, rect: Rect, radius: f32, color: u32) {
+        let spread = (radius * 0.45).ceil() as i32;
+        let area = Rect::new(
+            rect.x - spread,
+            rect.y - spread,
+            rect.w + 2 * spread as u32,
+            rect.h + 3 * spread as u32,
+        );
+        self.shade(area, palette::SURFACE, 94, |x, y| {
+            let d = rounded_distance(rect, radius, x, y - spread as f32 * 0.4);
+            (1.0 - d.max(0.0) / spread.max(1) as f32).max(0.0).powi(2)
+        });
+        self.rounded(rect, radius, color, 255);
+    }
+
+    pub fn round_frame(&mut self, frame: Rect, radius: f32) {
+        let reach = radius.ceil() as u32;
+        for x in [frame.x, frame.right() - reach as i32] {
+            for y in [frame.y, frame.bottom() - reach as i32] {
+                self.shade(
+                    Rect::new(x, y, reach, reach),
+                    palette::SURFACE,
+                    255,
+                    |u, v| 0.5 + rounded_distance(frame, radius, u, v),
+                );
             }
         }
     }
@@ -274,10 +272,12 @@ struct Run {
 /// embedded font; characters it lacks come from host fonts.
 pub struct Text {
     font: FontRef<'static>,
+    mono: FontRef<'static>,
+    didot: FontRef<'static>,
     fallback: Fallback,
     scale: ScaleContext,
     shape: ShapeContext,
-    cache: HashMap<(usize, GlyphId, u32), Glyph>,
+    cache: HashMap<(swash::CacheKey, GlyphId, u32), Glyph>,
 }
 
 fn load_font() -> Result<FontRef<'static>, String> {
@@ -398,11 +398,22 @@ impl Text {
     pub fn new() -> Self {
         Self {
             font: load_font().expect("the embedded font is valid"),
+            mono: FontRef::from_index(include_bytes!("ui/GeistMono-Medium.ttf"), 0)
+                .expect("embedded Geist Mono"),
+            didot: FontRef::from_index(include_bytes!("ui/GFSDidot-Regular.ttf"), 0)
+                .expect("embedded GFS Didot"),
             fallback: Fallback::default(),
             scale: ScaleContext::new(),
             shape: ShapeContext::new(),
             cache: HashMap::new(),
         }
+    }
+
+    fn with_face<T>(&mut self, font: FontRef<'static>, draw: impl FnOnce(&mut Self) -> T) -> T {
+        let original = std::mem::replace(&mut self.font, font);
+        let result = draw(self);
+        self.font = original;
+        result
     }
 
     fn font(&self, index: usize) -> FontRef<'static> {
@@ -440,7 +451,7 @@ impl Text {
         let face = self.font(font);
         let scale = &mut self.scale;
         self.cache
-            .entry((font, id, px.to_bits()))
+            .entry((face.key, id, px.to_bits()))
             .or_insert_with(|| rasterize(scale, face, id, px))
     }
 
@@ -659,6 +670,7 @@ pub fn font_check() -> Result<(), String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
+    Expand,
     Fullscreen,
     Collapse,
     Close,
@@ -674,24 +686,19 @@ pub enum Button {
     Show,
 }
 
-/// Which buttons the bar shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarKind {
-    /// Fullscreen, Collapse and Close, with Take control when offered.
+    Thumbnail { take: bool },
     Watch { take: bool },
-    /// Return control, Paste and Fullscreen only.
+    Attention { thumbnail: bool },
     Control,
 }
 
-/// Where the bar and its buttons sit, in physical pixels.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Bar {
-    pub rect: Rect,
     pub buttons: Vec<(Button, Rect)>,
-    pub fullscreen: bool,
-    pub kind: BarKind,
-    /// The title and session id between the buttons. Clicks ignore it.
-    pub caption: Vec<Piece>,
+    fullscreen: bool,
+    plate: Option<Nameplate>,
 }
 
 /// Sizes in physical pixels for one scale factor.
@@ -709,10 +716,6 @@ impl Metrics {
         (logical * self.scale).round().max(1.0) as u32
     }
 
-    pub fn bar_height(&self) -> u32 {
-        self.round(BAR_HEIGHT as f64)
-    }
-
     fn font_px(&self) -> f32 {
         // Whole pixels keep glyph edges crisp.
         self.px(12.0).round().max(8.0)
@@ -726,6 +729,7 @@ impl Metrics {
 
 fn label(button: Button, fullscreen: bool) -> &'static str {
     match button {
+        Button::Expand => "Expand",
         Button::Fullscreen if fullscreen => "Exit fullscreen",
         Button::Fullscreen => "Fullscreen",
         Button::Collapse => "Collapse",
@@ -743,90 +747,169 @@ fn label_width(text: &mut Text, metrics: Metrics, button: Button, fullscreen: bo
     (text.width(label(button, fullscreen), metrics.font_px()) + 2.0 * pad).ceil() as u32
 }
 
+#[derive(Debug, Clone)]
+struct Nameplate {
+    rect: Rect,
+    title: String,
+    detail: String,
+    human: bool,
+}
+
+impl Nameplate {
+    fn layout(
+        area: Rect,
+        heading: Option<&Heading>,
+        kind: BarKind,
+        m: Metrics,
+        text: &mut Text,
+    ) -> Option<Self> {
+        let human = kind == BarKind::Control;
+        let state = if matches!(kind, BarKind::Attention { .. }) {
+            "needs you"
+        } else {
+            "watching"
+        };
+        let id = heading.and_then(|h| h.id.as_deref());
+        let title = heading.map_or("Brontes", |h| h.main.as_str());
+        let human_id = id.map_or("YOU".to_owned(), |id| format!("YOU · {id}"));
+        let title = if human { &human_id } else { title };
+        let detail = if human {
+            "00:00".to_owned()
+        } else {
+            id.map_or(state.to_owned(), |id| format!("{id} · {state}"))
+        };
+        let inset = m.round(if human { 48.0 } else { 60.0 });
+        let room = area.w.saturating_sub(inset) as f32;
+        if room < m.px(32.0) {
+            return None;
+        }
+        let font = if human { text.mono } else { text.didot };
+        let (title, tw) = fit_face(
+            text,
+            font,
+            title,
+            m.px(if human { 12.0 } else { 17.0 }),
+            room,
+        );
+        let (detail, dw) = fit_face(text, text.mono, &detail, m.px(10.0), room);
+        let rect = Rect::new(area.x, area.y, tw.max(dw).ceil() as u32 + inset, area.h);
+        Some(Self {
+            rect,
+            title,
+            detail,
+            human,
+        })
+    }
+
+    fn draw(&self, canvas: &mut Canvas, text: &mut Text, m: Metrics, elapsed: Option<u64>) {
+        let r = self.rect;
+        canvas.float(r, r.h as f32 / 2.0, palette::SURFACE_2);
+        let size = m.round(if self.human { 24.0 } else { 32.0 });
+        let cy = r.y + r.h as i32 / 2;
+        let crop = Rect::new(r.x + m.round(9.0) as i32, cy - size as i32 / 2, size, size);
+        bust::draw(canvas, crop, false, 0);
+        let x = crop.right() as f32 + m.px(6.0);
+        let font = if self.human { text.mono } else { text.didot };
+        let px = m.px(if self.human { 12.0 } else { 17.0 });
+        text.with_face(font, |t| {
+            t.draw(
+                canvas,
+                &self.title,
+                x,
+                cy as f32 - m.px(7.0),
+                px,
+                palette::TEXT,
+            )
+        });
+        let time = elapsed.map(|s| format!("{:02}:{:02}", s / 60, s % 60));
+        let detail = time.as_deref().unwrap_or(&self.detail);
+        text.with_face(text.mono, |t| {
+            t.draw(
+                canvas,
+                detail,
+                x,
+                cy as f32 + m.px(9.0),
+                m.px(10.0),
+                palette::MUTED,
+            )
+        });
+    }
+}
+
+fn fit_face(
+    text: &mut Text,
+    font: FontRef<'static>,
+    line: &str,
+    px: f32,
+    room: f32,
+) -> (String, f32) {
+    text.with_face(font, |t| {
+        let line = fit_line(line, room, |s| t.width(s, px));
+        let w = t.width(&line, px);
+        (line, w)
+    })
+}
+
+/// Logical height of the 48 px nameplate and its two 10 px margins.
+pub const CONTROL_GUTTER: u32 = 68;
+
 impl Bar {
     pub fn layout(
-        width: u32,
-        metrics: Metrics,
+        area: Rect,
+        m: Metrics,
         fullscreen: bool,
         kind: BarKind,
         heading: Option<&Heading>,
         text: &mut Text,
     ) -> Bar {
-        let rect = Rect::new(0, 0, width, metrics.bar_height());
-        let button_h = metrics.round(24.0);
-        let gap = metrics.round(4.0) as i32;
-        let top = ((rect.h - button_h) / 2) as i32;
-        let (left, right): (&[Button], &[Button]) = match kind {
-            BarKind::Watch { take: true } => (
-                &[Button::TakeControl],
-                &[Button::Close, Button::Collapse, Button::Fullscreen],
-            ),
-            BarKind::Watch { take: false } => {
-                (&[], &[Button::Close, Button::Collapse, Button::Fullscreen])
+        use Button::*;
+        let gap = m.round(4.0) as i32;
+        let margin = m.round(10.0) as i32;
+        let height = m.round(32.0);
+        let bottom = (area.bottom() - margin - m.round(24.0) as i32).max(height as i32 / 2);
+        let mut buttons = Vec::new();
+        let (lower, upper): (&[Button], &[Button]) = match kind {
+            BarKind::Thumbnail { take: true } => (&[Expand, TakeControl], &[]),
+            BarKind::Thumbnail { take: false } | BarKind::Attention { thumbnail: true } => {
+                (&[Expand], &[])
             }
-            BarKind::Control => (
-                &[Button::ReturnControl, Button::Paste],
-                &[Button::Fullscreen],
-            ),
-        };
-        let width_of = |button: Button, text: &mut Text| match button {
-            Button::Close => button_h,
-            _ => label_width(text, metrics, button, fullscreen),
-        };
-        let mut x = gap;
-        let mut lefts = Vec::new();
-        for &button in left {
-            let w = width_of(button, text);
-            lefts.push((button, Rect::new(x, top, w, button_h)));
-            x += w as i32 + gap;
-        }
-        let mut x = width as i32 - gap;
-        let mut rights = Vec::new();
-        for &button in right {
-            let w = width_of(button, text);
-            x -= w as i32;
-            rights.push((button, Rect::new(x, top, w, button_h)));
-            x -= gap;
-        }
-        rights.reverse();
-        // A narrow bar keeps Return control and Close. In the control bar
-        // Fullscreen gives way first, then Paste; in the watch bar Take
-        // control gives way.
-        let fits = |lefts: &[(Button, Rect)], rights: &[(Button, Rect)]| {
-            let limit = rights
-                .first()
-                .map_or(width as i32 - gap, |(_, first)| first.x - gap);
-            lefts.last().is_none_or(|(_, last)| last.right() <= limit)
-        };
-        if kind == BarKind::Control {
-            if !fits(&lefts, &rights) {
-                rights.clear();
+            BarKind::Watch { take: true } => (&[TakeControl], &[Close, Collapse, Fullscreen]),
+            BarKind::Watch { take: false } | BarKind::Attention { thumbnail: false } => {
+                (&[], &[Close, Collapse, Fullscreen])
             }
-            if !fits(&lefts, &rights) {
-                lefts.truncate(1);
+            BarKind::Control => (&[ReturnControl, Paste, Fullscreen], &[]),
+        };
+        let mut row = |items: &[Button], y: i32| {
+            let mut right = area.right() - margin;
+            for &button in items {
+                let w = match button {
+                    Close => height,
+                    _ => label_width(text, m, button, fullscreen),
+                };
+                let x = right - w as i32;
+                if x < margin && !matches!(button, ReturnControl | Close) {
+                    break;
+                }
+                buttons.push((button, Rect::new(x.max(0), y, w, height)));
+                right = x - gap;
             }
-        } else if !fits(&lefts, &rights) {
-            lefts.clear();
+            right
+        };
+        let right = row(lower, bottom - height as i32 / 2);
+        if bottom > margin + height as i32 * 2 {
+            row(upper, margin);
         }
-        // The caption takes the space the buttons leave, so it goes before
-        // any button does.
-        let pad = metrics.round(8.0) as i32;
-        let start = lefts.last().map_or(0, |(_, r)| r.right()) + pad;
-        let end = rights.first().map_or(width as i32, |(_, r)| r.x) - pad;
-        let caption = heading
-            .and_then(|heading| {
-                let center_y = rect.h as f32 / 2.0;
-                bar_caption(heading, start, end, center_y, metrics, text)
-            })
-            .unwrap_or_default();
-        let mut buttons = lefts;
-        buttons.extend(rights);
+        let space = Rect::new(
+            margin,
+            bottom - m.round(24.0) as i32,
+            (right - margin).max(0) as u32,
+            m.round(48.0),
+        );
+        let plate = Nameplate::layout(space, heading, kind, m, text);
         Bar {
-            rect,
             buttons,
             fullscreen,
-            kind,
-            caption,
+            plate,
         }
     }
 
@@ -837,97 +920,75 @@ impl Bar {
             .map(|(b, _)| *b)
     }
 
+    pub fn on_plate(&self, x: f64, y: f64) -> bool {
+        self.plate.as_ref().is_some_and(|p| p.rect.contains(x, y))
+    }
+
     pub fn draw(
         &self,
         canvas: &mut Canvas,
-        metrics: Metrics,
+        m: Metrics,
         text: &mut Text,
         hover: Option<Button>,
         pressed: Option<Button>,
+        elapsed: Option<u64>,
     ) {
-        canvas.fill(self.rect, palette::SURFACE_1);
-        let line = metrics.round(1.0);
-        let bottom = Rect::new(0, self.rect.bottom() - line as i32, self.rect.w, line);
-        if self.kind == BarKind::Control {
-            canvas.fill(bottom, palette::EMBER);
-        } else {
-            canvas.blend_fill(bottom, palette::WHITE, palette::HAIRLINE);
+        if let Some(plate) = &self.plate {
+            plate.draw(canvas, text, m, elapsed);
         }
-        draw_pieces(canvas, &self.caption, text);
-        let font = metrics.font_px();
         for &(button, r) in &self.buttons {
-            let color = if button == Button::ReturnControl {
-                draw_ember_outline(canvas, metrics, button, r, hover, pressed)
-            } else {
-                draw_button_background(canvas, metrics, button, r, hover, pressed)
-            };
-            let cx = r.x as f32 + r.w as f32 / 2.0;
-            let cy = r.y as f32 + r.h as f32 / 2.0;
-            if button == Button::Close {
-                let arm = metrics.px(4.5);
-                let stroke = metrics.px(1.5);
-                canvas.line((cx - arm, cy - arm), (cx + arm, cy + arm), stroke, color);
-                canvas.line((cx - arm, cy + arm), (cx + arm, cy - arm), stroke, color);
-            } else {
-                let label = label(button, self.fullscreen);
-                let w = text.width(label, font);
-                text.draw(canvas, label, (cx - w / 2.0).round(), cy, font, color);
-            }
+            draw_button(
+                canvas,
+                text,
+                m,
+                (button, r),
+                self.fullscreen,
+                (hover, pressed),
+            );
         }
     }
 }
 
-fn draw_button_background(
+fn draw_button(
     canvas: &mut Canvas,
-    metrics: Metrics,
-    button: Button,
-    r: Rect,
-    hover: Option<Button>,
-    pressed: Option<Button>,
-) -> u32 {
+    text: &mut Text,
+    m: Metrics,
+    (button, r): (Button, Rect),
+    fullscreen: bool,
+    (hover, pressed): (Option<Button>, Option<Button>),
+) {
     let radius = r.h as f32 / 2.0;
-    let is_pressed = pressed == Some(button) && hover == Some(button);
-    let is_hover = hover == Some(button) || pressed == Some(button);
-    if is_pressed {
-        canvas.rounded(r, radius, palette::SURFACE_2, 255);
-        canvas.rounded(r, radius, palette::WHITE, palette::PRESSED);
-    } else if is_hover {
-        canvas.rounded(r, radius, palette::SURFACE_2, 255);
-        canvas.rounded(r, radius, palette::WHITE, palette::HOVER);
+    let primary = matches!(button, Button::ReturnControl | Button::BannerTake);
+    let (bg, fg) = if primary {
+        (palette::MARBLE, palette::ON_MARBLE)
     } else {
-        canvas.rounded(r, radius, palette::SURFACE_2, 180);
+        (palette::SURFACE_2, palette::TEXT)
+    };
+    canvas.float(r, radius, bg);
+    if hover == Some(button) {
+        let alpha = if pressed == Some(button) {
+            palette::PRESSED
+        } else {
+            palette::HOVER
+        };
+        canvas.rounded(r, radius, fg, alpha);
     }
-    if is_hover || is_pressed {
-        canvas.rounded_outline(
-            r,
-            radius,
-            metrics.px(1.0),
-            palette::WHITE,
-            palette::HAIRLINE_STRONG,
-        );
-        palette::MARBLE
+    let cx = r.x as f32 + r.w as f32 / 2.0;
+    let cy = r.y as f32 + radius;
+    if button == Button::Close {
+        let arm = m.px(4.5);
+        canvas.line((cx - arm, cy - arm), (cx + arm, cy + arm), m.px(1.5), fg);
+        canvas.line((cx - arm, cy + arm), (cx + arm, cy - arm), m.px(1.5), fg);
     } else {
-        blend(palette::TEXT, palette::SURFACE_1, 32)
+        let px = if button == Button::BannerTake {
+            m.px(17.0).min(r.w as f32 / 7.0)
+        } else {
+            m.font_px()
+        };
+        let label = label(button, fullscreen);
+        let w = text.width(label, px);
+        text.draw(canvas, label, cx - w / 2.0, cy, px, fg);
     }
-}
-
-/// Return control: a pill with an ember outline and ember text, brighter on hover.
-fn draw_ember_outline(
-    canvas: &mut Canvas,
-    metrics: Metrics,
-    button: Button,
-    r: Rect,
-    hover: Option<Button>,
-    pressed: Option<Button>,
-) -> u32 {
-    let radius = r.h as f32 / 2.0;
-    let active = hover == Some(button) || pressed == Some(button);
-    canvas.rounded(r, radius, palette::SURFACE_2, 200);
-    if active {
-        canvas.rounded(r, radius, palette::EMBER, 42);
-    }
-    canvas.rounded_outline(r, radius, metrics.px(1.0), palette::EMBER, 210);
-    palette::EMBER
 }
 
 /// The most message lines the banner shows. The last one ends with an
@@ -1047,84 +1108,76 @@ fn ellipsize(lines: &mut [String], max_w: f32, measure: &mut impl FnMut(&str) ->
     last.push_str(ELLIPSIS);
 }
 
-/// The attention banner: the host's message and, when control can be
-/// taken, a highlighted Take control button.
-#[derive(Debug, Clone, PartialEq)]
+/// The portrait and message stay clear of the session controls.
+#[derive(Debug, Clone)]
 pub struct Banner {
     pub rect: Rect,
-    pub lines: Vec<String>,
-    /// Where each line's cap height is centered.
-    pub line_y: Vec<f32>,
-    pub text_x: f32,
+    portrait: Rect,
+    bubble: Rect,
+    lines: Vec<String>,
+    font: f32,
+    line_h: u32,
     pub button: Option<Rect>,
 }
 
 impl Banner {
-    /// Lays the banner out at the top of `area`, inside it.
     pub fn layout(
         area: Rect,
         message: &str,
-        metrics: Metrics,
+        m: Metrics,
         with_button: bool,
         text: &mut Text,
-    ) -> Option<Banner> {
-        let margin = metrics.round(8.0) as i32;
-        let pad = metrics.round(10.0) as i32;
-        let gap = metrics.round(10.0) as i32;
-        let line_h = metrics.round(18.0) as i32;
-        let font = metrics.font_px();
-        let outer = Rect::new(
-            area.x + margin,
-            area.y + margin,
-            area.w.saturating_sub(2 * margin as u32),
-            area.h.saturating_sub(2 * margin as u32),
-        );
-        let inner_w = outer.w as i32 - 2 * pad;
-        if inner_w <= 0 || outer.h as i32 <= 2 * pad + line_h {
-            return None;
-        }
-        let button_w = label_width(text, metrics, Button::BannerTake, false) as i32;
-        let button_h = metrics.round(24.0) as i32;
-        let beside = with_button && inner_w - button_w - gap >= metrics.round(140.0) as i32;
-        let text_w = if beside {
-            inner_w - button_w - gap
-        } else {
-            inner_w
-        };
-        let below = if with_button && !beside {
-            gap + button_h
+    ) -> Option<Self> {
+        let margin = m.round(12.0);
+        let gap = m.round(10.0);
+        let pad = m.round(14.0);
+        let width = area.w.saturating_sub(2 * margin).min(m.round(550.0));
+        let compact = width < m.round(420.0) || area.h < m.round(180.0);
+        let font = m.px(if compact { 13.0 } else { 16.0 });
+        let line_h = (font * 1.35).round() as u32;
+        let action_h = if with_button {
+            m.round(64.0).min(area.h / 3) + gap
         } else {
             0
         };
-        // Fewer lines when the area is short, so the banner stays inside.
-        let room = (outer.h as i32 - 2 * pad - below) / line_h;
-        let max_lines = room.clamp(1, BANNER_LINES as i32) as usize;
-        let message = text.displayable(message);
-        let lines = wrap(&message, text_w as f32, max_lines, |s| text.width(s, font));
-        let text_h = lines.len().max(1) as i32 * line_h;
-        let body = if beside { text_h.max(button_h) } else { text_h };
-        let h = (2 * pad + body + below).min(outer.h as i32);
-        let rect = Rect::new(outer.x, outer.y, outer.w, h as u32);
-        let text_top = rect.y + pad + (body - text_h) / 2;
-        let line_y = (0..lines.len())
-            .map(|i| text_top as f32 + (i as i32 * line_h) as f32 + line_h as f32 / 2.0)
-            .collect();
+        if width < m.round(128.0) || area.h < 2 * pad + line_h + action_h {
+            return None;
+        }
+        let bust_w = m.round(160.0).min(width / 3).min(area.h * 5 / 6);
+        let card_w = width - bust_w - gap;
+        let max_lines = ((area.h - action_h - 2 * pad) / line_h).min(BANNER_LINES as u32);
+        let lines = wrap(
+            &text.displayable(message),
+            (card_w - 2 * pad) as f32,
+            max_lines as usize,
+            |s| text.width(s, font),
+        );
+        let card_h = 2 * pad + line_h * lines.len().max(1) as u32;
+        let x = area.x + ((area.w - width) / 2) as i32;
+        let cy = area.y + area.h as i32 / 2;
+        let portrait = Rect::new(x, cy - (bust_w * 6 / 10) as i32, bust_w, bust_w * 6 / 5);
+        let bubble = Rect::new(
+            portrait.right() + gap as i32,
+            cy - ((card_h + action_h) / 2) as i32,
+            card_w,
+            card_h,
+        );
         let button = with_button.then(|| {
-            let (x, y) = if beside {
-                (
-                    rect.right() - pad - button_w,
-                    rect.y + pad + (body - button_h) / 2,
-                )
-            } else {
-                (rect.right() - pad - button_w, rect.y + pad + text_h + gap)
-            };
-            Rect::new(x.max(rect.x + pad), y, button_w as u32, button_h as u32)
+            Rect::new(
+                bubble.x,
+                bubble.bottom() + gap as i32,
+                card_w.min(m.round(200.0)),
+                action_h - gap,
+            )
         });
-        Some(Banner {
+        let rect = portrait.union(&bubble).union(&button.unwrap_or_default());
+        Some(Self {
             rect,
+            portrait,
+            bubble,
             lines,
-            line_y,
-            text_x: (rect.x + pad) as f32,
+            font,
+            line_h,
             button,
         })
     }
@@ -1138,64 +1191,68 @@ impl Banner {
     pub fn draw(
         &self,
         canvas: &mut Canvas,
-        metrics: Metrics,
+        m: Metrics,
         text: &mut Text,
         hover: Option<Button>,
         pressed: Option<Button>,
+        step: u64,
     ) {
-        let radius = metrics.px(16.0).min(self.rect.h as f32 / 2.0);
-        let clip = canvas.clip;
-        canvas.clip = clip.intersect(&self.rect);
-        canvas.rounded(self.rect, radius, palette::SURFACE_2, 246);
-        canvas.rounded_outline(
-            self.rect,
-            radius,
-            metrics.px(1.0),
-            palette::WHITE,
-            palette::HAIRLINE,
+        bust::draw(canvas, self.portrait, true, step);
+        let b = self.bubble;
+        canvas.float(b, m.px(20.0), palette::SURFACE_2);
+        let tail = m.round(6.0);
+        let cy = b.y + b.h as i32 / 2;
+        let tip = b.x - tail as i32;
+        canvas.shade(
+            Rect::new(tip, cy - tail as i32, tail, tail * 2),
+            palette::SURFACE_2,
+            255,
+            |x, y| x - tip as f32 - (y - cy as f32).abs() + 0.5,
         );
-        let font = metrics.font_px();
-        for (line, &y) in self.lines.iter().zip(&self.line_y) {
-            text.draw(canvas, line, self.text_x, y, font, palette::TEXT);
-        }
-        if let Some(r) = self.button {
-            let button = Button::BannerTake;
-            let r_radius = r.h as f32 / 2.0;
-            canvas.rounded(r, r_radius, palette::EMBER, 255);
-            if pressed == Some(button) && hover == Some(button) {
-                canvas.rounded(r, r_radius, palette::ON_MARBLE, 48);
-            } else if hover == Some(button) {
-                canvas.rounded(r, r_radius, palette::WHITE, 40);
-            }
-            let label = label(button, false);
-            let w = text.width(label, font);
-            let cx = r.x as f32 + r.w as f32 / 2.0;
-            let cy = r.y as f32 + r.h as f32 / 2.0;
+        let pad = m.round(14.0) as i32;
+        let clip = canvas.clip;
+        canvas.clip = clip.intersect(&b);
+        for (i, line) in self.lines.iter().enumerate() {
+            let y = (b.y + pad) as f32 + (i as f32 + 0.5) * self.line_h as f32;
             text.draw(
                 canvas,
-                label,
-                (cx - w / 2.0).round(),
-                cy,
-                font,
-                palette::ON_MARBLE,
+                line,
+                (b.x + pad) as f32,
+                y,
+                self.font,
+                palette::TEXT,
             );
         }
         canvas.clip = clip;
+        if let Some(r) = self.button {
+            draw_button(
+                canvas,
+                text,
+                m,
+                (Button::BannerTake, r),
+                false,
+                (hover, pressed),
+            );
+        }
     }
 }
 
-/// The status pill in the bottom-left corner of `area`.
+/// The status pill above the controls.
 pub fn status_rect(area: Rect, label: &str, metrics: Metrics, text: &mut Text) -> Rect {
     let font = metrics.font_px();
     let pad = metrics.px(10.0);
     let h = metrics.round(24.0);
     let margin = metrics.round(8.0) as i32;
     let w = (text.width(label, font) + 2.0 * pad).ceil() as u32;
-    Rect::new(area.x + margin, area.bottom() - margin - h as i32, w, h)
+    Rect::new(
+        area.x + margin,
+        area.bottom() - margin - h as i32 - metrics.round(58.0) as i32,
+        w,
+        h,
+    )
 }
 
-/// What names the session: the title, or the label without one, and the
-/// session id beside a title. Both are ready to draw.
+/// The session ID stays separate even when the project supplies the title.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Heading {
     pub main: String,
@@ -1210,8 +1267,11 @@ impl Heading {
                 id: label.map(|label| session_id(label).to_owned()),
             }),
             (None, Some(label)) => Some(Heading {
-                main: label.to_owned(),
-                id: None,
+                main: label
+                    .split_once(" · ")
+                    .map_or("Brontes", |(_, project)| project)
+                    .to_owned(),
+                id: Some(session_id(label).to_owned()),
             }),
             (None, None) => None,
         }
@@ -1222,62 +1282,6 @@ impl Heading {
 /// label without that separator.
 pub fn session_id(label: &str) -> &str {
     label.split_once(" \u{b7} ").map_or(label, |(id, _)| id)
-}
-
-/// One line of text at a set place.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Piece {
-    pub text: String,
-    pub x: f32,
-    pub center_y: f32,
-    pub width: f32,
-    pub px: f32,
-    pub color: u32,
-}
-
-fn draw_pieces(canvas: &mut Canvas, pieces: &[Piece], text: &mut Text) {
-    for piece in pieces {
-        text.draw(
-            canvas,
-            &piece.text,
-            piece.x,
-            piece.center_y,
-            piece.px,
-            piece.color,
-        );
-    }
-}
-
-/// A text and its width in pixels.
-type Fitted = (String, f32);
-
-/// The main text cut to fit beside `second` in `max_w`, with the widths of
-/// both. The main text shortens first and needs room for one character
-/// and an ellipsis; without that room `second` goes. `None` when not even
-/// the main text fits.
-fn fit_pair(
-    main: &str,
-    second: Option<&str>,
-    (main_px, second_px): (f32, f32),
-    gap: f32,
-    max_w: f32,
-    text: &mut Text,
-) -> Option<(Fitted, Option<Fitted>)> {
-    let least = text.width(&format!("M{ELLIPSIS}"), main_px);
-    let fit = |max_w: f32, text: &mut Text| {
-        let fitted = fit_line(main, max_w, |s| text.width(s, main_px));
-        let w = text.width(&fitted, main_px);
-        (fitted, w)
-    };
-    if let Some(second) = second {
-        let second_w = text.width(second, second_px);
-        let room = max_w - second_w - gap;
-        let main_w = text.width(main, main_px);
-        if room >= least.min(main_w) {
-            return Some((fit(room, text), Some((second.to_owned(), second_w))));
-        }
-    }
-    (max_w >= least).then(|| (fit(max_w, text), None))
 }
 
 /// Visual state indicator shown at the left of the thumbnail's title strip (#535).
@@ -1311,25 +1315,6 @@ pub struct StackBadge {
     pub text: String,
 }
 
-/// The thumbnail's title strip at the top of `area`: status indicator at the
-/// left, title and optional muted session id, optional collapsed stack count
-/// pill, and an unobtrusive Hide/Show action button at the right (#534, #535).
-/// When `hidden` is true it renders as a compact restore pill.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TitleStrip {
-    pub rect: Rect,
-    pub pieces: Vec<Piece>,
-    pub button: Option<(Button, Rect)>,
-    pub badge: Option<StackBadge>,
-    pub hidden: bool,
-    pub status: StripStatus,
-    pub dot: Option<(f32, f32, f32)>,
-}
-
-/// The strip height in logical pixels. The host stacks thumbnails so that
-/// this much of each stays visible.
-pub const STRIP_HEIGHT: f64 = 32.0;
-
 fn layout_stack_badge(
     rect: Rect,
     (left, right_limit, gap): (f32, f32, f32),
@@ -1359,7 +1344,7 @@ fn layout_stack_badge(
 
 fn draw_strip_dot(canvas: &mut Canvas, cx: f32, cy: f32, r: f32, status: StripStatus) {
     match status {
-        StripStatus::Hidden => canvas.ring((cx, cy), r * 0.5, r, palette::EMBER, 230),
+        StripStatus::Hidden => canvas.ring((cx, cy), r, r * 0.5, palette::EMBER, 230),
         StripStatus::Attention => canvas.dot((cx, cy), r, palette::EMBER, 255),
         StripStatus::Active => canvas.dot((cx, cy), r, palette::MARBLE, 235),
         StripStatus::Ended => canvas.dot((cx, cy), r, palette::MUTED, 120),
@@ -1458,233 +1443,169 @@ pub fn draw_thumbnail_border(
         let lifted = (palette::HAIRLINE_STRONG + 18) as f32;
         (palette::WHITE, (base + t * (lifted - base)).round() as u8)
     };
-    let top = Rect::new(bounds.x, bounds.y, bounds.w, line);
-    let bottom = Rect::new(bounds.x, bounds.bottom() - line as i32, bounds.w, line);
-    let inner_h = bounds.h - 2 * line;
-    let left = Rect::new(bounds.x, bounds.y + line as i32, line, inner_h);
-    let right = Rect::new(
-        bounds.right() - line as i32,
-        bounds.y + line as i32,
-        line,
-        inner_h,
-    );
-    canvas.blend_fill(top, color, alpha);
-    canvas.blend_fill(bottom, color, alpha);
-    if inner_h > 0 {
-        canvas.blend_fill(left, color, alpha);
-        canvas.blend_fill(right, color, alpha);
-    }
+    canvas.rounded_outline(bounds, metrics.px(22.0), line as f32, color, alpha);
+}
+
+/// The stack exposes only the top 32 logical pixels of a back card.
+/// Keep its lab ID with Hide, and the full title on the collapsed pill.
+pub const STRIP_HEIGHT: f64 = 32.0;
+
+#[derive(Debug, Clone)]
+pub struct TitleStrip {
+    pub rect: Rect,
+    pub button: (Button, Rect),
+    caption: String,
+    hidden: bool,
+    pub status: StripStatus,
+    pub badge: Option<StackBadge>,
+    dot: Option<(f32, f32, f32)>,
 }
 
 impl TitleStrip {
-    /// `None` when `area` is too small for the strip.
     pub fn layout(
         area: Rect,
         heading: Option<&Heading>,
-        metrics: Metrics,
+        m: Metrics,
         text: &mut Text,
         state: StripState,
-    ) -> Option<TitleStrip> {
+    ) -> Option<Self> {
         let StripState {
             hidden,
             status,
             stack_behind,
         } = state;
-        let h = metrics.round(STRIP_HEIGHT);
+        let h = m.round(STRIP_HEIGHT);
         if area.h < h {
             return None;
         }
-        let rect = Rect::new(area.x, area.y, area.w, h);
-        let pad = metrics.round(10.0) as f32;
-        let gap = metrics.round(8.0) as f32;
-        let small_gap = metrics.round(6.0) as f32;
-        let (main_px, id_px) = (metrics.font_px(), metrics.small_font_px());
-        let center_y = rect.y as f32 + h as f32 / 2.0;
-
         let action = if hidden { Button::Show } else { Button::Hide };
-        let btn_h = metrics.round(20.0).min(h.saturating_sub(4));
-        let btn_pad = metrics.px(7.0);
-        let btn_w = (text.width(label(action, false), id_px) + 2.0 * btn_pad).ceil() as u32;
-        let button = (area.w > btn_w + (2.0 * pad) as u32 + 24).then(|| {
-            let bx = rect.right() - pad as i32 - btn_w as i32;
-            let by = rect.y + ((h - btn_h) / 2) as i32;
-            (action, Rect::new(bx, by, btn_w, btn_h))
-        });
-
-        let dot_r = metrics.px(3.0);
-        let (left, dot) = if area.w >= metrics.round(48.0) {
-            let cx = rect.x as f32 + pad + dot_r;
-            (cx + dot_r + gap, Some((cx, center_y, dot_r)))
+        let margin = m.round(8.0);
+        let pad = m.round(12.0);
+        let button_w = label_width(text, m, action, false).min(area.w.saturating_sub(2 * margin));
+        let button_h = m.round(24.0);
+        let button = Rect::new(
+            area.right() - (margin + button_w) as i32,
+            area.y + ((h - button_h) / 2) as i32,
+            button_w,
+            button_h,
+        );
+        let id = heading
+            .map(|h| h.id.as_deref().unwrap_or(&h.main))
+            .unwrap_or_default();
+        let label = match (heading, hidden) {
+            (Some(h), true) if h.id.is_some() => format!("{id} · {}", h.main),
+            (None, true) => "PiP hidden".to_string(),
+            _ => id.to_owned(),
+        };
+        let gap = m.round(6.0);
+        let dot_space = if area.w >= button_w + 2 * margin + 2 * pad {
+            m.round(14.0)
         } else {
-            (rect.x as f32 + pad, None)
+            0
         };
-        let badge_limit = button.map_or(rect.right() as f32 - pad, |(_, r)| r.x as f32 - small_gap);
-        let badge = layout_stack_badge(rect, (left, badge_limit, gap), metrics, text, stack_behind);
-        let right = badge
-            .as_ref()
-            .map(|b| b.rect.x as f32 - gap)
-            .unwrap_or_else(|| button.map_or(rect.right() as f32 - pad, |(_, r)| r.x as f32 - gap));
-        let max_w = (right - left).max(0.0);
-
-        let mut pieces = Vec::new();
-        let fallback_main;
-        let (main_text, id_text) = match heading {
-            Some(heading) => (
-                heading.main.as_str(),
-                (!hidden).then_some(heading.id.as_deref()).flatten(),
-            ),
-            None if hidden => {
-                fallback_main = "PiP hidden";
-                (fallback_main, None)
-            }
-            None => {
-                return Some(TitleStrip {
-                    rect,
-                    pieces,
-                    button,
-                    badge,
-                    hidden,
-                    status,
-                    dot,
-                })
-            }
-        };
-        if let Some((main, id)) = fit_pair(main_text, id_text, (main_px, id_px), gap, max_w, text) {
-            pieces.push(Piece {
-                text: main.0,
-                x: left,
-                center_y,
-                width: main.1,
-                px: main_px,
-                color: palette::TEXT,
-            });
-            if let Some((id, width)) = id {
-                pieces.push(Piece {
-                    text: id,
-                    x: (right - width).floor(),
-                    center_y,
-                    width,
-                    px: id_px,
-                    color: palette::MUTED,
-                });
-            }
-        }
-        Some(TitleStrip {
-            rect,
-            pieces,
+        let left = area.x + (margin + pad + dot_space) as i32;
+        let badge = layout_stack_badge(
             button,
-            badge,
-            hidden,
-            status,
+            (left as f32, (button.x - gap as i32) as f32, gap as f32),
+            m,
+            text,
+            stack_behind,
+        );
+        let right = badge.as_ref().map_or(button.x, |b| b.rect.x);
+        let room = (right - left - gap as i32).max(0) as u32;
+        let (caption, width) = if room < m.round(24.0) || label.is_empty() {
+            (String::new(), 0.0)
+        } else {
+            fit_face(text, text.mono, &label, m.small_font_px(), room as f32)
+        };
+        let rect = if hidden {
+            Rect::new(area.x, area.y, area.w, h)
+        } else {
+            let x = right - (width.ceil() as u32 + gap + dot_space + pad) as i32;
+            let x = x.max(area.x + margin as i32).min(button.x);
+            Rect::new(x, button.y, (button.right() - x) as u32, button.h)
+        };
+        let dot = (dot_space > 0).then_some((
+            rect.x as f32 + pad as f32,
+            rect.y as f32 + rect.h as f32 / 2.0,
+            m.px(3.0),
+        ));
+        Some(Self {
+            rect,
             dot,
+            status,
+            badge,
+            button: (action, button),
+            caption,
+            hidden,
         })
     }
 
-    pub fn hit(&self, px: f64, py: f64) -> Option<Button> {
-        self.button
-            .and_then(|(b, r)| r.contains(px, py).then_some(b))
+    pub fn hit(&self, x: f64, y: f64) -> Option<Button> {
+        self.button.1.contains(x, y).then_some(self.button.0)
     }
 
     pub fn draw(
         &self,
         canvas: &mut Canvas,
-        metrics: Metrics,
+        m: Metrics,
         text: &mut Text,
         hover: Option<Button>,
         pressed: Option<Button>,
         hover_progress: f32,
     ) {
+        let r = self.rect;
         let hover_t = hover_progress.clamp(0.0, 1.0);
-        if self.hidden {
-            canvas.fill(self.rect, palette::SURFACE_1);
-        } else {
-            canvas.blend_fill(self.rect, palette::SURFACE_1, 236);
-        }
-        let lift = (hover_t * 14.0).round() as u8;
-        if lift > 0 {
-            canvas.blend_fill(self.rect, palette::WHITE, lift);
-        }
-        let line = metrics.round(1.0);
-        let bottom = Rect::new(
-            self.rect.x,
-            self.rect.bottom() - line as i32,
-            self.rect.w,
-            line,
+        let radius = r.h as f32 / 2.0;
+        canvas.float(
+            r,
+            radius,
+            blend(
+                palette::SURFACE_2,
+                palette::WHITE,
+                (hover_t * 14.0).round() as u32,
+            ),
         );
         if self.status == StripStatus::Attention {
-            let alpha = (140.0 + hover_t * 70.0).round() as u8;
-            canvas.blend_fill(bottom, palette::EMBER, alpha);
-        } else {
-            let base = palette::HAIRLINE as f32;
-            let lifted = palette::HAIRLINE_STRONG as f32;
-            let alpha = (base + hover_t * (lifted - base)).round() as u8;
-            canvas.blend_fill(bottom, palette::WHITE, alpha);
-        }
-        if let Some((cx, cy, r)) = self.dot {
-            draw_strip_dot(canvas, cx, cy, r, self.status);
-        }
-        draw_pieces(canvas, &self.pieces, text);
-        if let Some(badge) = &self.badge {
-            draw_stack_badge(canvas, badge, metrics, text, hover_t);
-        }
-        if let Some((button, r)) = self.button {
-            draw_strip_button(
-                canvas,
-                (button, r),
-                metrics,
-                text,
-                (hover, pressed),
-                (self.hidden, hover_t),
+            canvas.rounded_outline(
+                r,
+                radius,
+                m.px(1.0),
+                palette::EMBER,
+                (140.0 + hover_t * 70.0).round() as u8,
             );
         }
-    }
-}
-
-/// The bar caption centered between `start` and `end`: the title and then
-/// the muted session id, or the label alone. `None` when it does not fit.
-fn bar_caption(
-    heading: &Heading,
-    start: i32,
-    end: i32,
-    center_y: f32,
-    metrics: Metrics,
-    text: &mut Text,
-) -> Option<Vec<Piece>> {
-    let (main_px, id_px) = (metrics.font_px(), metrics.small_font_px());
-    let id = heading.id.as_ref().map(|id| format!(" \u{b7} {id}"));
-    let max_w = (end - start) as f32;
-    if max_w <= 0.0 {
-        return None;
-    }
-    let (main, id) = fit_pair(
-        &heading.main,
-        id.as_deref(),
-        (main_px, id_px),
-        0.0,
-        max_w,
-        text,
-    )?;
-    let total = main.1 + id.as_ref().map_or(0.0, |(_, w)| *w);
-    let left = (start as f32 + (max_w - total) / 2.0).round();
-    let mut pieces = vec![Piece {
-        text: main.0,
-        x: left,
-        center_y,
-        width: main.1,
-        px: main_px,
-        color: palette::TEXT,
-    }];
-    if let Some((id, width)) = id {
-        pieces.push(Piece {
-            text: id,
-            x: left + main.1,
-            center_y,
-            width,
-            px: id_px,
-            color: palette::MUTED,
+        if let Some((cx, cy, radius)) = self.dot {
+            draw_strip_dot(canvas, cx, cy, radius, self.status);
+        }
+        let cy = r.y as f32 + r.h as f32 / 2.0;
+        let color = if self.hidden {
+            palette::TEXT
+        } else {
+            palette::MUTED
+        };
+        text.with_face(text.mono, |t| {
+            t.draw(
+                canvas,
+                &self.caption,
+                r.x as f32 + m.px(26.0),
+                cy,
+                m.small_font_px(),
+                color,
+            )
         });
+        if let Some(badge) = &self.badge {
+            draw_stack_badge(canvas, badge, m, text, hover_t);
+        }
+        draw_strip_button(
+            canvas,
+            self.button,
+            m,
+            text,
+            (hover, pressed),
+            (self.hidden, hover_t),
+        );
     }
-    Some(pieces)
 }
 
 /// `line` as is when it fits `max_w`, otherwise cut to end in an ellipsis.
@@ -1795,103 +1716,63 @@ pub fn brontes_eye_icon_rgba(size: u32) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    fn assert_in_order(buttons: &[(Button, Rect)], width: u32) {
-        let mut last = 0;
-        for (_, r) in buttons {
-            assert!(r.x >= last && r.right() <= width as i32, "{buttons:?}");
-            last = r.right();
-        }
-    }
-
     #[test]
     fn control_bars_show_the_right_buttons() {
+        use Button::*;
         let mut text = Text::new();
-        // A long caption never pushes a button out.
         let heading = Heading::new(
-            Some(&"Pickforge GitHub issues ".repeat(4)),
-            Some("desk-1a2b3c \u{b7} my-app"),
+            Some(&"Checkout flow ".repeat(5)),
+            Some("desk-1a2b3c · my-app"),
         );
-        let heading = heading.as_ref();
-        let names = |bar: &Bar| bar.buttons.iter().map(|(b, _)| *b).collect::<Vec<_>>();
-        for scale in [1.0, 2.0] {
-            let metrics = Metrics { scale };
-            let width = (640.0 * scale) as u32;
-            let watch = Bar::layout(
-                width,
-                metrics,
-                false,
-                BarKind::Watch { take: true },
-                heading,
-                &mut text,
-            );
-            assert_eq!(
-                names(&watch),
-                vec![
-                    Button::TakeControl,
-                    Button::Fullscreen,
-                    Button::Collapse,
-                    Button::Close
-                ]
-            );
-            assert_in_order(&watch.buttons, width);
-            let control = Bar::layout(width, metrics, true, BarKind::Control, heading, &mut text);
-            assert_eq!(
-                names(&control),
-                vec![Button::ReturnControl, Button::Paste, Button::Fullscreen]
-            );
-            assert_in_order(&control.buttons, width);
-            // Paste sits directly right of Return control.
-            let gap = metrics.round(4.0) as i32;
-            assert_eq!(control.buttons[1].1.x, control.buttons[0].1.right() + gap);
-            // A narrow bar drops Fullscreen first, then Paste, and always
-            // keeps Return control.
-            let mut seen = Vec::new();
-            for logical in (60..=640).step_by(4) {
-                let narrow = (logical as f64 * scale) as u32;
-                let control =
-                    Bar::layout(narrow, metrics, true, BarKind::Control, heading, &mut text);
-                let shown = names(&control);
-                assert_eq!(shown[0], Button::ReturnControl, "{logical}");
-                if shown.contains(&Button::Fullscreen) {
-                    assert!(shown.contains(&Button::Paste), "{logical}: {shown:?}");
-                }
-                if shown.len() > 1 {
-                    assert_in_order(&control.buttons, narrow);
-                }
-                if !seen.contains(&shown) {
-                    seen.push(shown);
-                }
-            }
-            assert_eq!(
-                seen,
-                vec![
-                    vec![Button::ReturnControl],
-                    vec![Button::ReturnControl, Button::Paste],
-                    vec![Button::ReturnControl, Button::Paste, Button::Fullscreen],
-                ]
-            );
-            let narrow = (200.0 * scale) as u32;
-            let watch = Bar::layout(
-                narrow,
-                metrics,
-                false,
-                BarKind::Watch { take: true },
-                heading,
-                &mut text,
-            );
-            assert!(!names(&watch).contains(&Button::TakeControl));
-            assert!(names(&watch).contains(&Button::Close));
-            for take in [true, false] {
-                let watch = Bar::layout(
-                    width,
-                    metrics,
-                    false,
-                    BarKind::Watch { take },
-                    heading,
-                    &mut text,
+        for scale in [1.0, 1.25, 2.0] {
+            let m = Metrics { scale };
+            for (kind, expected) in [
+                (BarKind::Control, vec![ReturnControl, Paste, Fullscreen]),
+                (
+                    BarKind::Watch { take: true },
+                    vec![TakeControl, Close, Collapse, Fullscreen],
+                ),
+                (
+                    BarKind::Watch { take: false },
+                    vec![Close, Collapse, Fullscreen],
+                ),
+                (BarKind::Thumbnail { take: true }, vec![Expand, TakeControl]),
+            ] {
+                let area = Rect::new(0, 0, m.round(640.0), m.round(480.0));
+                let bar = Bar::layout(area, m, false, kind, heading.as_ref(), &mut text);
+                assert_eq!(
+                    bar.buttons.iter().map(|b| b.0).collect::<Vec<_>>(),
+                    expected
                 );
-                assert!(!names(&watch).contains(&Button::Paste), "no Paste in watch");
+                let plate = bar.plate.unwrap();
+                assert!(
+                    plate.title.contains("desk-1a2b3c") || plate.detail == "desk-1a2b3c · watching"
+                );
+                for (i, (_, r)) in bar.buttons.iter().enumerate() {
+                    assert_eq!(r.intersect(&area), *r);
+                    if kind == BarKind::Control {
+                        let top = area.bottom() - m.round(CONTROL_GUTTER as f64) as i32;
+                        assert!(r.y >= top && plate.rect.y >= top);
+                    }
+                    assert!(r.intersect(&plate.rect).is_empty());
+                    assert!(bar.buttons[..i]
+                        .iter()
+                        .all(|(_, other)| r.intersect(other).is_empty()));
+                }
             }
+            let area = Rect::new(0, 0, m.round(140.0), m.round(200.0));
+            let narrow = Bar::layout(area, m, true, BarKind::Control, heading.as_ref(), &mut text);
+            assert_eq!(narrow.buttons[0].0, ReturnControl);
+            assert!(!narrow.buttons.iter().any(|b| b.0 == Paste));
+            let watch = Bar::layout(
+                area,
+                m,
+                true,
+                BarKind::Watch { take: false },
+                None,
+                &mut text,
+            );
+            assert!(watch.buttons.iter().any(|b| b.0 == Close));
         }
     }
 
@@ -2069,86 +1950,29 @@ mod tests {
         );
     }
 
-    fn assert_inside(pieces: &[Piece], left: f32, right: f32) {
-        for piece in pieces {
-            assert!(piece.x >= left, "{piece:?} left of {left}");
-            assert!(piece.x + piece.width <= right, "{piece:?} right of {right}");
-        }
-    }
-
     #[test]
-    fn bar_caption_sits_between_the_buttons() {
+    fn long_titles_keep_the_session_id_and_clear_the_controls() {
         let mut text = Text::new();
-        let label = "desk-1a2b3c \u{b7} my-app";
-        let short = Heading::new(Some("Checkout flow"), Some(label)).unwrap();
-        let long = Heading::new(Some(&"Pickforge GitHub issues ".repeat(4)), Some(label)).unwrap();
-        let alone = Heading::new(None, Some(label)).unwrap();
         for scale in [1.0, 1.25, 2.0] {
-            let metrics = Metrics { scale };
-            let width = (640.0 * scale) as u32;
-            for kind in [
-                BarKind::Watch { take: true },
-                BarKind::Watch { take: false },
-                BarKind::Control,
-            ] {
-                let bar = Bar::layout(width, metrics, false, kind, Some(&short), &mut text);
-                let lefts = bar.buttons.iter().filter(|(_, r)| r.x < width as i32 / 2);
-                let start = lefts.map(|(_, r)| r.right()).max().unwrap_or(0) as f32;
-                let end = bar
-                    .buttons
-                    .iter()
-                    .filter(|(_, r)| r.x >= width as i32 / 2)
-                    .map(|(_, r)| r.x)
-                    .min()
-                    .unwrap() as f32;
-                assert_inside(&bar.caption, start, end);
-                let [title, id] = &bar.caption[..] else {
-                    panic!("{kind:?}: {:?}", bar.caption);
-                };
-                assert_eq!(title.text, "Checkout flow");
-                assert_eq!(title.color, palette::TEXT);
-                assert_eq!(id.text, " \u{b7} desk-1a2b3c");
-                assert_eq!(id.color, palette::MUTED);
-                assert_eq!(id.x, title.x + title.width);
-                // Centered in the free space.
-                let middle = (title.x + id.x + id.width) / 2.0;
-                assert!((middle - (start + end) / 2.0).abs() <= 1.0, "{kind:?}");
-                // Clicks ignore the caption.
-                assert_eq!(bar.hit((middle) as f64, bar.rect.h as f64 / 2.0), None);
-
-                let bar = Bar::layout(width, metrics, false, kind, Some(&long), &mut text);
-                assert_inside(&bar.caption, start, end);
-                assert!(bar.caption[0].text.ends_with('\u{2026}'), "{kind:?}");
-                assert_eq!(bar.caption[1].text, " \u{b7} desk-1a2b3c");
-
-                let bar = Bar::layout(width, metrics, false, kind, Some(&alone), &mut text);
-                assert_eq!(bar.caption.len(), 1);
-                assert_eq!(bar.caption[0].text, label);
-
-                let bar = Bar::layout(width, metrics, false, kind, None, &mut text);
-                assert!(bar.caption.is_empty());
-            }
-            // A narrow bar keeps every button and loses the caption.
-            let narrow = (200.0 * scale) as u32;
-            let plain = Bar::layout(
-                narrow,
-                metrics,
+            let m = Metrics { scale };
+            let area = Rect::new(0, 0, m.round(384.0), m.round(216.0));
+            let heading = Heading::new(Some(&"Checkout ".repeat(10)), Some("desk-1a2b3c · my-app"));
+            let bar = Bar::layout(
+                area,
+                m,
                 false,
-                BarKind::Watch { take: false },
-                None,
+                BarKind::Thumbnail { take: true },
+                heading.as_ref(),
                 &mut text,
             );
-            let titled = Bar::layout(
-                narrow,
-                metrics,
-                false,
-                BarKind::Watch { take: false },
-                Some(&long),
-                &mut text,
-            );
-            assert_eq!(titled.buttons, plain.buttons);
-            assert_eq!(titled.buttons.len(), 3);
-            assert!(titled.caption.is_empty(), "{:?}", titled.caption);
+            let plate = bar.plate.as_ref().unwrap();
+            assert!(plate.title.ends_with(ELLIPSIS));
+            assert!(plate.detail.starts_with("desk-1a2b3c"));
+            assert_eq!(bar.hit(plate.rect.x as f64, plate.rect.y as f64), None);
+            assert!(bar
+                .buttons
+                .iter()
+                .all(|(_, b)| plate.rect.intersect(b).is_empty()));
         }
     }
 
@@ -2159,7 +1983,6 @@ mod tests {
         let message: String = long.chars().take(500).collect();
         for scale in [1.0, 1.25, 2.0] {
             let metrics = Metrics { scale };
-            let font = metrics.font_px();
             for (w, h, button) in [
                 (640, 480, true),
                 (384, 288, false),
@@ -2168,7 +1991,7 @@ mod tests {
             ] {
                 let area = Rect::new(
                     0,
-                    metrics.bar_height() as i32,
+                    metrics.round(32.0) as i32,
                     (w as f64 * scale) as u32,
                     (h as f64 * scale) as u32,
                 );
@@ -2180,18 +2003,12 @@ mod tests {
                 assert_eq!(banner.rect.intersect(&area), banner.rect, "{w}x{h}@{scale}");
                 assert!(!banner.lines.is_empty() && banner.lines.len() <= BANNER_LINES);
                 assert!(banner.lines.last().unwrap().ends_with('\u{2026}'));
-                let last_line = *banner.line_y.last().unwrap();
-                let right = match banner.button {
-                    Some(b) if b.y as f32 <= last_line => b.x,
-                    _ => banner.rect.right(),
-                };
+                assert!(banner.portrait.intersect(&banner.bubble).is_empty());
                 for line in &banner.lines {
-                    let end = banner.text_x + text.width(line, font);
                     assert!(
-                        end <= right as f32 + 0.5 || !button,
-                        "{line:?} at {w}x{h}@{scale}"
+                        text.width(line, banner.font) + 2.0 * metrics.round(14.0) as f32
+                            <= banner.bubble.w as f32
                     );
-                    assert!(end <= banner.rect.right() as f32);
                 }
                 if let Some(b) = banner.button {
                     assert_eq!(b.intersect(&banner.rect), b, "{w}x{h}@{scale}");
@@ -2249,7 +2066,7 @@ mod tests {
             },
         )
         .unwrap();
-        let (btn, btn_rect) = visible.button.expect("Hide button fits");
+        let (btn, btn_rect) = visible.button;
         assert_eq!(btn, Button::Hide);
         assert!(visible.badge.is_none());
         assert!(visible.dot.is_some());
@@ -2258,7 +2075,16 @@ mod tests {
             Some(Button::Hide)
         );
         assert_eq!(visible.hit(5.0, 5.0), None);
-        assert_inside(&visible.pieces, 0.0, btn_rect.x as f32);
+        assert_eq!(visible.caption, "desk-1a2b3c");
+        assert!(visible.rect.bottom() <= 32);
+        let caption_end = |strip: &TitleStrip, text: &mut Text| {
+            strip.rect.x as f32
+                + metrics.px(26.0)
+                + text.with_face(text.mono, |t| {
+                    t.width(&strip.caption, metrics.small_font_px())
+                })
+        };
+        assert!(caption_end(&visible, &mut text) < btn_rect.x as f32);
 
         let stacked = TitleStrip::layout(
             area,
@@ -2274,9 +2100,9 @@ mod tests {
         .unwrap();
         let badge = stacked.badge.as_ref().expect("stack badge fits");
         assert_eq!(badge.text, "+2");
-        let (_, stacked_btn) = stacked.button.expect("Hide button fits with badge");
+        let (_, stacked_btn) = stacked.button;
         assert!(badge.rect.right() < stacked_btn.x);
-        assert_inside(&stacked.pieces, 0.0, badge.rect.x as f32);
+        assert!(caption_end(&stacked, &mut text) < badge.rect.x as f32);
 
         let pill = TitleStrip::layout(
             Rect::new(0, 0, 384, 32),
@@ -2290,7 +2116,7 @@ mod tests {
             },
         )
         .unwrap();
-        let (show_btn, show_rect) = pill.button.expect("Show button fits");
+        let (show_btn, show_rect) = pill.button;
         assert_eq!(show_btn, Button::Show);
         assert!(pill.dot.is_some());
         let pill_badge = pill.badge.as_ref().expect("badge fits on hidden pill");
@@ -2299,7 +2125,9 @@ mod tests {
             pill.hit(show_rect.x as f64 + 1.0, show_rect.y as f64 + 1.0),
             Some(Button::Show)
         );
-        assert_inside(&pill.pieces, 0.0, pill_badge.rect.x as f32);
+        assert!(caption_end(&pill, &mut text) < pill_badge.rect.x as f32);
+        assert!(pill.caption.contains("desk-1a2b3c"));
+        assert_eq!(show_rect.intersect(&pill.rect), show_rect);
     }
 
     #[test]
@@ -2334,8 +2162,9 @@ mod tests {
             draw_thumbnail_border(&mut c, area, metrics, StripStatus::Idle, 1.0);
         }
         // Hover lifts both the strip background and the 1 px card border.
-        let strip_px_idle = base[8 * 384 + 200] & 0xff;
-        let strip_px_hover = hovered[8 * 384 + 200] & 0xff;
+        let sample = 8 * 384 + idle_strip.rect.x as usize + 26;
+        let strip_px_idle = base[sample] & 0xff;
+        let strip_px_hover = hovered[sample] & 0xff;
         assert!(
             strip_px_hover > strip_px_idle,
             "{strip_px_hover} <= {strip_px_idle}"

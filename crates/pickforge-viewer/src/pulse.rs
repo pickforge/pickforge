@@ -5,7 +5,7 @@ use crate::geometry::{self, Rect};
 use std::time::{Duration, Instant};
 
 /// How long one pulse lasts.
-pub const DURATION: Duration = Duration::from_millis(500);
+pub const DURATION: Duration = Duration::from_millis(460);
 /// The redraw interval while a pulse runs.
 pub const FRAME: Duration = Duration::from_millis(16);
 /// Ring radius at the start and the end, in logical pixels.
@@ -77,7 +77,7 @@ impl Pulse {
             return None;
         }
         let t = now.saturating_duration_since(self.start).as_secs_f64() / DURATION.as_secs_f64();
-        let eased = 1.0 - (1.0 - t) * (1.0 - t);
+        let eased = 1.0 - (1.0 - t).powi(3);
         Some(Ring {
             center: self.center(image, session),
             radius: (START_RADIUS + (END_RADIUS - START_RADIUS) * eased) * scale,

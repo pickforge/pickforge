@@ -13,6 +13,7 @@ import {
   type OwnedDaemonHandle,
   type ProcessIdentity,
 } from "@pickforge/lab-core";
+import { setRootCursor } from "./root-cursor.js";
 import { sleep } from "./util.js";
 
 const DISPLAY_PATTERN = /^:\d+$/;
@@ -597,6 +598,13 @@ async function attemptStartXvfb(
   if (reason !== "ready") {
     return failedAttempt(reason, partial, daemon, timeoutMs);
   }
+  // A missing Render extension must not prevent a session from starting.
+  if (processOwnsDisplaySocket(identity.pid, displayNumber) === true) {
+    await setRootCursor(displaySocketPath(displayNumber), () => processIdentityMatches(identity))
+      .catch(() => console.warn("Could not set the Xvfb root cursor"));
+  }
+  if (isAborted(opts.signal)) return failedAttempt("aborted", partial, daemon, timeoutMs);
+  if (!processIdentityMatches(identity)) return failedAttempt("exited", partial, daemon, timeoutMs);
   return {
     outcome: "ready",
     handle: {

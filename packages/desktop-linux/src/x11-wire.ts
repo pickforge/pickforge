@@ -183,7 +183,7 @@ export class X11Wire {
 
   /** `width` and `height` are the default screen's current size, which a new
    * connection sees after a RandR resize. */
-  async hello(): Promise<{ min: number; max: number; width: number; height: number }> {
+  async hello() {
     const hello = Buffer.alloc(12);
     hello[0] = 0x6c; // The wire byte order, regardless of image/bitmap order.
     hello.writeUInt16LE(11, 2);
@@ -196,7 +196,10 @@ export class X11Wire {
     if (min < 8 || max < min || reply[28] === 0) throw typingFailure();
     if (reply.readUInt16LE(26) < 7 || reply[30]! > 1 || reply[31]! > 1) throw typingFailure();
     const screen = this.validateSetupLayout(reply);
-    return { min, max, width: reply.readUInt16LE(screen + 20), height: reply.readUInt16LE(screen + 22) };
+    return {
+      min, max, width: reply.readUInt16LE(screen + 20), height: reply.readUInt16LE(screen + 22),
+      root: reply.readUInt32LE(screen), base: reply.readUInt32LE(12), mask: reply.readUInt32LE(16), msb: reply[30] === 1,
+    };
   }
 
   /** Returns the offset of the first screen, which is the default for `:N`. */

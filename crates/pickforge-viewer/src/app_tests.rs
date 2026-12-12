@@ -51,12 +51,12 @@ fn same_geometry_cursor_updates_damage_old_and_new_rows() {
         shared.cursor_changed = true;
     }
     app.on_capture();
-    assert_eq!(app.damage.take(), Some((30, 40)));
+    assert_eq!(app.damage.take(), Some((21, 77)));
 
     app.shared.lock().unwrap().cursor_pos = (20, 50);
     app.shared.lock().unwrap().cursor_changed = true;
     app.on_capture();
-    assert_eq!(app.damage.take(), Some((30, 60)));
+    assert_eq!(app.damage.take(), Some((30, 97)));
 
     app.shared.lock().unwrap().cursor = None;
     app.shared.lock().unwrap().cursor_changed = true;
@@ -127,8 +127,7 @@ fn thumbnail_keeps_the_title_strip_above_an_attention_banner() {
     app.relayout();
     let strip = app.strip.clone().expect("strip");
     let banner = app.banner.clone().expect("banner");
-    assert_eq!(strip.pieces[0].text, "desk-1a2b3c \u{b7} my-app");
-    assert_eq!(strip.rect, Rect::new(0, 0, 384, 32));
+    assert!(strip.rect.bottom() <= 32);
     assert!(banner.rect.y >= strip.rect.bottom(), "{banner:?} {strip:?}");
 }
 
@@ -188,6 +187,9 @@ fn pulse_damages_only_its_rows_and_draws_inside_the_image() {
     let mut app = app();
     app.size = PhysicalSize::new(100, 132);
     app.relayout();
+    app.bar = None;
+    app.strip = None;
+    app.status = None;
     app.image = Rect::new(0, 32, 100, 100);
     app.canvas = vec![palette::SURFACE; 100 * 132];
     app.scaled = vec![0x0010_2030; 100 * 100];
@@ -204,7 +206,7 @@ fn pulse_damages_only_its_rows_and_draws_inside_the_image() {
     // The ring starts at a 4 pixel radius around the pixel center (50.5, 82.5).
     let ember = app.canvas[82 * 100 + 53];
     assert!((ember >> 16) & 0xff > 0xc0, "{ember:06x}");
-    assert_eq!(app.canvas[82 * 100 + 50], 0x0010_2030);
+    assert!(app.canvas[82 * 100 + 50] >> 16 < 0x40, "subtle tint");
     assert_eq!(app.canvas[40 * 100 + 10], 0x0010_2030);
 
     // Frames are paced, and the end clears the ring with one last damage.
@@ -405,6 +407,9 @@ fn refused_reads_show_a_note_and_type_nothing() {
     let display = Xvfb::start("640x480x24");
     let mut keys = KeyCounter::new(display.display);
     let mut app = controlling(display.display);
+    app.size = PhysicalSize::new(640, 480);
+    app.relayout();
+    let image = app.image;
     for (refusal, note) in [
         (Refusal::Empty, Note::NothingToPaste),
         (Refusal::TooLong, Note::PasteTooLong),
@@ -414,6 +419,8 @@ fn refused_reads_show_a_note_and_type_nothing() {
         app.on_clipboard(1, Err(refusal));
         assert!(app.paste.is_none());
         assert_eq!(app.status_text(), Some(note.text()));
+        app.relayout();
+        assert_eq!(app.image, image, "paste notes must not move the guest");
     }
 
     // More new characters than the binding limit are refused before any

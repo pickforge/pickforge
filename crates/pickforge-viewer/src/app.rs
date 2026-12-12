@@ -15,8 +15,8 @@ use crate::protocol::{
 use crate::pulse::Pulse;
 use crate::scale::Scaler;
 use crate::ui::{
-    self, palette, Banner, Bar, BarKind, Button, Canvas, Heading, Metrics, StripState, StripStatus,
-    Text, TitleStrip,
+    self, cursor, palette, Banner, Bar, BarKind, Button, Canvas, Heading, Metrics, StripState,
+    StripStatus, Text, TitleStrip,
 };
 use crate::{procstat, EXIT_DISPLAY, EXIT_NO_WINDOW_SYSTEM};
 use softbuffer::{Context, Surface};
@@ -336,6 +336,11 @@ struct App {
     cursor: Option<Arc<CursorImage>>,
     cursor_pos: (i32, i32),
     cursor_drawn: Option<Rect>,
+    cursor_moved: Option<Instant>,
+    host_cursor_hidden: bool,
+    next_badge: Instant,
+    next_step: Instant,
+    step: u64,
     /// The ring of the last completed agent click, while it runs.
     pulse: Option<Pulse>,
 
@@ -436,6 +441,11 @@ impl App {
             cursor: None,
             cursor_pos: (0, 0),
             cursor_drawn: None,
+            cursor_moved: None,
+            host_cursor_hidden: false,
+            next_badge: Instant::now(),
+            next_step: Instant::now(),
+            step: 0,
             pulse: None,
             pointer: None,
             hover: None,
@@ -478,7 +488,7 @@ impl App {
         geometry::thumbnail_size(self.config.thumbnail_width, self.session.0, self.session.1)
     }
 
-    /// The session size plus the bar, capped to 90 % of the monitor.
+    /// The session size, capped to 90 % of the monitor.
     fn expanded_logical(&self) -> (u32, u32) {
         let limit = self
             .window
@@ -488,7 +498,12 @@ impl App {
                 let size = m.size().to_logical::<f64>(m.scale_factor());
                 ((size.width * 0.9) as u32, (size.height * 0.9) as u32)
             });
-        geometry::expanded_size(self.session.0, self.session.1, ui::BAR_HEIGHT, limit)
+        let gutter = if self.controller.controlling() {
+            ui::CONTROL_GUTTER
+        } else {
+            0
+        };
+        geometry::expanded_size(self.session.0, self.session.1, gutter, limit)
     }
 
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
@@ -606,6 +621,17 @@ impl App {
         }
     }
 
+    fn thumbnail_border(&self) -> Option<StripStatus> {
+        if self.mode != Mode::Thumbnail {
+            return None;
+        }
+        // A hidden card keeps its hollow dot, but attention still lights its edge.
+        if !self.ended && self.controller.attention().is_some() {
+            return Some(StripStatus::Attention);
+        }
+        Some(self.strip_status())
+    }
+
     fn stack_behind(&self) -> u32 {
         if self.stack_front && !self.stack_fanned && self.stack_count > 1 {
             self.stack_count - 1
@@ -619,27 +645,10 @@ impl App {
         if w == 0 || h == 0 || self.mode != Mode::Thumbnail {
             return;
         }
-        let had_strip = self.strip.is_some();
         let heading = self.heading();
-        let content = Rect::new(0, 0, w, h);
-        self.strip = self.layout_strip(content, heading.as_ref());
-        if had_strip != self.strip.is_some() {
-            let banner_area = match &self.strip {
-                Some(strip) => Rect::new(
-                    content.x,
-                    strip.rect.bottom(),
-                    content.w,
-                    (content.bottom() - strip.rect.bottom()).max(0) as u32,
-                ),
-                None => content,
-            };
-            self.layout_banner(banner_area);
-            self.damage_all();
-        } else if let Some(strip) = &self.strip {
-            self.damage_rows(strip.rect.y, strip.rect.bottom());
-        } else {
-            self.damage_all();
-        }
+        self.strip = self.layout_strip(Rect::new(0, 0, w, h), heading.as_ref());
+        // The floating pill changes width with the count. Clear its old shadow too.
+        self.damage_rows(0, self.metrics.round(ui::STRIP_HEIGHT + 8.0) as i32);
         self.update_hover();
     }
 
@@ -712,6 +721,9 @@ impl App {
 
     fn on_cursor_moved(&mut self, x: f64, y: f64) {
         self.pointer = Some((x, y));
+        if self.controller.forwarding(self.mode) {
+            self.request_redraw();
+        }
         self.update_hover();
         self.on_pointer_moved();
         if let Some(event) = self.pointer_motion((x, y)) {
@@ -721,6 +733,9 @@ impl App {
 
     fn on_cursor_left(&mut self) {
         self.pointer = None;
+        if self.controller.forwarding(self.mode) {
+            self.request_redraw();
+        }
         self.entering = false;
         self.entry_point = None;
         self.update_hover();
@@ -765,11 +780,55 @@ impl App {
         self.damage_rows(0, self.size.height as i32);
     }
 
-    fn damage_bar(&mut self) {
-        if let Some(bar) = &self.bar {
-            let h = bar.rect.h as i32;
-            self.damage_rows(0, h);
+    fn layout_overlays(&mut self, content: Rect) {
+        let heading = self.heading();
+        self.strip = self.layout_strip(content, heading.as_ref());
+        let top = self.metrics.round(if self.mode == Mode::Thumbnail {
+            34.0
+        } else {
+            46.0
+        });
+        let bottom = self.metrics.round(64.0);
+        self.layout_banner(Rect::new(
+            0,
+            top as i32,
+            content.w,
+            content.h.saturating_sub(top + bottom),
+        ));
+        let take = self.controller.can_take();
+        let kind = match self.mode {
+            mode if self.banner.is_some() => BarKind::Attention {
+                thumbnail: mode == Mode::Thumbnail,
+            },
+            Mode::Thumbnail => BarKind::Thumbnail { take },
+            _ if self.controller.controlling() => BarKind::Control,
+            _ => BarKind::Watch { take },
+        };
+        let visible = content.h >= bottom || self.mode != Mode::Thumbnail;
+        self.bar = (!self.user_hidden && visible).then(|| {
+            Bar::layout(
+                content,
+                self.metrics,
+                self.mode == Mode::Fullscreen,
+                kind,
+                heading.as_ref(),
+                &mut self.text,
+            )
+        });
+    }
+
+    /// The guest image ends above this strip. Clip all viewer controls,
+    /// their shadows and frame rounding to the same bounds.
+    fn control_gutter(&self) -> Option<Rect> {
+        if !self.controller.forwarding(self.mode) {
+            return None;
         }
+        let height = self
+            .metrics
+            .round(ui::CONTROL_GUTTER as f64)
+            .min(self.size.height);
+        let top = self.size.height - height;
+        Some(Rect::new(0, top as i32, self.size.width, height))
     }
 
     fn relayout(&mut self) {
@@ -779,40 +838,24 @@ impl App {
         if w == 0 || h == 0 {
             return;
         }
+        // Damage from before a resize can extend beyond the new buffer.
+        self.damage = None;
         self.canvas.resize((w * h) as usize, palette::SURFACE);
-        let kind = if self.controller.controlling() {
-            BarKind::Control
-        } else {
-            BarKind::Watch {
-                take: self.controller.can_take(),
-            }
-        };
-        let heading = self.heading();
-        self.bar = (self.mode != Mode::Thumbnail).then(|| {
-            Bar::layout(
-                w,
-                self.metrics,
-                self.mode == Mode::Fullscreen,
-                kind,
-                heading.as_ref(),
-                &mut self.text,
+        let content = Rect::new(0, 0, w, h);
+        self.layout_overlays(content);
+        let area = if let Some(gutter) = self.control_gutter() {
+            Rect::new(0, 0, w, gutter.y as u32)
+        } else if self.banner.is_some() {
+            Rect::new(
+                (w / 50) as i32,
+                (h / 50) as i32,
+                w - 2 * (w / 50),
+                h - 2 * (h / 50),
             )
-        });
-        let top = self.bar.as_ref().map_or(0, |b| b.rect.h).min(h);
-        let content = Rect::new(0, top as i32, w, h - top);
-        self.strip = self.layout_strip(content, heading.as_ref());
-        // A thumbnail that asks for help still shows which session it is.
-        let banner_area = match &self.strip {
-            Some(strip) => Rect::new(
-                content.x,
-                strip.rect.bottom(),
-                content.w,
-                (content.bottom() - strip.rect.bottom()).max(0) as u32,
-            ),
-            None => content,
+        } else {
+            content
         };
-        self.layout_banner(banner_area);
-        let image = geometry::fit(self.session.0, self.session.1, content);
+        let image = geometry::fit(self.session.0, self.session.1, area);
         if image != self.image || self.scaler.is_none() {
             self.image = image;
             self.scaler = (!image.is_empty())
@@ -857,9 +900,7 @@ impl App {
     }
 
     fn layout_banner(&mut self, content: Rect) {
-        // The banner hides while controlling. The thumbnail shows the
-        // message only, because a thumbnail click only expands.
-        let with_button = self.mode != Mode::Thumbnail && self.controller.can_take();
+        let with_button = self.controller.can_take();
         self.banner = match self.controller.attention() {
             Some(message) if !self.controller.controlling() && !self.user_hidden => {
                 Banner::layout(content, message, self.metrics, with_button, &mut self.text)
@@ -1077,12 +1118,16 @@ impl App {
 
     fn activate(&mut self, button: Button) {
         match button {
+            Button::Expand => self.expand(),
             Button::Fullscreen => self.toggle_fullscreen(),
             Button::Collapse => self.collapse(),
             Button::Close => self.close(),
             Button::Hide => self.set_user_hidden(true),
             Button::Show => self.set_user_hidden(false),
             Button::TakeControl | Button::BannerTake => {
+                if self.mode == Mode::Thumbnail {
+                    self.expand();
+                }
                 if let Some(event) = self.controller.take(Instant::now()) {
                     emit(&event);
                 }
@@ -1109,6 +1154,7 @@ impl App {
         } else {
             // The human clicks now, so an agent ring would mislead.
             self.pulse = None;
+            self.cursor_moved = None;
         }
         self.pressed = None;
         self.relayout();
@@ -1288,23 +1334,18 @@ impl App {
     }
 
     fn update_hover(&mut self) {
+        let hide = self.session_pointer().is_some();
+        if hide != self.host_cursor_hidden {
+            self.host_cursor_hidden = hide;
+            if let Some(window) = &self.window {
+                window.set_cursor_visible(!hide);
+            }
+        }
         let hover = self.pointer.and_then(|(x, y)| self.hit(x, y));
         if hover != self.hover {
             self.hover = hover;
-            self.damage_all_controls();
+            self.damage_all();
         }
-    }
-
-    fn damage_all_controls(&mut self) {
-        if let Some(banner) = &self.banner {
-            let rect = banner.rect;
-            self.damage_rows(rect.y, rect.bottom());
-        }
-        if let Some(strip) = &self.strip {
-            let rect = strip.rect;
-            self.damage_rows(rect.y, rect.bottom());
-        }
-        self.damage_bar();
     }
 
     fn on_mouse(&mut self, state: ElementState, button: MouseButton) {
@@ -1334,9 +1375,9 @@ impl App {
             self.thumb_press = true;
             return;
         }
-        if let Some(Button::Hide) = self.strip.as_ref().and_then(|s| s.hit(x, y)) {
-            self.pressed = Some(Button::Hide);
-            self.damage_all_controls();
+        if let Some(button) = self.hit(x, y) {
+            self.pressed = Some(button);
+            self.damage_all();
             return;
         }
         self.thumb_press = true;
@@ -1344,7 +1385,7 @@ impl App {
 
     fn release_thumbnail(&mut self) {
         if let Some(pressed) = self.pressed.take() {
-            self.damage_all_controls();
+            self.damage_all();
             if self.hover == Some(pressed) {
                 self.activate(pressed);
             }
@@ -1362,8 +1403,8 @@ impl App {
     fn press_bar(&mut self, x: f64, y: f64) {
         if let Some(hit) = self.hit(x, y) {
             self.pressed = Some(hit);
-            self.damage_all_controls();
-        } else if self.bar.as_ref().is_some_and(|bar| bar.rect.contains(x, y)) {
+            self.damage_all();
+        } else if self.bar.as_ref().is_some_and(|bar| bar.on_plate(x, y)) {
             if let Some(window) = &self.window {
                 let _ = window.drag_window();
             }
@@ -1372,7 +1413,7 @@ impl App {
 
     fn release_bar(&mut self) {
         if let Some(pressed) = self.pressed.take() {
-            self.damage_all_controls();
+            self.damage_all();
             if self.hover == Some(pressed) {
                 self.activate(pressed);
             }
@@ -1386,9 +1427,6 @@ impl App {
             return None;
         }
         let (x, y) = self.pointer?;
-        if self.bar.as_ref().is_some_and(|bar| bar.rect.contains(x, y)) {
-            return None;
-        }
         let (sx, sy) = geometry::session_point(self.image, self.session.0, self.session.1, x, y)?;
         Some((sx as i32, sy as i32))
     }
@@ -1567,6 +1605,10 @@ impl App {
         };
         self.damage_pulse();
         self.pulse = Some(next);
+        self.cursor_moved = Some(now);
+        if let Some(r) = self.cursor_rect() {
+            self.damage_rows(r.y, r.bottom());
+        }
         self.damage_pulse();
     }
 
@@ -1620,14 +1662,7 @@ impl App {
             self.request_redraw();
         }
         if let Some((image, pos)) = cursor {
-            if let Some(rect) = self.cursor_drawn {
-                self.damage_rows(rect.y, rect.bottom());
-            }
-            self.cursor = image;
-            self.cursor_pos = pos;
-            if let Some((rect, _)) = self.cursor_rect() {
-                self.damage_rows(rect.y, rect.bottom());
-            }
+            self.update_cursor(image, pos);
         }
         if let Some(reason) = ended {
             if !self.ended {
@@ -1637,26 +1672,76 @@ impl App {
         }
     }
 
-    /// Where the cursor sits in the window, clipped to the image.
-    fn cursor_rect(&self) -> Option<(Rect, f64)> {
-        let cursor = self.cursor.as_ref()?;
-        if self.image.is_empty() {
+    fn update_cursor(&mut self, image: Option<Arc<CursorImage>>, pos: (i32, i32)) {
+        if let Some(rect) = self.cursor_drawn {
+            self.damage_rows(rect.y, rect.bottom());
+        }
+        if self.cursor.is_some() && self.cursor_pos != pos && !self.controller.controlling() {
+            self.cursor_moved = Some(Instant::now());
+        }
+        self.cursor = image;
+        self.cursor_pos = pos;
+        if let Some(rect) = self.cursor_rect() {
+            self.damage_rows(rect.y, rect.bottom());
+        }
+    }
+
+    fn cursor_rect(&self) -> Option<Rect> {
+        if self.image.is_empty() || self.user_hidden || self.banner.is_some() || self.ended {
             return None;
         }
-        let factor = (self.image.w as f64 / self.session.0 as f64).max(0.5);
-        let (vx, vy) = geometry::view_point(
-            self.image,
-            self.session.0,
-            self.session.1,
-            self.cursor_pos.0 as f64,
-            self.cursor_pos.1 as f64,
-        );
-        let x = (vx - cursor.xhot as f64 * factor).round() as i32;
-        let y = (vy - cursor.yhot as f64 * factor).round() as i32;
-        let w = ((cursor.width as f64 * factor).round() as u32).max(1);
-        let h = ((cursor.height as f64 * factor).round() as u32).max(1);
-        let rect = Rect::new(x, y, w, h).intersect(&self.image);
-        (!rect.is_empty()).then_some((Rect::new(x, y, w, h), factor))
+        let (x, y) = if self.session_pointer().is_some() {
+            self.pointer?
+        } else {
+            self.cursor.as_ref()?;
+            geometry::view_point(
+                self.image,
+                self.session.0,
+                self.session.1,
+                self.cursor_pos.0 as f64,
+                self.cursor_pos.1 as f64,
+            )
+        };
+        Some(cursor::bounds(
+            x.round() as i32,
+            y.round() as i32,
+            self.metrics,
+        ))
+    }
+
+    fn tick_badge(&mut self, now: Instant) -> Option<Instant> {
+        let start = self.cursor_moved? + cursor::HOLD;
+        if now < start {
+            return Some(start);
+        }
+        if now >= self.next_badge {
+            if let Some(r) = self.cursor_rect() {
+                self.damage_rows(r.y, r.bottom());
+            }
+            self.next_badge = now + crate::pulse::FRAME;
+            if now >= start + cursor::FADE {
+                self.cursor_moved = None;
+                return None;
+            }
+        }
+        Some(self.next_badge)
+    }
+
+    fn tick_presence(&mut self, now: Instant) -> Option<Instant> {
+        if self.control.is_paused() || (!self.controller.controlling() && self.banner.is_none()) {
+            return None;
+        }
+        if now >= self.next_step {
+            self.next_step = now + Duration::from_millis(125);
+            self.step += 1;
+            if let Some(b) = &self.banner {
+                self.damage_rows(b.rect.y, b.rect.bottom());
+            } else {
+                let h = self.size.height as i32;
+                self.damage_rows(h - self.metrics.round(72.0) as i32, h);
+            }
+        }
+        Some(self.next_step)
     }
 
     fn draw(&mut self) {
@@ -1668,7 +1753,7 @@ impl App {
         self.rescale_dirty_rows();
 
         let cursor = self.cursor_rect();
-        let cursor_rect = cursor.map(|(r, _)| r.intersect(&self.image));
+        let cursor_rect = cursor.map(|r| r.intersect(&self.image));
         if cursor_rect != self.cursor_drawn {
             for r in [self.cursor_drawn, cursor_rect].into_iter().flatten() {
                 self.add_damage(r.y, r.bottom());
@@ -1677,7 +1762,7 @@ impl App {
         }
 
         let (y0, y1) = self.damage.take().unwrap_or((0, h as i32));
-        self.compose(y0, y1, cursor.map(|(r, f)| (r.x, r.y, f)));
+        self.compose(y0, y1, cursor);
 
         let Some(surface) = self.surface.as_mut() else {
             return;
@@ -1754,73 +1839,81 @@ impl App {
         self.src_dirty = None;
     }
 
-    /// Repaints canvas rows `y0..y1`: letterbox, image, cursor, status and
-    /// bar.
-    fn compose(&mut self, y0: i32, y1: i32, cursor: Option<(i32, i32, f64)>) {
+    /// Repaint only damaged rows, including the overlays above them.
+    fn compose(&mut self, y0: i32, y1: i32, cursor: Option<Rect>) {
         let (w, h) = (self.size.width, self.size.height);
+        let frame = Rect::new(0, 0, w, h);
         let clip = Rect::new(0, y0, w, (y1 - y0) as u32);
-        let image = self.image;
-        let status = self.status_text();
-        let bounds = Rect::new(0, 0, w, h);
-        let strip_status = self.strip_status();
-        let border_status = if !self.ended && self.controller.attention().is_some() {
-            StripStatus::Attention
-        } else {
-            strip_status
-        };
+        let now = Instant::now();
+        let status = self.status_text().filter(|_| !self.user_hidden);
+        let border_status = self.thumbnail_border();
         let hover_t = self.hover_anim.value;
+        let m = self.metrics;
+        let gutter = self.control_gutter();
+        let hold = gutter.and_then(|_| self.controller.hold_display(now));
         let mut canvas = Canvas::new(&mut self.canvas, w, h, clip);
-        if self.user_hidden {
-            canvas.fill(clip, palette::SURFACE_1);
-            if let Some(strip) = &self.strip {
-                strip.draw(
+        canvas.fill(
+            clip,
+            if self.user_hidden {
+                palette::SURFACE_1
+            } else {
+                palette::SURFACE
+            },
+        );
+        if !self.user_hidden {
+            canvas.blit(self.image, &self.scaled, self.image.w as usize);
+            canvas.clip = clip.intersect(&self.image);
+            if let Some(ring) = self
+                .pulse
+                .and_then(|p| p.ring(self.image, self.session, m.scale, now))
+            {
+                cursor::ripple(&mut canvas, ring);
+            }
+            if let Some(rect) = cursor {
+                let age = self
+                    .cursor_moved
+                    .map_or(Duration::MAX, |at| now.saturating_duration_since(at));
+                cursor::draw(
                     &mut canvas,
-                    self.metrics,
                     &mut self.text,
-                    self.hover,
-                    self.pressed,
-                    hover_t,
+                    m,
+                    rect,
+                    self.controller.controlling(),
+                    age,
                 );
             }
-            if self.mode == Mode::Thumbnail {
-                ui::draw_thumbnail_border(
-                    &mut canvas,
-                    bounds,
-                    self.metrics,
-                    border_status,
-                    hover_t,
-                );
-            }
-            return;
         }
-        canvas.fill(clip, palette::SURFACE);
-        canvas.blit(image, &self.scaled, image.w as usize);
-        if let (Some((x, y, factor)), Some(c)) = (cursor, &self.cursor) {
-            canvas.clip = clip.intersect(&image);
-            canvas.premultiplied(x, y, c.width, c.height, &c.pixels, factor);
-            canvas.clip = clip;
-        }
-        let ring = self
-            .pulse
-            .as_ref()
-            .and_then(|p| p.ring(image, self.session, self.metrics.scale, Instant::now()));
-        if let Some(ring) = ring {
-            canvas.clip = clip.intersect(&image);
-            let center = (ring.center.0 as f32, ring.center.1 as f32);
-            canvas.ring(
-                center,
-                ring.radius as f32,
-                ring.width as f32,
-                palette::EMBER,
-                ring.alpha,
+        // Hidden cards have no banner or control bar.
+        let control_clip = gutter.map_or(clip, |area| clip.intersect(&area));
+        canvas.clip = control_clip;
+        if let Some(banner) = &self.banner {
+            canvas.round_frame(self.image, m.px(22.0));
+            canvas.blend_fill(clip, palette::SURFACE, 207);
+            banner.draw(
+                &mut canvas,
+                m,
+                &mut self.text,
+                self.hover,
+                self.pressed,
+                self.step,
             );
-            canvas.clip = clip;
+        }
+        if let Some(bar) = &self.bar {
+            bar.draw(
+                &mut canvas,
+                m,
+                &mut self.text,
+                self.hover,
+                self.pressed,
+                hold.map(|c| c.0),
+            );
         }
         if let Some(label) = status {
-            let top = self.bar.as_ref().map_or(0, |b| b.rect.h);
-            let area = Rect::new(0, top as i32, w, h.saturating_sub(top));
-            let rect = ui::status_rect(area, label, self.metrics, &mut self.text);
-            ui::draw_status(&mut canvas, rect, label, self.metrics, &mut self.text);
+            let rect = ui::status_rect(frame, label, m, &mut self.text);
+            // Float transient messages without moving the guest under the pointer.
+            canvas.clip = clip;
+            ui::draw_status(&mut canvas, rect, label, m, &mut self.text);
+            canvas.clip = control_clip;
         }
         if let Some(strip) = &self.strip {
             strip.draw(
@@ -1832,27 +1925,18 @@ impl App {
                 hover_t,
             );
         }
-        if self.mode == Mode::Thumbnail {
-            ui::draw_thumbnail_border(&mut canvas, bounds, self.metrics, border_status, hover_t);
+        if let Some(status) = border_status {
+            ui::draw_thumbnail_border(&mut canvas, frame, m, status, hover_t);
         }
-        if let Some(banner) = &self.banner {
-            banner.draw(
-                &mut canvas,
-                self.metrics,
-                &mut self.text,
-                self.hover,
-                self.pressed,
+        if let Some((_, fraction)) = hold {
+            let width = (fraction * w as f32).round() as u32;
+            let height = m.round(2.0).max(2);
+            canvas.fill(
+                Rect::new(0, h as i32 - height as i32, width, height),
+                palette::EMBER,
             );
         }
-        if let Some(bar) = &self.bar {
-            bar.draw(
-                &mut canvas,
-                self.metrics,
-                &mut self.text,
-                self.hover,
-                self.pressed,
-            );
-        }
+        canvas.round_frame(frame, m.px(22.0));
     }
 }
 
@@ -1996,6 +2080,8 @@ impl ApplicationHandler<UserEvent> for App {
             self.tick_pulse(now),
             self.tick_hover(now),
             self.tick_activity(now),
+            self.tick_presence(now),
+            self.tick_badge(now),
         ]
         .into_iter()
         .flatten()

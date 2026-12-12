@@ -26,7 +26,8 @@ pub const YELLOW: u32 = 0x00e0_c040;
 pub const WHITE: u32 = 0x00ff_ffff;
 pub const RED: u32 = 0x00d0_2020;
 /// `--color-surface-1`, the bar.
-pub const BAR: u32 = 0x000f_0f11;
+pub const BAR: u32 = 0x0017_171a;
+pub const MARBLE: u32 = 0x00e9_e6df;
 pub const EMBER: u32 = 0x00ff_7a1a;
 pub const WAIT: Duration = Duration::from_secs(10);
 
@@ -397,19 +398,21 @@ impl Screen {
     }
 }
 
-/// Paste in the control bar, relative to the window: the bar's middle
-/// row, just right of Return control's ember outline.
+/// Locate Paste to the left of the marble Return control pill.
 pub fn paste_point(screen: &mut Screen, window: Placed) -> (u32, u32) {
+    let y = window.h - 34;
     let mut shot = screen.shot();
-    wait_until(WAIT, || {
-        shot = screen.shot();
-        near(at(&shot, window, 320, 31), EMBER, 12)
-    });
-    let right = (0..300)
-        .rev()
-        .find(|&x| near(at(&shot, window, x, 16), EMBER, 60))
+    assert!(
+        wait_until(WAIT, || {
+            shot = screen.shot();
+            near(at(&shot, window, 20, window.h - 1), EMBER, 12)
+        }),
+        "live lease fuse"
+    );
+    let left = (window.w - 150..window.w - 20)
+        .find(|&x| near(at(&shot, window, x, y), MARBLE, 12))
         .expect("Return control");
-    (right + 4 + 24, 16)
+    (left - 4 - 24, y)
 }
 
 pub fn at(frame: &Frame, window: Placed, x: u32, y: u32) -> u32 {

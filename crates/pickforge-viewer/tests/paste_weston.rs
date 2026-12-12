@@ -321,7 +321,11 @@ fn paste_refuses_a_click_that_completes_after_focus_moved_away() {
         .spawn()
         .expect("spawn weston-simple-shm");
     let covered = wait_until(WAIT, || {
-        !near(at(&rig.screen.shot(), rig.window, 320, 31), EMBER, 12)
+        !near(
+            at(&rig.screen.shot(), rig.window, 20, rig.window.h - 1),
+            EMBER,
+            12,
+        )
     });
     assert!(covered, "the other window did not show");
     rig.screen.button(1, false);
