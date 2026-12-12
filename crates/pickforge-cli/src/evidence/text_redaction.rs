@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use super::{is_flag, redact_secrets, ArtifactOrigin};
+use super::{decode_json_key_lossy, is_flag, redact_secrets, ArtifactOrigin};
 
 const REDACTED: &str = "[REDACTED]";
 /// Noncharacters never appear in real documents. The first two wrap the index of a JSON value
@@ -68,19 +68,72 @@ fn redact_fragment(text: &str, lighthouse: bool) -> String {
         .into_owned()
 }
 
+/// Tracks the last two unescaped `"` and escaped `\"` positions on the current line of `masked`
+/// so `assigns_secret` locates a quoted key's opening quote in O(1) without rescanning old text.
+#[derive(Default)]
+struct QuoteTracker {
+    slashes: usize,
+    plain_prev: Option<usize>,
+    plain_last: Option<usize>,
+    escaped_prev: Option<usize>,
+    escaped_last: Option<usize>,
+}
+
+impl QuoteTracker {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn observe(&mut self, offset: usize, text: &str) {
+        for (i, byte) in text.bytes().enumerate() {
+            match byte {
+                b'\\' => self.slashes += 1,
+                b'\n' => self.reset(),
+                b'"' => {
+                    let pos = offset + i;
+                    if self.slashes.is_multiple_of(2) {
+                        self.plain_prev = self.plain_last;
+                        self.plain_last = Some(pos);
+                    } else if self.slashes % 4 == 1 {
+                        // Outer JSON-escaped quote (`\"`); skip embedded `\\\"` (3 mod 4).
+                        self.escaped_prev = self.escaped_last;
+                        self.escaped_last = Some(pos);
+                    }
+                    self.slashes = 0;
+                }
+                _ => self.slashes = 0,
+            }
+        }
+    }
+
+    fn opening_quote_before(&self, close: usize, escaped: bool) -> Option<usize> {
+        let (prev, last) = if escaped {
+            (self.escaped_prev, self.escaped_last)
+        } else {
+            (self.plain_prev, self.plain_last)
+        };
+        if last == Some(close) {
+            prev
+        } else {
+            last.filter(|&pos| pos < close)
+        }
+    }
+}
+
 /// Replace each JSON object or array with a marker and return the redacted values in order.
 /// A value after a secret name, as in `password=[1,2]`, is secret as a whole. The search goes
 /// on after each value, so each byte is read at most twice.
 fn mask_json_values(text: &str, lighthouse: bool) -> (String, Vec<String>) {
     let mut masked = String::with_capacity(text.len());
     let mut values = Vec::new();
+    let mut quotes = QuoteTracker::default();
     let end = text.trim_end_matches(['\r', '\n']).len();
     let mut last = 0;
     while let Some(offset) = text[last..end].find(['{', '[']) {
         let start = last + offset;
         let prefix = &text[last..start];
-        push_plain(&mut masked, prefix);
-        let secret = assigns_secret(prefix);
+        push_plain(&mut masked, prefix, &mut quotes);
+        let secret = assigns_secret(&masked, &quotes);
         last = match json_value_end(&text.as_bytes()[start..]) {
             Some(length) => {
                 let json = &text[start..start + length];
@@ -88,30 +141,53 @@ fn mask_json_values(text: &str, lighthouse: bool) -> (String, Vec<String>) {
                 masked.push_str(&format!("{VALUE_START}{}{VALUE_END}", values.len() - 1));
                 start + length
             }
-            None => push_broken_json(&text[start..end], (secret, lighthouse), &mut masked) + start,
+            None => {
+                push_broken_json(
+                    &text[start..end],
+                    (secret, lighthouse),
+                    &mut masked,
+                    &mut values,
+                    &mut quotes,
+                ) + start
+            }
         };
     }
-    push_plain(&mut masked, &text[last..]);
+    push_plain(&mut masked, &text[last..], &mut quotes);
     (masked, values)
 }
 
-/// Push JSON that breaks off, rewritten leniently up to where its outer container closes. It
-/// stays plain text, so the plain-text rules still see it. After a closer that does not match
-/// inside a secret value, the rest is redacted. Returns the length it used.
-fn push_broken_json(text: &str, (secret, lighthouse): (bool, bool), masked: &mut String) -> usize {
+/// Push JSON that breaks off, rewritten leniently up to where its outer container closes.
+/// Plain-text rules run on the recovered span itself before it is stored behind a placeholder,
+/// preserving the recovered object boundary so tokens inside it cannot bleed into trailing log text.
+fn push_broken_json(
+    text: &str,
+    (secret, lighthouse): (bool, bool),
+    masked: &mut String,
+    values: &mut Vec<String>,
+    quotes: &mut QuoteTracker,
+) -> usize {
     let rewrite = rewrite_json(text, secret, (lighthouse, true));
-    push_plain(masked, &rewrite.stored);
+    let mut stored = redact_secrets(&rewrite.stored);
     if rewrite.uncertain {
-        masked.push_str(REDACTED);
+        stored.push_str(REDACTED);
+        values.push(stored);
+        masked.push_str(&format!("{VALUE_START}{}{VALUE_END}", values.len() - 1));
+        quotes.reset();
         return text.len();
     }
+    values.push(stored);
+    masked.push_str(&format!("{VALUE_START}{}{VALUE_END}", values.len() - 1));
     rewrite.used
 }
 
-fn push_plain(masked: &mut String, text: &str) {
+fn push_plain(masked: &mut String, text: &str, quotes: &mut QuoteTracker) {
+    let offset = masked.len();
     if text.contains(VALUE_START) {
-        masked.push_str(&text.replace(VALUE_START, "\u{FDD0}x"));
+        let replaced = text.replace(VALUE_START, "\u{FDD0}x");
+        quotes.observe(offset, &replaced);
+        masked.push_str(&replaced);
     } else {
+        quotes.observe(offset, text);
         masked.push_str(text);
     }
 }
@@ -244,14 +320,53 @@ fn json_number_end(bytes: &[u8], start: usize) -> Option<usize> {
     Some(index)
 }
 
-/// True when the text ends with a secret name and a separator, as in `password=` or
-/// `"password": `. The name follows the rules for JSON keys.
-fn assigns_secret(prefix: &str) -> bool {
-    static ASSIGNMENT: OnceLock<Regex> = OnceLock::new();
-    ASSIGNMENT
-        .get_or_init(|| Regex::new(r#"([\w.-]+)"?[ \t]*[=:][ \t]*$"#).unwrap())
-        .captures(prefix)
-        .is_some_and(|captures| secret_key(&captures[1]))
+fn trailing_backslashes(bytes: &[u8], quote: usize) -> usize {
+    let mut slashes = 0;
+    let mut i = quote;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        slashes += 1;
+        i -= 1;
+    }
+    slashes
+}
+
+/// True when the text ends with a secret name and a separator, as in `password=`,
+/// `"password": `, `"\u0070assword": ` (#403), or `"password"]: ` / `"api_keytoken": }` (#405).
+/// The name follows the rules for JSON keys.
+fn assigns_secret(prefix: &str, quotes: &QuoteTracker) -> bool {
+    let trimmed = prefix.trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '}' | ']'));
+    let Some(before_sep) = trimmed.strip_suffix(['=', ':']) else {
+        return false;
+    };
+    let before_sep =
+        before_sep.trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '}' | ']'));
+    let bare_source = if let Some(quoted_end) = before_sep.strip_suffix('"') {
+        let close = quoted_end.len();
+        let slashes = trailing_backslashes(before_sep.as_bytes(), close);
+        let escaped = match slashes % 4 {
+            1 => Some(true),
+            0 | 2 => Some(false),
+            _ => None,
+        };
+        if let Some((escaped, open)) =
+            escaped.and_then(|e| quotes.opening_quote_before(close, e).map(|o| (e, o)))
+        {
+            let decoded = if escaped {
+                let outer = decode_json_key_lossy(&format!("{}\"", &before_sep[open..close - 1]));
+                decode_json_key_lossy(&format!("\"{outer}\""))
+            } else {
+                decode_json_key_lossy(&before_sep[open..])
+            };
+            return secret_key(&decoded);
+        }
+        quoted_end.strip_suffix('\\').unwrap_or(quoted_end)
+    } else {
+        before_sep
+    };
+    let before_word = bare_source
+        .trim_end_matches(|ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-'));
+    let name = &bare_source[before_word.len()..];
+    !name.is_empty() && secret_key(name)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -259,6 +374,12 @@ enum Key {
     /// The next string is a key.
     Expected,
     Plain,
+    /// Plain key's `:` parsed, waiting for its value token (never recover a closer-spanning key here).
+    PlainAwaitValue,
+    /// Secret key parsed, waiting for its `:` (stray closers before `:` are skipped in broken JSON).
+    SecretBeforeColon,
+    /// Secret key's `:` parsed, waiting for the first value token (stray closers are skipped).
+    SecretAwaitValue,
     Secret,
     /// The top-level `audits` key of a Lighthouse report.
     Audits,
@@ -320,18 +441,47 @@ fn rewrite_json(json: &str, secret: bool, (lighthouse, broken): (bool, bool)) ->
                 &mut frames,
                 &mut stored,
             ),
-            b'-' | b'0'..=b'9' => Some(push_number(json, index, inherited, &mut stored)),
+            b'-' | b'0'..=b'9' => {
+                mark_value_started(&mut frames);
+                Some(push_number(json, index, inherited, &mut stored))
+            }
             b'{' | b'[' | b'}' | b']' | b':' | b',' | b' ' | b'\t' | b'\r' | b'\n' => {
                 // Secrecy only grows inward, so `inherited` covers every open container.
+                // Both `SecretBeforeColon` and `SecretAwaitValue` skip stray closers in O(1)
+                // so a closer before `:` or before the first value token cannot pop the secret scope.
+                let stray_in_secret = broken
+                    && matches!(byte, b'}' | b']')
+                    && matches!(
+                        frames.last(),
+                        Some(
+                            Frame::Object {
+                                key: Key::SecretBeforeColon | Key::SecretAwaitValue,
+                                ..
+                            } | Frame::Array {
+                                key: Key::SecretBeforeColon | Key::SecretAwaitValue,
+                                ..
+                            }
+                        )
+                    );
                 let mismatched =
                     matches!(byte, b'}' | b']') && frames.last().map(Frame::closer) != Some(byte);
-                (!mismatched || !inherited).then(|| {
-                    if !mismatched {
+                (stray_in_secret || !mismatched || !inherited).then(|| {
+                    if !stray_in_secret && !mismatched {
                         track_structure(byte, inherited, &mut frames);
                     }
                     stored.push(char::from(byte));
                     index + 1
                 })
+            }
+            _ if broken
+                && json[index..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace) =>
+            {
+                let end = skip_unicode_whitespace(json, index);
+                stored.push_str(&json[index..end]);
+                Some(end)
             }
             _ => push_word(
                 json,
@@ -363,14 +513,28 @@ fn rewrite_json(json: &str, secret: bool, (lighthouse, broken): (bool, bool)) ->
 fn inherited_secret(frames: &[Frame], root: bool) -> bool {
     match frames.last() {
         Some(Frame::Object { secret, key, .. } | Frame::Array { secret, key }) => {
-            *secret || *key == Key::Secret
+            *secret
+                || matches!(
+                    *key,
+                    Key::Secret | Key::SecretBeforeColon | Key::SecretAwaitValue
+                )
         }
         None => root,
     }
 }
 
-/// Copy one string token, redacted, and return the index after it, or None when the structure
-/// became uncertain inside a secret value.
+fn mark_value_started(frames: &mut [Frame]) {
+    if let Some(Frame::Object { key, .. } | Frame::Array { key, .. }) = frames.last_mut() {
+        match *key {
+            Key::SecretAwaitValue => *key = Key::Secret,
+            Key::PlainAwaitValue => *key = Key::Plain,
+            _ => {}
+        }
+    }
+}
+
+/// Copy one string token, redacted, and return the index after it (or None when the structure
+/// became uncertain inside a secret value).
 fn push_string(
     json: &str,
     start: usize,
@@ -381,15 +545,25 @@ fn push_string(
     let end = string_end(json.as_bytes(), start);
     let token = &json[start..end];
     let root = frames.len() == 1;
-    match key_slot(frames, colon_follows(json.as_bytes(), end), inherited)? {
+    let has_colon = colon_follows(json, end, frames, broken, inherited);
+    let slot = key_slot(frames, has_colon, inherited)?;
+    match slot {
         Some((key, audit_map)) => {
             // A key that does not decode may hide a secret name.
-            *key = serde_json::from_str::<String>(token).map_or(Key::Secret, |name| {
+            let kind = serde_json::from_str::<String>(token).map_or(Key::Secret, |name| {
                 key_kind(&name, audit_map, lighthouse && root)
             });
+            *key = if kind == Key::Secret && broken && has_colon {
+                Key::SecretBeforeColon
+            } else {
+                kind
+            };
             stored.push_str(&redact_json_string(token, broken && inherited));
         }
-        None => stored.push_str(&redact_json_string(token, inherited)),
+        None => {
+            mark_value_started(frames);
+            stored.push_str(&redact_json_string(token, inherited));
+        }
     }
     Some(end)
 }
@@ -416,11 +590,41 @@ fn key_slot(
     }
 }
 
-fn colon_follows(bytes: &[u8], end: usize) -> bool {
-    bytes[end..]
-        .iter()
-        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
-        == Some(&b':')
+fn colon_follows(json: &str, end: usize, frames: &[Frame], broken: bool, inherited: bool) -> bool {
+    if !broken {
+        return json.as_bytes()[end..]
+            .iter()
+            .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+            == Some(&b':');
+    }
+    let mut depth = frames.len();
+    let mut popped_array = false;
+    for ch in json[end..].chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if ch == ':' {
+            return true;
+        }
+        if inherited || !matches!(ch, ']' | '}') {
+            return false;
+        }
+        if popped_array && ch == '}' {
+            return false;
+        }
+        match frames.get(depth.saturating_sub(1)) {
+            Some(Frame::Object {
+                key: Key::PlainAwaitValue,
+                ..
+            }) if ch == '}' => return false,
+            Some(Frame::Array { .. }) if ch == ']' && depth > 1 => {
+                depth -= 1;
+                popped_array = true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// An audit id in a Lighthouse report, such as `third-party-cookies`, is not a secret key.
@@ -436,6 +640,17 @@ fn key_kind(name: &str, audit_map: bool, lighthouse_root: bool) -> Key {
     }
 }
 
+fn skip_unicode_whitespace(json: &str, mut index: usize) -> usize {
+    for ch in json[index..].chars() {
+        if ch.is_whitespace() {
+            index += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    index
+}
+
 /// Copy a run of other text from JSON that broke off, such as `INFO` in `[INFO]`. In a key
 /// position it names the key; under a secret key it is replaced unless it is a flag.
 fn push_word(
@@ -445,25 +660,34 @@ fn push_word(
     frames: &mut [Frame],
     stored: &mut String,
 ) -> Option<usize> {
-    let length = json.as_bytes()[start..]
-        .iter()
-        .take_while(|byte| {
-            !matches!(
-                byte,
-                b'"' | b'{' | b'[' | b'}' | b']' | b':' | b',' | b' ' | b'\t' | b'\r' | b'\n'
-            )
-        })
-        .count();
-    let end = start + length;
+    let mut end = start;
+    for ch in json[start..].chars() {
+        if ch.is_whitespace() || matches!(ch, '"' | '{' | '[' | '}' | ']' | ':' | ',') {
+            break;
+        }
+        end += ch.len_utf8();
+    }
     let word = &json[start..end];
     let root = frames.len() == 1;
-    match key_slot(frames, colon_follows(json.as_bytes(), end), inherited)? {
+    let has_colon = colon_follows(json, end, frames, true, inherited);
+    match key_slot(frames, has_colon, inherited)? {
         Some((key, audit_map)) => {
-            *key = key_kind(word, audit_map, lighthouse && root);
+            let kind = key_kind(word, audit_map, lighthouse && root);
+            *key = if kind == Key::Secret && has_colon {
+                Key::SecretBeforeColon
+            } else {
+                kind
+            };
             stored.push_str(if inherited { REDACTED } else { word });
         }
-        None if inherited && !is_flag(word) && word != "null" => stored.push_str(REDACTED),
-        None => stored.push_str(word),
+        None if inherited && !is_flag(word) && word != "null" => {
+            mark_value_started(frames);
+            stored.push_str(REDACTED);
+        }
+        None => {
+            mark_value_started(frames);
+            stored.push_str(word);
+        }
     }
     Some(end)
 }
@@ -486,6 +710,7 @@ fn push_number(json: &str, start: usize, inherited: bool, stored: &mut String) -
 fn track_structure(byte: u8, inherited: bool, frames: &mut Vec<Frame>) {
     match byte {
         b'{' => {
+            mark_value_started(frames);
             let audit_map = matches!(
                 frames.last(),
                 Some(Frame::Object {
@@ -499,17 +724,37 @@ fn track_structure(byte: u8, inherited: bool, frames: &mut Vec<Frame>) {
                 key: Key::Expected,
             });
         }
-        b'[' => frames.push(Frame::Array {
-            secret: inherited,
-            key: Key::Plain,
-        }),
+        b'[' => {
+            mark_value_started(frames);
+            frames.push(Frame::Array {
+                secret: inherited,
+                key: Key::Plain,
+            });
+        }
         b'}' | b']' => {
             frames.pop();
         }
+        b':' => {
+            if let Some(Frame::Object { key, .. } | Frame::Array { key, .. }) = frames.last_mut() {
+                match *key {
+                    Key::SecretBeforeColon => *key = Key::SecretAwaitValue,
+                    Key::Plain => *key = Key::PlainAwaitValue,
+                    _ => {}
+                }
+            }
+        }
         b',' => match frames.last_mut() {
-            Some(Frame::Object { key, .. }) => *key = Key::Expected,
-            Some(Frame::Array { key, .. }) => *key = Key::Plain,
-            None => {}
+            Some(Frame::Object { key, .. })
+                if !matches!(*key, Key::SecretBeforeColon | Key::SecretAwaitValue) =>
+            {
+                *key = Key::Expected;
+            }
+            Some(Frame::Array { key, .. })
+                if !matches!(*key, Key::SecretBeforeColon | Key::SecretAwaitValue) =>
+            {
+                *key = Key::Plain;
+            }
+            _ => {}
         },
         _ => {}
     }
@@ -558,11 +803,11 @@ fn redact_json_string(token: &str, secret: bool) -> String {
     }
 }
 
-fn secret_key(key: &str) -> bool {
+pub(super) fn secret_key(key: &str) -> bool {
     static KEY: OnceLock<Regex> = OnceLock::new();
     KEY.get_or_init(|| {
-        // After token, a separator, capital, digit or the end must follow, so max_tokens and
-        // tokenizer stay readable, as on the text path.
+        // After token, a separator, capital, digit or the end must follow, so max_tokens,
+        // tokenizer, and metrics like "Token count" stay readable across all redaction paths.
         Regex::new(
             r"(?i)api[_-]?key|secret|password|passwd|authorization|cookie|token(?:[_.-]|(?-i:[A-Z])|[0-9]|$)",
         )
@@ -1041,6 +1286,348 @@ mod tests {
         assert_eq!(
             stored,
             "<h><node text=\"&amp;bogus; password=[REDACTED]\" desc=\"&amp;lt; token=[REDACTED]\" hint=\"a&nbsp;b token=[REDACTED]\" note=\"&#1;&#xFDD2; token=[REDACTED]\"/></h>"
+        );
+    }
+
+    #[test]
+    fn redacts_stray_closers_before_or_after_colon_and_escaped_plain_keys() {
+        // #405 examples in log lines and nested broken JSON.
+        let stray_before = r#"{"a":1 "password"]: "hunter21"} ok"#;
+        assert_eq!(
+            redact_text_artifact(stray_before, ArtifactOrigin::AndroidLogcat),
+            r#"{"a":1 "password"]: "[REDACTED]"} ok"#
+        );
+        let stray_after = r#"{"api_keytoken": }"hunter2"}"#;
+        assert_eq!(
+            redact_text_artifact(stray_after, ArtifactOrigin::AndroidLogcat),
+            r#"{"api_keytoken": }"[REDACTED]"}"#
+        );
+        let stray_nested = r#"{"api_keytoken": }{"v":"hunter3"}}"#;
+        let stored = redact_text_artifact(stray_nested, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("hunter3"), "{stored}");
+        let stray_brace_before = r#"{"a":1 "password"}: "hunter4"} ok"#;
+        let stored = redact_text_artifact(stray_brace_before, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("hunter4"), "{stored}");
+        // #403: escaped secret keys in plain text and before JSON containers.
+        let escaped_plain =
+            "D/app: \"\\u0070assword\": \"hunter5\" ok\nD/app: \"\\u0075ser\": \"alice\" ok\n";
+        assert_eq!(
+            redact_text_artifact(escaped_plain, ArtifactOrigin::AndroidLogcat),
+            "D/app: \"\\u0070assword\": \"[REDACTED]\" ok\nD/app: \"\\u0075ser\": \"alice\" ok\n"
+        );
+        let escaped_container = r#"D/app: "\u0070assword": {"v":"hunter6"} ok"#;
+        assert_eq!(
+            redact_text_artifact(escaped_container, ArtifactOrigin::AndroidLogcat),
+            r#"D/app: "\u0070assword": {"v":"[REDACTED]"} ok"#
+        );
+        // Valid JSON and lines without secret keys (including non-ASCII labels) remain byte-identical.
+        let benign = r#"{"a":1,"user":"alice","items":["password","ok"]}"#;
+        assert_eq!(
+            redact_text_artifact(benign, ArtifactOrigin::AndroidLogcat),
+            benign
+        );
+        let non_ascii = "D/app: clé: {}";
+        assert_eq!(
+            redact_text_artifact(non_ascii, ArtifactOrigin::AndroidLogcat),
+            non_ascii
+        );
+        // Many consecutive stray closers before colon stay linear time and still redact.
+        let many_closers = format!(r#"{{"a":1 "password"{}: "hunter7"}}"#, "]".repeat(8_000));
+        let stored = redact_text_artifact(&many_closers, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("hunter7"), "secret leaked");
+        // Nested closer after colon must not drop the inner secret scope, even with NBSP padding.
+        let nested_after = r#"D/app: {"wrapper":{"password": }{"v":"SAMPLE"}}"#;
+        assert!(
+            !redact_text_artifact(nested_after, ArtifactOrigin::AndroidLogcat).contains("SAMPLE")
+        );
+        let nested_nbsp_after = "D/app: {\"wrapper\":{\"password\":\u{00a0}}{\"v\":\"SAMPLE\"}} ok";
+        let redacted_nbsp_after =
+            redact_text_artifact(nested_nbsp_after, ArtifactOrigin::AndroidLogcat);
+        assert!(!redacted_nbsp_after.contains("SAMPLE"));
+        assert!(redacted_nbsp_after.ends_with(" ok"));
+        let nested_nbsp_before =
+            "D/app: {\"wrapper\":{\"password\"\u{00a0}:{\"v\":\"SAMPLE\"}}} ok";
+        let redacted_nbsp_before =
+            redact_text_artifact(nested_nbsp_before, ArtifactOrigin::AndroidLogcat);
+        assert!(!redacted_nbsp_before.contains("SAMPLE"));
+        assert!(redacted_nbsp_before.ends_with(" ok"));
+        // Key with only a closing quote still redacts its container value.
+        let closing_only = r#"D/app: password": {"v":"SAMPLE"} ok"#;
+        let redacted_closing = redact_text_artifact(closing_only, ArtifactOrigin::AndroidLogcat);
+        assert!(!redacted_closing.contains("SAMPLE"));
+        assert!(redacted_closing.ends_with(" ok"));
+        // Unicode NBSP around colon in container assignment and broken JSON.
+        let nbsp_container = "D/app: \"\\u0070assword\"\u{00a0}:\u{00a0}{\"v\":\"SAMPLE\"}";
+        assert!(
+            !redact_text_artifact(nbsp_container, ArtifactOrigin::AndroidLogcat).contains("SAMPLE")
+        );
+        let nbsp_broken = "D/app: {\"a\":1 \"password\"]\u{00a0}: {\"v\":\"SAMPLE\"}}";
+        assert!(
+            !redact_text_artifact(nbsp_broken, ArtifactOrigin::AndroidLogcat).contains("SAMPLE")
+        );
+        // Repeated malformed fragments with escaped quotes stay linear time.
+        let repeated = format!("{}[INFO]", r#"[INFO] public\":"#.repeat(6_400));
+        assert_eq!(
+            redact_text_artifact(&repeated, ArtifactOrigin::AndroidLogcat),
+            repeated
+        );
+    }
+
+    #[test]
+    fn redacts_multiline_and_double_escaped_secret_values() {
+        // Unfinished value before next quoted key redacts both credentials (#405).
+        let unfinished_same_line =
+            r#"D/app: "password": ] "SAMPLE_FIRST, "token": "SAMPLE_SECOND""#;
+        let redacted_same_line =
+            redact_text_artifact(unfinished_same_line, ArtifactOrigin::AndroidLogcat);
+        assert!(!redacted_same_line.contains("SAMPLE_FIRST"));
+        assert!(!redacted_same_line.contains("SAMPLE_SECOND"));
+        // Multiline LF credentials (complete and unfinished before next key) redact in redact_secrets.
+        let multiline_complete = "\"password\": \"PART_ONE\nPART_TWO\"";
+        let redacted_ml = super::super::redact_secrets(multiline_complete);
+        assert!(!redacted_ml.contains("PART_ONE") && !redacted_ml.contains("PART_TWO"));
+        let multiline_unfinished = "\"password\": \"UNFINISHED\n\"token\": \"SAMPLE_TOKEN\"";
+        let redacted_ml_unf = super::super::redact_secrets(multiline_unfinished);
+        assert!(!redacted_ml_unf.contains("UNFINISHED"));
+        assert!(!redacted_ml_unf.contains("SAMPLE_TOKEN"));
+        // JSON-escaped value ending in literal backslash (5 backslashes before quote) + next key.
+        let trailing_bs_pair =
+            r#"\"password\": \"SAMPLE_TRAILING\\\\\", \"token\": \"SAMPLE_SECOND\""#;
+        let redacted_bs_pair =
+            redact_text_artifact(trailing_bs_pair, ArtifactOrigin::AndroidLogcat);
+        assert!(!redacted_bs_pair.contains("SAMPLE_TRAILING"));
+        assert!(!redacted_bs_pair.contains("SAMPLE_SECOND"));
+        let trailing_bs_eof = r#"\"password\": \"SAMPLE_TRAILING\\\\\""#;
+        assert!(
+            !redact_text_artifact(trailing_bs_eof, ArtifactOrigin::AndroidLogcat)
+                .contains("SAMPLE_TRAILING")
+        );
+        // JSON-escaped fragment with Unicode-escaped secret key (`\\u0070assword`).
+        let double_escaped_key = r#"\"\\u0070assword\": \"SAMPLE_ENCODED_KEY\""#;
+        assert!(
+            !redact_text_artifact(double_escaped_key, ArtifactOrigin::AndroidLogcat)
+                .contains("SAMPLE_ENCODED_KEY")
+        );
+        // Doubly escaped secret key before a JSON array container masks numeric array values.
+        let double_escaped_arr = r#"\"\\u0070assword\": [987654321]"#;
+        assert!(
+            !redact_text_artifact(double_escaped_arr, ArtifactOrigin::AndroidLogcat)
+                .contains("987654321")
+        );
+        // Broken JSON multiline password across raw LF redacts both lines in redact_secrets.
+        let broken_multiline = "{\"password\": \"PART_ONE\nPART_TWO\"}";
+        let redacted_broken_ml = super::super::redact_secrets(broken_multiline);
+        assert!(
+            !redacted_broken_ml.contains("PART_ONE") && !redacted_broken_ml.contains("PART_TWO")
+        );
+        // Unfinished escaped secret value at EOF or before another escaped key redacts both.
+        let unfinished_esc_eof = r#"D/app: \"password\": \"SAMPLE_EOF_SECRET"#;
+        assert!(
+            !redact_text_artifact(unfinished_esc_eof, ArtifactOrigin::AndroidLogcat)
+                .contains("SAMPLE_EOF_SECRET")
+        );
+        let unfinished_esc_pair =
+            r#"D/app: \"password\": \"SAMPLE_FIRST, \"token\": \"SAMPLE_SECOND\""#;
+        let redacted_esc_pair =
+            redact_text_artifact(unfinished_esc_pair, ArtifactOrigin::AndroidLogcat);
+        assert!(!redacted_esc_pair.contains("SAMPLE_FIRST"));
+        assert!(!redacted_esc_pair.contains("SAMPLE_SECOND"));
+        // Escaped multiline value carries escaped quote style and stops at `\"`, keeping trailing text.
+        let escaped_ml = "\\\"password\\\": \\\"PART_ONE\nPART_TWO\\\" keep_tail";
+        let redacted_esc_ml = super::super::redact_secrets(escaped_ml);
+        assert!(!redacted_esc_ml.contains("PART_ONE") && !redacted_esc_ml.contains("PART_TWO"));
+        assert!(redacted_esc_ml.contains("keep_tail"));
+    }
+
+    #[test]
+    fn redacts_bare_cr_and_preserves_independent_log_lines() {
+        // Bare CR inside escaped and plain secret values redacts across CR within the same line.
+        let bare_cr_escaped = "D/app: \\\"password\\\": \\\"PART_ONE\rPART_TWO\\\" keep_cr";
+        let redacted_cr_esc = redact_text_artifact(bare_cr_escaped, ArtifactOrigin::AndroidLogcat);
+        assert!(!redacted_cr_esc.contains("PART_ONE") && !redacted_cr_esc.contains("PART_TWO"));
+        assert!(redacted_cr_esc.ends_with(" keep_cr"));
+        let bare_cr_plain = "\"password\": \"PART_ONE\rPART_TWO\" keep_plain";
+        let redacted_cr_plain =
+            redact_text_artifact(bare_cr_plain, ArtifactOrigin::DevtoolsConsole);
+        assert!(!redacted_cr_plain.contains("PART_ONE") && !redacted_cr_plain.contains("PART_TWO"));
+        assert!(redacted_cr_plain.ends_with(" keep_plain"));
+        // Bare CR between colon and opening quote still redacts the credential.
+        let bare_cr_colon = "\"password\":\r\"SECRET_AFTER_CR\" keep_colon";
+        let redacted_cr_colon = redact_text_artifact(bare_cr_colon, ArtifactOrigin::AndroidLogcat);
+        assert!(!redacted_cr_colon.contains("SECRET_AFTER_CR"));
+        assert!(redacted_cr_colon.ends_with(" keep_colon"));
+        // Quoted colon in trailing text after a credential must not leave an extra quote.
+        let quoted_colon = "\"password\": \"SECRET\" \":\" ok";
+        assert_eq!(
+            redact_text_artifact(quoted_colon, ArtifactOrigin::AndroidLogcat),
+            "\"password\": \"[REDACTED]\" \":\" ok"
+        );
+        // Bare CR before an array value preserves quote tracker positions.
+        let cr_array = "D/app: \"\\u0070assword\"]:\r[\"FIXTURE\"]";
+        assert!(!redact_text_artifact(cr_array, ArtifactOrigin::AndroidLogcat).contains("FIXTURE"));
+        // Unicode NBSP before a following quoted key is recognized as a key boundary.
+        let nbsp_next_key = "\"password\": \"PART_ONE\u{00a0}\"token\": \"SECOND_SECRET\"";
+        let redacted_nbsp = redact_text_artifact(nbsp_next_key, ArtifactOrigin::AndroidLogcat);
+        assert!(!redacted_nbsp.contains("PART_ONE") && !redacted_nbsp.contains("SECOND_SECRET"));
+        // Leading NBSP on the next line after an unfinished credential preserves the next field cleanly.
+        let nbsp_line = "\"password\": \"PART_ONE\n\u{00a0}\"public\": \"KEEP_ME\"";
+        let redacted_nbsp_line = super::super::redact_secrets(nbsp_line);
+        assert!(!redacted_nbsp_line.contains("PART_ONE"));
+        assert!(redacted_nbsp_line.contains("\u{00a0}\"public\": \"KEEP_ME\""));
+        // Text log artifacts process each line independently so an unfinished quote on one
+        // line cannot erase an adjacent DevTools JSON event or a later brief logcat record.
+        let adjacent_devtools =
+            "\"password\": \"UNFINISHED\n{\"type\":\"console\",\"text\":\"keep me\"}\n";
+        let redacted_dt = redact_text_artifact(adjacent_devtools, ArtifactOrigin::DevtoolsConsole);
+        assert!(!redacted_dt.contains("UNFINISHED"));
+        assert!(redacted_dt.contains("{\"type\":\"console\",\"text\":\"keep me\"}"));
+        let brief_unfinished =
+            "D/app: \"password\": \"UNFINISHED\nD/app: independent safe message\n";
+        let redacted_brief_unf =
+            redact_text_artifact(brief_unfinished, ArtifactOrigin::AndroidLogcat);
+        assert!(!redacted_brief_unf.contains("UNFINISHED"));
+        assert!(redacted_brief_unf.contains("independent safe message"));
+        // Unfinished value before a spaced secret key ("access token") still redacts the second credential.
+        let spaced_next_key = "\"password\": \"PART_ONE, \"access token\": \"SECOND_SECRET\"";
+        let redacted_spaced = redact_text_artifact(spaced_next_key, ArtifactOrigin::AndroidLogcat);
+        assert!(!redacted_spaced.contains("PART_ONE"));
+        assert!(!redacted_spaced.contains("SECOND_SECRET"));
+        // Malformed JSON colon lookahead must not skip the object's matching closer and erase trailing log text.
+        let malformed_trailing = "D/app: {\"password\": \"SECRET\"} : keep trailing log";
+        let redacted_trailing =
+            redact_text_artifact(malformed_trailing, ArtifactOrigin::AndroidLogcat);
+        assert!(!redacted_trailing.contains("SECRET"));
+        assert!(redacted_trailing.ends_with(" : keep trailing log"));
+        let malformed_plain_val = "D/app: {\"a\": 1 \"public\": \"token\"} : keep trailing log";
+        let redacted_plain_val =
+            redact_text_artifact(malformed_plain_val, ArtifactOrigin::AndroidLogcat);
+        assert!(redacted_plain_val.ends_with(" : keep trailing log"));
+        // JSON-encoded secret key with an embedded escaped quote redacts both scalar and container values.
+        let embedded_scalar = r#"D/app: \"a\\\"password\": \"EMBEDDED_SCALAR\""#;
+        assert!(
+            !redact_text_artifact(embedded_scalar, ArtifactOrigin::AndroidLogcat)
+                .contains("EMBEDDED_SCALAR")
+        );
+        let embedded_container = r#"D/app: \"a\\\"password\": {"v":"EMBEDDED_CONTAINER"}"#;
+        assert!(
+            !redact_text_artifact(embedded_container, ArtifactOrigin::AndroidLogcat)
+                .contains("EMBEDDED_CONTAINER")
+        );
+        // Escaped "access token " with trailing whitespace follows the same secret_key rule
+        // as strict JSON (both preserve it, while "access token" without trailing padding redacts).
+        let spaced_valid = r#"{"access token ": "KEEP_SPACED"}"#;
+        assert_eq!(
+            redact_text_artifact(spaced_valid, ArtifactOrigin::DevtoolsConsole),
+            spaced_valid
+        );
+        let spaced_container = r#"D/app: \"access token\": {"v":"SPACED_OBJ_SECRET"}"#;
+        assert!(
+            !redact_text_artifact(spaced_container, ArtifactOrigin::AndroidLogcat)
+                .contains("SPACED_OBJ_SECRET")
+        );
+    }
+
+    #[test]
+    fn redacts_bare_values_and_preserves_broken_json_boundaries() {
+        // Plain-text pass preserves recovered broken-JSON object boundary before quoted trailing text.
+        let malformed_quoted_tail = r#"D/app: {"a": 1 "public": "token"} : "keep quoted tail""#;
+        assert!(
+            redact_text_artifact(malformed_quoted_tail, ArtifactOrigin::AndroidLogcat)
+                .ends_with(r#" : "keep quoted tail""#)
+        );
+        // Standalone plain-text path also preserves trailing text after a `["token"]` array.
+        let standalone_arr = r#"["token"] : "keep standalone""#;
+        assert_eq!(super::super::redact_secrets(standalone_arr), standalone_arr);
+        // Array value inside malformed object preserves quoted tail after object closes.
+        let malformed_arr_tail = r#"D/app: {"a": 1 "public": ["token"]} : "keep quoted tail""#;
+        assert!(
+            redact_text_artifact(malformed_arr_tail, ArtifactOrigin::AndroidLogcat)
+                .ends_with(r#" : "keep quoted tail""#)
+        );
+        // Stray `]` after `"password"` inside a malformed array still recovers scalar and object secrets.
+        let array_stray_scalar = r#"D/app: ["a" "password"]: "ARR_SCALAR"]"#;
+        assert!(
+            !redact_text_artifact(array_stray_scalar, ArtifactOrigin::AndroidLogcat)
+                .contains("ARR_SCALAR")
+        );
+        let array_stray_obj = r#"D/app: ["a" "password"]: {"v": "ARR_OBJ"}]"#;
+        assert!(
+            !redact_text_artifact(array_stray_obj, ArtifactOrigin::AndroidLogcat)
+                .contains("ARR_OBJ")
+        );
+        // Bare credential with embedded brackets (`BARE[middle]suffix`) redacts completely.
+        let bare_brackets = "D/app: \"\\u0070assword\": BARE[middle]suffix ok";
+        let redacted_bare_b = redact_text_artifact(bare_brackets, ArtifactOrigin::AndroidLogcat);
+        assert!(
+            !redacted_bare_b.contains("BARE")
+                && !redacted_bare_b.contains("middle")
+                && !redacted_bare_b.contains("suffix")
+        );
+        assert!(redacted_bare_b.ends_with(" ok"));
+        // Bracketed suffix inside an escaped secret key preserves quote tracking for container masking.
+        let bracketed_key_obj = "D/app: \"\\u0070assword[prod]\": {\"v\":\"BRACKET_SECRET\"}";
+        assert!(
+            !redact_text_artifact(bracketed_key_obj, ArtifactOrigin::AndroidLogcat)
+                .contains("BRACKET_SECRET")
+        );
+        // Bare unquoted value after an escaped secret key with stray closer is redacted in both paths.
+        let bare_val = "D/app: \"\\u0070assword\"]: FIXTURE_VALUE ok";
+        let redacted_bare_log = redact_text_artifact(bare_val, ArtifactOrigin::AndroidLogcat);
+        assert!(!redacted_bare_log.contains("FIXTURE_VALUE"));
+        assert!(redacted_bare_log.ends_with(" ok"));
+        let redacted_bare_sec = super::super::redact_secrets(bare_val);
+        assert!(!redacted_bare_sec.contains("FIXTURE_VALUE"));
+        assert!(redacted_bare_sec.ends_with(" ok"));
+        // Metric keys like "Token count" keep their numeric value.
+        let token_metric = r#"{"Token count": 100}"#;
+        assert_eq!(
+            redact_text_artifact(token_metric, ArtifactOrigin::DevtoolsConsole),
+            token_metric
+        );
+        // Non-ASCII bare value must not panic and redacts cleanly.
+        let utf8_bare = "D/app: \"\\u0070assword\"]: s\u{00e9}cret_val ok";
+        let redacted_utf8 = redact_text_artifact(utf8_bare, ArtifactOrigin::AndroidLogcat);
+        assert!(!redacted_utf8.contains("s\u{00e9}cret_val"));
+        assert!(redacted_utf8.ends_with(" ok"));
+        // Digit-prefixed bare credential redacts its full value including alphabetic suffix.
+        let digit_bare = "D/app: \"\\u0070assword\"]: 12345secretTail ok";
+        let redacted_digit = redact_text_artifact(digit_bare, ArtifactOrigin::AndroidLogcat);
+        assert!(!redacted_digit.contains("12345") && !redacted_digit.contains("secretTail"));
+        assert!(redacted_digit.ends_with(" ok"));
+        // Bare `false` and `null` keep their value and closing brace/bracket intact.
+        assert_eq!(
+            super::super::redact_secrets(r#"{"\u0070assword": false}"#),
+            r#"{"\u0070assword": false}"#
+        );
+        assert_eq!(
+            super::super::redact_secrets(r#"["\u0070assword": null]"#),
+            r#"["\u0070assword": null]"#
+        );
+        // Mismatched closer `}` inside a broken array still recovers a secret key and masks nested value.
+        let array_mismatched = r#"D/app: ["a" "password"}: {"v": "ARR_SECRET"}]"#;
+        assert!(
+            !redact_text_artifact(array_mismatched, ArtifactOrigin::AndroidLogcat)
+                .contains("ARR_SECRET")
+        );
+    }
+
+    #[test]
+    fn redacts_bracket_led_bare_values_and_stray_comma_before_secret() {
+        // Bracket-led bare credential redacts both the bracketed prefix and trailing suffix.
+        let bracket_led = "D/app: \"\\u0070assword\"]: [123]SUFFIX ok";
+        let redacted = redact_text_artifact(bracket_led, ArtifactOrigin::AndroidLogcat);
+        assert!(!redacted.contains("123") && !redacted.contains("SUFFIX"));
+        assert!(redacted.ends_with(" ok"));
+        // Standalone JSON array retains its array shape.
+        let standalone_json_array = r#"{"password": [1, 2]}"#;
+        assert_eq!(
+            redact_text_artifact(standalone_json_array, ArtifactOrigin::DevtoolsConsole),
+            r#"{"password": ["[REDACTED]", "[REDACTED]"]}"#
+        );
+        // Stray comma before a recovered secret's first value keeps the secret pending.
+        let stray_comma = "D/app: {\"\\u0070assword\"]: , \"SAMPLE\"}";
+        assert!(
+            !redact_text_artifact(stray_comma, ArtifactOrigin::AndroidLogcat).contains("SAMPLE")
         );
     }
 }

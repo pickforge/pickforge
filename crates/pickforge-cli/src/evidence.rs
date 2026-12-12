@@ -882,7 +882,7 @@ fn sanitize_artifacts(artifacts: &mut [ArtifactInput]) {
     }
 }
 
-fn redact_secrets(value: &str) -> String {
+pub(super) fn redact_secrets(value: &str) -> String {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| vec![
         // Each value may be quoted with escaped quotes inside a JSON string. An
@@ -898,26 +898,15 @@ fn redact_secrets(value: &str) -> String {
         // or a digit, so max_tokens and tokenizer stay readable.
         Regex::new(r#"(?i)(\b[\w.-]*(?:api[_-]?key|(?:secret|password|passwd)[\w.-]*|token(?:[_.-][\w.-]*|(?-i:[A-Z])[\w.-]*|[0-9][\w.-]*)?)[ \t]*[=:][ \t]*)(?:\\"(?:[^"\\]|\\[^"])*\\"|"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|(?:[^\s,;"'<>\\]|\\[^"\s])+)"#).unwrap(),
         Regex::new(r#"(?i)(\bbearer[ \t]+)(?:[^\s,;"'<>\\]|\\[^"\s])+"#).unwrap(),
-        // A JSON key that contains a secret word, with a string value that may hold escaped
-        // quotes or a number. The value becomes a string, so the JSON stays valid.
-        Regex::new(r#"(?i)("[^"\r\n]*(?:api[_-]?key|token|secret|password|passwd|authorization|cookie)[^"\r\n]*"\s*:\s*)(?:"(?:[^"\\]|\\.)*"|-?[0-9][0-9.eE+-]*)"#).unwrap(),
         Regex::new(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b").unwrap(),
         Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9_-]{8,}|AKIA[A-Z0-9]{16})\b").unwrap(),
     ]);
     let mut output = value.to_owned();
     for (index, pattern) in patterns.iter().enumerate() {
-        output = if index == 4 {
-            pattern
-                .replace_all(&output, |captures: &regex::Captures<'_>| {
-                    let value = &captures[0][captures[1].len()..];
-                    if is_flag(value.trim_matches('"')) {
-                        captures[0].to_owned()
-                    } else {
-                        format!("{}\"[REDACTED]\"", &captures[1])
-                    }
-                })
-                .into_owned()
-        } else if index < 4 {
+        if index == 4 {
+            output = redact_quoted_secret_pairs(&output);
+        }
+        output = if index < 4 {
             pattern
                 .replace_all(&output, |captures: &regex::Captures<'_>| {
                     redact_value(captures)
@@ -928,6 +917,493 @@ fn redact_secrets(value: &str) -> String {
         };
     }
     output
+}
+
+/// Decode a quoted JSON string key for plain-text secret checks (#403). Valid JSON strings
+/// use `serde_json`; malformed strings still decode valid `\uXXXX` and simple escapes so a
+/// lone surrogate or broken escape elsewhere in the key cannot hide a secret word.
+pub(super) fn decode_json_key_lossy(quoted: &str) -> String {
+    if !quoted.contains('\\') {
+        return quoted.trim_matches('"').to_owned();
+    }
+    if let Ok(decoded) = serde_json::from_str::<String>(quoted) {
+        return decoded;
+    }
+    let inner = quoted.trim_matches('"');
+    let bytes = inner.as_bytes();
+    let mut out = String::with_capacity(inner.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if let Some((ch, len)) = decode_single_escape(&inner[i + 1..]) {
+                out.push(ch);
+                i += 1 + len;
+                continue;
+            }
+        }
+        let ch = inner[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn decode_single_escape(rest: &str) -> Option<(char, usize)> {
+    let bytes = rest.as_bytes();
+    match *bytes.first()? {
+        b'"' => Some(('"', 1)),
+        b'\\' => Some(('\\', 1)),
+        b'/' => Some(('/', 1)),
+        b'b' => Some(('\u{0008}', 1)),
+        b'f' => Some(('\u{000c}', 1)),
+        b'n' => Some(('\n', 1)),
+        b'r' => Some(('\r', 1)),
+        b't' => Some(('\t', 1)),
+        b'u' if rest.len() >= 5 && bytes[1..5].iter().all(u8::is_ascii_hexdigit) => {
+            let code = u32::from_str_radix(&rest[1..5], 16).ok()?;
+            char::from_u32(code).map(|ch| (ch, 5))
+        }
+        _ => None,
+    }
+}
+
+fn plain_json_secret_key(key: &str) -> bool {
+    text_redaction::secret_key(key)
+}
+
+fn trailing_backslashes(bytes: &[u8], quote: usize) -> usize {
+    let mut slashes = 0;
+    let mut i = quote;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        slashes += 1;
+        i -= 1;
+    }
+    slashes
+}
+
+fn is_escaped_quote(bytes: &[u8], quote: usize) -> bool {
+    trailing_backslashes(bytes, quote) % 2 == 1
+}
+
+enum QuotedKeyScan {
+    Closed(usize),
+    Unterminated(usize),
+}
+
+fn scan_unescaped_key_end(bytes: &[u8], start: usize) -> QuotedKeyScan {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return QuotedKeyScan::Closed(i + 1),
+            b'\r' | b'\n' => return QuotedKeyScan::Unterminated(i + 1),
+            b'\\' => {
+                if i + 1 >= bytes.len() {
+                    return QuotedKeyScan::Unterminated(bytes.len());
+                }
+                if matches!(bytes[i + 1], b'\r' | b'\n') {
+                    return QuotedKeyScan::Unterminated(i + 2);
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    QuotedKeyScan::Unterminated(bytes.len())
+}
+
+fn scan_literal_key_end(bytes: &[u8], start: usize) -> QuotedKeyScan {
+    let escaped_layer = trailing_backslashes(bytes, start) % 4 == 1;
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' | b'\n' => return QuotedKeyScan::Unterminated(i + 1),
+            b'"' => {
+                // Inside a JSON-encoded key (`\"a\\\"password\"`), `\\\"` (3 mod 4 backslashes)
+                // is an embedded escaped quote rather than the closing key delimiter.
+                if escaped_layer && trailing_backslashes(bytes, i) % 4 == 3 {
+                    i += 1;
+                    continue;
+                }
+                return QuotedKeyScan::Closed(i + 1);
+            }
+            _ => i += 1,
+        }
+    }
+    QuotedKeyScan::Unterminated(bytes.len())
+}
+
+fn has_key_boundary_before(input: &str, pos: usize) -> bool {
+    input[..pos]
+        .chars()
+        .next_back()
+        .is_none_or(|c| c.is_whitespace() || matches!(c, ',' | ';' | '{' | '['))
+}
+
+fn is_plausible_key_content(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'$' | b'\\'))
+}
+
+pub(super) fn starts_quoted_key(input: &str, bytes: &[u8], quote: usize) -> bool {
+    if bytes.get(quote) != Some(&b'"') || !has_key_boundary_before(input, quote) {
+        return false;
+    }
+    let QuotedKeyScan::Closed(end) = scan_unescaped_key_end(bytes, quote) else {
+        return false;
+    };
+    let raw = &input[quote + 1..end - 1];
+    let decoded = decode_quoted_key_name(input, bytes, quote, end);
+    (is_plausible_key_content(raw) || plain_json_secret_key(&decoded))
+        && scan_key_value_sep(input, end).is_some()
+}
+
+pub(super) fn line_starts_with_quoted_key(input: &str, bytes: &[u8], start: usize) -> bool {
+    let trimmed =
+        input[start..].trim_start_matches(|c: char| c.is_whitespace() && !matches!(c, '\r' | '\n'));
+    let i = input.len() - trimmed.len();
+    starts_quoted_key(input, bytes, i)
+}
+
+fn after_line_break(bytes: &[u8], nl: usize) -> usize {
+    if bytes[nl] == b'\r' && bytes.get(nl + 1) == Some(&b'\n') {
+        nl + 2
+    } else {
+        nl + 1
+    }
+}
+
+enum PlainStringEnd {
+    Closed(usize),
+    Unterminated(usize),
+}
+
+fn step_string_line_break(input: &str, bytes: &[u8], nl: usize) -> Result<usize, PlainStringEnd> {
+    let after = after_line_break(bytes, nl);
+    if after >= bytes.len() {
+        return Err(PlainStringEnd::Unterminated(nl));
+    }
+    if line_starts_with_quoted_key(input, bytes, after) {
+        return Err(PlainStringEnd::Closed(nl));
+    }
+    Ok(after)
+}
+
+fn step_string_escape(
+    input: &str,
+    bytes: &[u8],
+    backslash: usize,
+) -> Result<usize, PlainStringEnd> {
+    let next = backslash + 1;
+    if next >= bytes.len() {
+        return Err(PlainStringEnd::Unterminated(bytes.len()));
+    }
+    if !matches!(bytes[next], b'\r' | b'\n') {
+        return Ok(backslash + 2);
+    }
+    step_string_line_break(input, bytes, next)
+}
+
+fn scan_plain_json_string_end(input: &str, bytes: &[u8], start: usize) -> PlainStringEnd {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let end = if starts_quoted_key(input, bytes, i) {
+                    i
+                } else {
+                    i + 1
+                };
+                return PlainStringEnd::Closed(end);
+            }
+            b'\r' | b'\n' => match step_string_line_break(input, bytes, i) {
+                Ok(after) => i = after,
+                Err(end) => return end,
+            },
+            b'\\' => match step_string_escape(input, bytes, i) {
+                Ok(after) => i = after,
+                Err(end) => return end,
+            },
+            _ => i += 1,
+        }
+    }
+    PlainStringEnd::Unterminated(bytes.len())
+}
+
+pub(super) fn starts_escaped_quoted_key(input: &str, bytes: &[u8], quote: usize) -> bool {
+    if bytes.get(quote) != Some(&b'"') {
+        return false;
+    }
+    let slash_start = quote.saturating_sub(1);
+    if !has_key_boundary_before(input, slash_start) {
+        return false;
+    }
+    let QuotedKeyScan::Closed(end) = scan_literal_key_end(bytes, quote) else {
+        return false;
+    };
+    let key_end = end.saturating_sub(1);
+    let raw = input[quote + 1..key_end].trim_end_matches('\\');
+    let decoded = decode_quoted_key_name(input, bytes, quote, end);
+    (is_plausible_key_content(raw) || plain_json_secret_key(&decoded))
+        && scan_key_value_sep(input, end).is_some()
+}
+
+fn step_escaped_string_backslash(
+    input: &str,
+    bytes: &[u8],
+    start: usize,
+) -> Result<usize, PlainStringEnd> {
+    let mut slashes = 0;
+    while start + slashes < bytes.len() && bytes[start + slashes] == b'\\' {
+        slashes += 1;
+    }
+    if bytes.get(start + slashes) != Some(&b'"') {
+        return Ok(start + slashes);
+    }
+    if slashes % 4 != 1 {
+        return Ok(start + slashes + 1);
+    }
+    let end = if starts_escaped_quoted_key(input, bytes, start + slashes) {
+        start
+    } else {
+        start + slashes + 1
+    };
+    Err(PlainStringEnd::Closed(end))
+}
+
+fn step_escaped_string_line_break(
+    input: &str,
+    bytes: &[u8],
+    nl: usize,
+) -> Result<usize, PlainStringEnd> {
+    let after = after_line_break(bytes, nl);
+    if after >= bytes.len() {
+        return Err(PlainStringEnd::Unterminated(nl));
+    }
+    let trimmed =
+        input[after..].trim_start_matches(|c: char| c.is_whitespace() && !matches!(c, '\r' | '\n'));
+    let next = input.len() - trimmed.len();
+    if bytes.get(next) == Some(&b'\\')
+        && bytes.get(next + 1) == Some(&b'"')
+        && starts_escaped_quoted_key(input, bytes, next + 1)
+    {
+        return Err(PlainStringEnd::Closed(nl));
+    }
+    Ok(after)
+}
+
+fn scan_escaped_json_string_end(input: &str, bytes: &[u8], start: usize) -> PlainStringEnd {
+    let mut i = start + 2;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' | b'\n' => match step_escaped_string_line_break(input, bytes, i) {
+                Ok(next) => i = next,
+                Err(end) => return end,
+            },
+            b'\\' => match step_escaped_string_backslash(input, bytes, i) {
+                Ok(next) => i = next,
+                Err(end) => return end,
+            },
+            _ => i += 1,
+        }
+    }
+    PlainStringEnd::Unterminated(bytes.len())
+}
+
+fn is_bare_secret_stop(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, ',' | ';' | '"' | '\'' | '<' | '>' | '}' | ']')
+}
+
+fn scan_bare_secret_value_end(
+    input: &str,
+    bytes: &[u8],
+    start: usize,
+) -> Option<(usize, &'static str, bool)> {
+    let first = input[start..].chars().next()?;
+    if first == '\u{FDD0}' {
+        let close = input[start..].find('\u{FDD1}')?;
+        let after = start + close + '\u{FDD1}'.len_utf8();
+        let next = input[after..].chars().next()?;
+        if is_bare_secret_stop(next) {
+            return None;
+        }
+    } else if matches!(first, '{' | '[' | '\u{FDD1}') || is_bare_secret_stop(first) {
+        return None;
+    }
+    let mut i = start;
+    while i < bytes.len() {
+        let ch = input[i..].chars().next()?;
+        if is_bare_secret_stop(ch) {
+            break;
+        }
+        if ch == '\\' {
+            let next = input[i + 1..].chars().next();
+            if let Some(n) = next.filter(|n| !n.is_whitespace() && *n != '"') {
+                i += 1 + n.len_utf8();
+                continue;
+            }
+            break;
+        }
+        i += ch.len_utf8();
+    }
+    if i == start || &input[start..i] == "null" {
+        return None;
+    }
+    Some((i, "[REDACTED]", true))
+}
+
+fn scan_plain_json_value_end(
+    input: &str,
+    bytes: &[u8],
+    start: usize,
+) -> Option<(usize, &'static str, bool)> {
+    let first = *bytes.get(start)?;
+    if first == b'"' {
+        return match scan_plain_json_string_end(input, bytes, start) {
+            PlainStringEnd::Closed(end) => Some((end, "\"[REDACTED]\"", true)),
+            PlainStringEnd::Unterminated(end) => Some((end, "\"[REDACTED]\"", false)),
+        };
+    }
+    if first == b'\\' && bytes.get(start + 1) == Some(&b'"') {
+        return match scan_escaped_json_string_end(input, bytes, start) {
+            PlainStringEnd::Closed(end) => Some((end, "\\\"[REDACTED]\\\"", true)),
+            PlainStringEnd::Unterminated(end) => Some((end, "\\\"[REDACTED]\\\"", false)),
+        };
+    }
+    let digits_start = if first == b'-' { start + 1 } else { start };
+    if bytes.get(digits_start).is_some_and(u8::is_ascii_digit) {
+        let mut i = digits_start + 1;
+        while i < bytes.len() && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+        {
+            i += 1;
+        }
+        if input[i..].chars().next().is_none_or(is_bare_secret_stop) {
+            return Some((i, "\"[REDACTED]\"", true));
+        }
+    }
+    scan_bare_secret_value_end(input, bytes, start)
+}
+
+fn skip_sep_padding(input: &str, mut index: usize) -> usize {
+    for ch in input[index..].chars() {
+        if ch.is_whitespace() || matches!(ch, '}' | ']') {
+            index += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    index
+}
+
+fn scan_key_value_sep(input: &str, start: usize) -> Option<usize> {
+    let colon = skip_sep_padding(input, start);
+    if input.as_bytes().get(colon) != Some(&b':') {
+        return None;
+    }
+    Some(skip_sep_padding(input, colon + 1))
+}
+
+fn decode_quoted_key_name(input: &str, bytes: &[u8], key_start: usize, key_end: usize) -> String {
+    let escaped_open = is_escaped_quote(bytes, key_start);
+    let escaped_close = is_escaped_quote(bytes, key_end - 1);
+    let outer = if escaped_close {
+        decode_json_key_lossy(&format!("{}\"", &input[key_start..key_end - 2]))
+    } else {
+        decode_json_key_lossy(&input[key_start..key_end])
+    };
+    if escaped_open && escaped_close {
+        // When both delimiters are JSON-escaped (a JSON-encoded fragment), decode one more
+        // JSON escape layer so `\\u0070assword` resolves to `password`.
+        decode_json_key_lossy(&format!("\"{outer}\""))
+    } else {
+        outer
+    }
+}
+
+fn prev_non_ws_byte(input: &str, pos: usize) -> Option<u8> {
+    input[..pos]
+        .chars()
+        .rev()
+        .find(|ch| !ch.is_whitespace())
+        .and_then(|ch| u8::try_from(ch as u32).ok())
+}
+
+fn match_quoted_secret_value(
+    input: &str,
+    bytes: &[u8],
+    key_start: usize,
+    key_end: usize,
+) -> Option<(usize, usize, &'static str)> {
+    let decoded = decode_quoted_key_name(input, bytes, key_start, key_end);
+    if !plain_json_secret_key(&decoded) {
+        return None;
+    }
+    let val_start = scan_key_value_sep(input, key_end)?;
+    // A complete single-element container like `["token"] : ...` is an array value,
+    // not a secret key with a stray closer before `:`.
+    if prev_non_ws_byte(input, key_start) == Some(b'[') && input[key_end..val_start].contains(']') {
+        return None;
+    }
+    let (val_end, replacement, closed) = scan_plain_json_value_end(input, bytes, val_start)?;
+    let value = &input[val_start..val_end];
+    let bare = value
+        .strip_prefix("\\\"")
+        .and_then(|rest| rest.strip_suffix("\\\""))
+        .unwrap_or_else(|| value.trim_matches('"'));
+    if closed && is_flag(bare) {
+        return None;
+    }
+    Some((val_start, val_end, replacement))
+}
+
+fn scan_key_candidate(bytes: &[u8], start: usize, literal_delimiters: bool) -> QuotedKeyScan {
+    if literal_delimiters {
+        scan_literal_key_end(bytes, start)
+    } else {
+        scan_unescaped_key_end(bytes, start)
+    }
+}
+
+fn redact_quoted_pairs_pass(input: &str, literal_delimiters: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' || (!literal_delimiters && is_escaped_quote(bytes, i)) {
+            i += 1;
+            continue;
+        }
+        let key_end = match scan_key_candidate(bytes, i, literal_delimiters) {
+            QuotedKeyScan::Closed(end) => end,
+            QuotedKeyScan::Unterminated(line_end) => {
+                i = line_end;
+                continue;
+            }
+        };
+        if let Some((val_start, val_end, replacement)) =
+            match_quoted_secret_value(input, bytes, i, key_end)
+        {
+            output.push_str(&input[cursor..val_start]);
+            output.push_str(replacement);
+            cursor = val_end;
+            i = val_end;
+        } else {
+            i = key_end - 1;
+        }
+    }
+    output.push_str(&input[cursor..]);
+    output
+}
+
+/// Redact quoted JSON-style `"key": value` pairs in plain text. Decodes `\u` escapes in key
+/// names (#403), allows stray closers and Unicode whitespace around `:` (#405), and runs a
+/// proper unescaped pass followed by a literal-quote pass so escaped or mixed quote delimiters
+/// still redact in linear time even after an unmatched quote.
+fn redact_quoted_secret_pairs(input: &str) -> String {
+    let plain = redact_quoted_pairs_pass(input, false);
+    redact_quoted_pairs_pass(&plain, true)
 }
 
 /// A quoted value keeps its quotes, so a redacted XML attribute such as
@@ -1735,6 +2211,84 @@ mod tests {
             redact_secrets(r#"{"password":"false","token":"x"}"#),
             r#"{"password":"false","token":"[REDACTED]"}"#
         );
+    }
+
+    #[test]
+    fn redacts_escaped_plain_text_keys_and_stray_closers_around_colon() {
+        // #403: decoded \u escapes in plain-text quoted keys, keeping non-secret keys and flags intact.
+        assert_eq!(
+            redact_secrets(r#"D/app: "\u0070assword": "hunter1" ok"#),
+            r#"D/app: "\u0070assword": "[REDACTED]" ok"#
+        );
+        assert_eq!(
+            redact_secrets(r#"D/app: "a": "\u0070assword": "hunter2" "\u0075ser": "alice""#),
+            r#"D/app: "a": "\u0070assword": "[REDACTED]" "\u0075ser": "alice""#
+        );
+        assert_eq!(
+            redact_secrets(r#"D/app: "\u0070assword": "false" "\u0070assword\ud800": 42"#),
+            r#"D/app: "\u0070assword": "false" "\u0070assword\ud800": "[REDACTED]""#
+        );
+        // #405: stray closers between key and colon or between colon and value.
+        assert_eq!(
+            redact_secrets(r#"{"a":1 "password"]: "hunter21"} ok"#),
+            r#"{"a":1 "password"]: "[REDACTED]"} ok"#
+        );
+        assert_eq!(
+            redact_secrets(r#"{"api_keytoken": }"hunter2"}"#),
+            r#"{"api_keytoken": }"[REDACTED]"}"#
+        );
+        // Unmatched leading quote must not hide a following secret pair.
+        assert_eq!(
+            redact_secrets(r#"D/app: unexpected " before "password": "hunter3""#),
+            r#"D/app: unexpected " before "password": "[REDACTED]""#
+        );
+        assert_eq!(
+            redact_secrets(r#"D/app: unexpected " before "\u0070assword": "hunter4""#),
+            r#"D/app: unexpected " before "\u0070assword": "[REDACTED]""#
+        );
+        // Unicode whitespace around colon stays covered.
+        assert_eq!(
+            redact_secrets("D/app: \"password\"\u{00a0}:\u{00a0}\"hunter5\""),
+            "D/app: \"password\"\u{00a0}:\u{00a0}\"[REDACTED]\""
+        );
+        // Unterminated escaped-quote run stays linear time.
+        let escaped_run = format!("\"{}", "\\\"".repeat(8_000));
+        assert_eq!(redact_secrets(&escaped_run), escaped_run);
+        // Escaped or raw newline in unfinished value redacts current secret AND next line's secret,
+        // while multiline quoted values without a next-line key still redact completely.
+        let escaped_nl = "D/app: \"password\": \"unfinished\\\n\"token\": \"SAMPLE\"";
+        let redacted_escaped_nl = redact_secrets(escaped_nl);
+        assert!(!redacted_escaped_nl.contains("unfinished"));
+        assert!(!redacted_escaped_nl.contains("SAMPLE"));
+        let raw_lf = "\"password\": \"unfinished\n\"token\": \"SAMPLE\"";
+        let redacted_lf = redact_secrets(raw_lf);
+        assert!(!redacted_lf.contains("unfinished"));
+        assert!(!redacted_lf.contains("SAMPLE"));
+        let raw_cr = "\"password\": \"unfinished\r\"token\": \"SAMPLE\"";
+        let redacted_cr = redact_secrets(raw_cr);
+        assert!(!redacted_cr.contains("unfinished"));
+        assert!(!redacted_cr.contains("SAMPLE"));
+        let multiline_cr = "\"password\": \"part1\rpart2\"";
+        let redacted_ml_cr = redact_secrets(multiline_cr);
+        assert!(!redacted_ml_cr.contains("part1") && !redacted_ml_cr.contains("part2"));
+        let multiline_lf = "\"password\": \"part1\npart2\"";
+        let redacted_ml_lf = redact_secrets(multiline_lf);
+        assert!(!redacted_ml_lf.contains("part1") && !redacted_ml_lf.contains("part2"));
+        // Escaped and mixed quote delimiters redact numeric and quoted values even after an unmatched quote.
+        assert_eq!(
+            redact_secrets(r#"D/app: \"password\": 123456789"#),
+            r#"D/app: \"password\": "[REDACTED]""#
+        );
+        assert!(!redact_secrets(r#"D/app: \"password": 123456789"#).contains("123456789"));
+        assert!(!redact_secrets(r#"D/app: "password\": 123456789"#).contains("123456789"));
+        assert!(
+            !redact_secrets(r#"D/app: "started \"password\": 123456789"#).contains("123456789")
+        );
+        assert!(!redact_secrets(r#"D/app: "started \"password\": "SAMPLE""#).contains("SAMPLE"));
+        // Escaped string values containing encoded inner quotes redact the whole credential.
+        let inner_escaped = r#"D/app: \"\u0070assword\": \"abc\\\"REST_SECRET\""#;
+        let redacted_inner = redact_secrets(inner_escaped);
+        assert!(!redacted_inner.contains("abc") && !redacted_inner.contains("REST_SECRET"));
     }
 
     #[test]
