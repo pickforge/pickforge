@@ -760,4 +760,33 @@ fn android_detection_does_not_block_on_named_pipe_gradle_file() {
         .success();
     let json: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
     assert_eq!(json["plan"]["pack"]["name"], "pickforge-base");
+
+    // A FIFO at `child/pubspec.yaml` must not block `init --dry-run` or `doctor`.
+    let pubspec_fifo_dir = temp.path().join("fifo-child-pubspec");
+    std::fs::create_dir_all(pubspec_fifo_dir.join("child")).unwrap();
+    let child_pubspec = pubspec_fifo_dir.join("child/pubspec.yaml");
+    let c_pubspec = CString::new(child_pubspec.as_os_str().as_bytes()).unwrap();
+    let rc_pubspec = unsafe { libc::mkfifo(c_pubspec.as_ptr(), 0o600) };
+    assert_eq!(rc_pubspec, 0, "mkfifo child/pubspec.yaml failed");
+
+    let init_child = pickforge(temp.path(), &[])
+        .args(["init", "--dry-run", "--json", "--project-dir"])
+        .arg(&pubspec_fifo_dir)
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .success();
+    let init_child_json: serde_json::Value =
+        serde_json::from_slice(&init_child.get_output().stdout).unwrap();
+    assert_eq!(init_child_json["plan"]["pack"]["name"], "pickforge-base");
+
+    let doc_child = pickforge(temp.path(), &["claude"])
+        .args(["doctor", "--json", "--project-dir"])
+        .arg(&pubspec_fifo_dir)
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .success();
+    let doc_child_json: serde_json::Value =
+        serde_json::from_slice(&doc_child.get_output().stdout).unwrap();
+    assert_eq!(doc_child_json["ready"], true);
+    assert_eq!(doc_child_json["project"]["framework"], "base");
 }

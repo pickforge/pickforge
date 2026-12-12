@@ -236,7 +236,7 @@ impl<'de> Deserialize<'de> for PubspecValue {
 /// `dependencies.flutter.sdk: flutter` entry counts.
 pub fn detect_flutter(project_dir: &Path) -> Result<(), FrameworkError> {
     let pubspec_path = project_dir.join("pubspec.yaml");
-    let file = match std::fs::File::open(&pubspec_path) {
+    let file = match open_regular_nonblocking(&pubspec_path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(FrameworkError::PubspecMissing)
@@ -343,7 +343,7 @@ pub enum ProjectDetection {
     None,
 }
 
-fn open_regular_nonblocking(path: &Path) -> Option<std::fs::File> {
+fn open_regular_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -351,13 +351,18 @@ fn open_regular_nonblocking(path: &Path) -> Option<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NONBLOCK);
     }
-    let file = opts.open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    metadata.is_file().then_some(file)
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 fn file_contains_android_plugin(path: &Path) -> bool {
-    let Some(file) = open_regular_nonblocking(path) else {
+    let Ok(file) = open_regular_nonblocking(path) else {
         return false;
     };
     let mut raw = Vec::new();
