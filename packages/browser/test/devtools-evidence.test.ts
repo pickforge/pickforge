@@ -633,6 +633,8 @@ describe("DevTools evidence recorder", () => {
     let deeplyNested = JSON.stringify({ otp: 334455, sessionId: 667788 });
     for (let i = 0; i < 5; i += 1) deeplyNested = JSON.stringify(deeplyNested);
     const budgetOverflowText = `${"{".repeat(2500)}Arg #0: {"otp":445566,"sessionId":778899}`;
+    const quoteBeforeObjectText =
+      'Console says "payload: {"otp":998877,"sessionId":665544}';
 
     await evidence.beforeForward(call(1, "get_console_message", { msgid: 3 }));
     await evidence.afterResponse(
@@ -653,17 +655,21 @@ describe("DevTools evidence recorder", () => {
     await evidence.afterResponse(
       response(4, { content: [{ type: "text", text: budgetOverflowText }] }),
     );
+    await evidence.beforeForward(call(5, "get_console_message", { msgid: 7 }));
+    await evidence.afterResponse(
+      response(5, { content: [{ type: "text", text: quoteBeforeObjectText }] }),
+    );
 
     const records = await actions();
     const [manifest] = await listRuns(projectDir);
     const runDir = path.join(projectDir, ".picklab", "runs", manifest!.runId);
     const detailed = records.filter((r) => r.tool === "chrome_devtools/get_console_message");
-    expect(detailed).toHaveLength(4);
+    expect(detailed).toHaveLength(5);
     const bodies = detailed.map((r) =>
       fs.readFileSync(path.join(runDir, r.textArtifacts![0]!.path!), "utf8"),
     );
     for (const leaked of [
-      "112233", "445566", "223344", "556677", "334455", "667788", "778899",
+      "112233", "445566", "223344", "556677", "334455", "667788", "778899", "998877", "665544",
     ]) {
       for (const body of bodies) {
         expect(body).not.toContain(leaked);

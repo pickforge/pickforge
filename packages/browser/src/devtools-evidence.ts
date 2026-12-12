@@ -474,11 +474,12 @@ function tryRedactJsonSlice(
     if (parsed !== null && typeof parsed === "object") {
       return JSON.stringify(redactStructuredValue(parsed, new Set(), depth + 1));
     }
-    if (typeof parsed === "string") {
-      if (requireEncodedJson && !mayHoldEncodedJson(parsed)) return undefined;
-      return JSON.stringify(redactStructuredString(parsed, depth + 1));
-    }
-    return undefined;
+    if (typeof parsed !== "string") return undefined;
+    if (depth + 1 >= MAX_EMBEDDED_JSON_DEPTH) return JSON.stringify("[REDACTED]");
+    if (requireEncodedJson && !mayHoldEncodedJson(parsed)) return undefined;
+    const nested = redactStructuredStringDetailed(parsed, depth + 1);
+    if (requireEncodedJson && !nested.matchedJson) return undefined;
+    return JSON.stringify(nested.text);
   } catch {
     return undefined;
   }
@@ -494,7 +495,15 @@ function scanCandidateEnd(
     : findBalancedJsonEnd(value, index, budget);
 }
 
-function redactEmbeddedJson(value: string, depth: number): string {
+interface StructuredStringResult {
+  text: string;
+  matchedJson: boolean;
+}
+
+function redactEmbeddedJson(
+  value: string,
+  depth: number,
+): StructuredStringResult {
   const budget: ScanBudget = { remaining: MAX_EMBEDDED_JSON_SCAN_STEPS };
   let out = "";
   let cursor = 0;
@@ -503,7 +512,10 @@ function redactEmbeddedJson(value: string, depth: number): string {
     if (ch !== "{" && ch !== "[" && ch !== '"') continue;
     const end = scanCandidateEnd(value, i, budget);
     if (budget.remaining < 0) {
-      return `${out}${redactSecrets(value.slice(cursor, i))}[REDACTED]`;
+      return {
+        text: `${out}${redactSecrets(value.slice(cursor, i))}[REDACTED]`,
+        matchedJson: true,
+      };
     }
     const replaced =
       end < 0
@@ -515,12 +527,17 @@ function redactEmbeddedJson(value: string, depth: number): string {
     i = end;
   }
   return cursor === 0
-    ? redactSecrets(value)
-    : out + redactSecrets(value.slice(cursor));
+    ? { text: redactSecrets(value), matchedJson: false }
+    : { text: out + redactSecrets(value.slice(cursor)), matchedJson: true };
 }
 
-function redactStructuredString(value: string, depth = 0): string {
-  if (depth >= MAX_EMBEDDED_JSON_DEPTH) return "[REDACTED]";
+function redactStructuredStringDetailed(
+  value: string,
+  depth = 0,
+): StructuredStringResult {
+  if (depth >= MAX_EMBEDDED_JSON_DEPTH) {
+    return { text: "[REDACTED]", matchedJson: true };
+  }
   const trimmed = value.trim();
   if (
     trimmed.startsWith("{") ||
@@ -528,10 +545,18 @@ function redactStructuredString(value: string, depth = 0): string {
     trimmed.startsWith('"')
   ) {
     const whole = tryRedactJsonSlice(trimmed, depth, false);
-    if (whole !== undefined) return redactSecrets(whole);
+    if (whole !== undefined) {
+      return { text: redactSecrets(whole), matchedJson: true };
+    }
   }
-  if (!mayHoldEncodedJson(value)) return redactSecrets(value);
+  if (!mayHoldEncodedJson(value)) {
+    return { text: redactSecrets(value), matchedJson: false };
+  }
   return redactEmbeddedJson(value, depth);
+}
+
+function redactStructuredString(value: string, depth = 0): string {
+  return redactStructuredStringDetailed(value, depth).text;
 }
 
 function redactStructuredValue(
