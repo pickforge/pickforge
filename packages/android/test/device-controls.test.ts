@@ -21,12 +21,16 @@ import {
   getDeviceDisplayState,
   inferResizablePreset,
   isEmulatorSerial,
+  mergeDefaultsRecords,
   mergeDeviceStateDefaults,
+  mutateAndroidSessionDeviceState,
   parseDeviceStateOutput,
   parseEmuConsoleError,
+  parseResizableConfigs,
   parseRotationDegrees,
   parseWmSize,
   recordAndroidSessionDeviceDefaults,
+  resetAndroidSessionDeviceState,
   resetDeviceState,
   rotationStepsClockwise,
   UnsupportedDeviceControlError,
@@ -60,6 +64,9 @@ interface FakeEmulatorState {
   formDraft: string;
   history: string[];
   koOn?: Partial<Record<"fold" | "unfold" | "posture" | "resize-display" | "rotate", string>>;
+  failRotateOnStep?: number;
+  rotateCount?: number;
+  freezeState?: boolean;
 }
 
 function makeFakeSdk(initial: FakeEmulatorState): {
@@ -177,8 +184,16 @@ if (cmd[0] === "emu") {
     process.exit(0);
   }
   if (sub === "rotate") {
-    const order = [0, 90, 180, 270];
-    state.rotation = order[(order.indexOf(state.rotation) + 1) % 4];
+    state.rotateCount = (state.rotateCount || 0) + 1;
+    if (state.failRotateOnStep && state.rotateCount === state.failRotateOnStep) {
+      save();
+      process.stdout.write("KO: rotation step rejected\\n");
+      process.exit(0);
+    }
+    if (!state.freezeState) {
+      const order = [0, 90, 180, 270];
+      state.rotation = order[(order.indexOf(state.rotation) + 1) % 4];
+    }
     save();
     process.stdout.write("OK\\n");
     process.exit(0);
@@ -313,14 +328,35 @@ describe("android device-controls unit builders and parsers (#355)", () => {
     });
     expect(parseRotationDegrees("  mCurrentRotation=ROTATION_270\n")).toBe(270);
     expect(parseRotationDegrees("SurfaceOrientation: 1\n")).toBe(90);
+    // Secondary display with named rotation must not override primary numeric rotation.
+    expect(
+      parseRotationDegrees(
+        "  Display: mDisplayId=0\n    mCurrentRotation=1\n  Display: mDisplayId=2\n    mCurrentRotation=ROTATION_270\n",
+      ),
+    ).toBe(90);
     expect(parseDeviceStateOutput("Committed state: 2:HALF_OPENED\n")).toBe(
       "HALF_OPENED",
     );
     expect(deviceStateToPosture("HALF_OPENED")).toBe("half-opened");
+    // AOSP resizable_display_config.cpp geometries (1768x2208@420 and 1920x1200@240).
     expect(
-      inferResizablePreset({ width: 1920, height: 1200, density: 320 }),
+      inferResizablePreset({ width: 1768, height: 2208, density: 420 }),
+    ).toBe("unfolded");
+    expect(
+      inferResizablePreset({ width: 1920, height: 1200, density: 240 }),
     ).toBe("tablet");
+    const customPresets = parseResizableConfigs(
+      "hw.resizable.configs = phone-0-1080-2400-420, foldable-1-1600-2000-360, tablet-2-1920-1200-240, desktop-3-1920-1080-160\n",
+    );
+    expect(
+      inferResizablePreset({ width: 1600, height: 2000, density: 360 }, customPresets),
+    ).toBe("unfolded");
     expect(rotationStepsClockwise(90, 0)).toBe(3);
+
+    // First fold baseline wins as a single hinge unit over later posture reads.
+    expect(
+      mergeDefaultsRecords({ fold: "unfolded" }, { posture: "closed", rotation: 0 }),
+    ).toEqual({ fold: "unfolded", rotation: 0 });
 
     const merged = mergeDeviceStateDefaults(
       { posture: "opened" },
@@ -545,5 +581,131 @@ describe("android device-controls live fake-adb behavior (#355)", () => {
 
     // clearAndroidSessionDeviceDefaults on destroyed session is a safe no-op.
     await clearAndroidSessionDeviceDefaults(record.id, registryEnv);
+  });
+
+  it("rejects unknown displayPreset before mutating, rolls back failed multi-step rotation, and fails on settle timeout", async () => {
+    const unknownFake = makeFakeSdk({
+      profile: "resizable",
+      width: 1111,
+      height: 2222,
+      density: 400,
+      rotation: 0,
+      deviceState: null,
+      formDraft: "draft",
+      history: [],
+    });
+    await expect(
+      applyDeviceStateChange({
+        serial: "emulator-5554",
+        sdk: unknownFake.sdk,
+        change: { displayPreset: "tablet" },
+        settleTimeoutMs: 50,
+      }),
+    ).rejects.toThrow(UnsupportedDeviceControlError);
+    expect(
+      unknownFake.readState().history.some((line) => line.includes("resize-display")),
+    ).toBe(false);
+
+    // Rotation step 1 succeeds (0 -> 90), step 2 fails -> rolls back to 0.
+    const rotateFailFake = makeFakeSdk({
+      profile: "phone",
+      width: 1080,
+      height: 2400,
+      density: 420,
+      rotation: 0,
+      deviceState: null,
+      formDraft: "draft",
+      history: [],
+      failRotateOnStep: 2,
+    });
+    await expect(
+      applyDeviceStateChange({
+        serial: "emulator-5554",
+        sdk: rotateFailFake.sdk,
+        change: { rotation: 180 },
+        settleTimeoutMs: 50,
+        pollIntervalMs: 10,
+      }),
+    ).rejects.toThrow(UnsupportedDeviceControlError);
+    expect(rotateFailFake.readState().rotation).toBe(0);
+
+    // Frozen rotation causes single-step rotate to time out rather than return success.
+    const frozenFake = makeFakeSdk({
+      profile: "phone",
+      width: 1080,
+      height: 2400,
+      density: 420,
+      rotation: 0,
+      deviceState: null,
+      formDraft: "draft",
+      history: [],
+      freezeState: true,
+    });
+    await expect(
+      applyDeviceStateChange({
+        serial: "emulator-5554",
+        sdk: frozenFake.sdk,
+        change: { rotate: true },
+        settleTimeoutMs: 30,
+        pollIntervalMs: 10,
+      }),
+    ).rejects.toThrow(/Timed out waiting for Android device state to settle/i);
+  });
+
+  it("serializes concurrent session mutations and preserves both original default fields", async () => {
+    const fake = makeFakeSdk({
+      profile: "foldable",
+      width: 2208,
+      height: 1840,
+      density: 420,
+      rotation: 0,
+      deviceState: "OPENED",
+      formDraft: "draft",
+      history: [],
+    });
+    const stateHome = makeTempDir("pickforge-devctrl-concurrent-");
+    const registryEnv = { PICKFORGE_HOME: stateHome };
+    const record = await createSession(
+      {
+        type: "android",
+        projectDir: stateHome,
+        status: "running",
+        android: {
+          avdName: "pixel-fold",
+          serial: "emulator-5554",
+          consolePort: 5554,
+        },
+      },
+      registryEnv,
+    );
+
+    await Promise.all([
+      mutateAndroidSessionDeviceState(
+        record.id,
+        { fold: "folded" },
+        registryEnv,
+        { sdk: fake.sdk, settleTimeoutMs: 100, pollIntervalMs: 10 },
+      ),
+      mutateAndroidSessionDeviceState(
+        record.id,
+        { rotation: 90 },
+        registryEnv,
+        { sdk: fake.sdk, settleTimeoutMs: 100, pollIntervalMs: 10 },
+      ),
+    ]);
+
+    expect(await getAndroidSessionDeviceDefaults(record.id, registryEnv)).toEqual({
+      posture: "opened",
+      rotation: 0,
+    });
+
+    const resetRes = await resetAndroidSessionDeviceState(record.id, registryEnv, {
+      sdk: fake.sdk,
+      settleTimeoutMs: 100,
+      pollIntervalMs: 10,
+    });
+    expect(resetRes.state.deviceState).toBe("OPENED");
+    expect(resetRes.state.rotation).toBe(0);
+    expect(await getAndroidSessionDeviceDefaults(record.id, registryEnv)).toBeUndefined();
   });
 });

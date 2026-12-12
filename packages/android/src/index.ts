@@ -239,12 +239,15 @@ export {
   destroyAndroidSession,
   getAndroidSessionDeviceDefaults,
   getAndroidSessionStatus,
+  mutateAndroidSessionDeviceState,
   recordAndroidSessionDeviceDefaults,
+  resetAndroidSessionDeviceState,
   teardownAndroidSession,
   type AndroidSessionHandle,
   type AndroidSessionOpOptions,
   type AndroidSessionStatus,
   type CreateAndroidSessionOptions,
+  type SessionDeviceStateOptions,
 } from "./session.js";
 
 export {
@@ -259,6 +262,7 @@ export {
   buildWindowDisplaysArgs,
   buildWmSizeArgs,
   DEVICE_POSTURES,
+  DeviceStateMutationError,
   deviceStateToPosture,
   DISPLAY_PRESETS,
   FOLD_ACTIONS,
@@ -268,11 +272,14 @@ export {
   inferResizablePreset,
   isDeviceStateDefaults,
   isEmulatorSerial,
+  mergeDefaultsRecords,
   mergeDeviceStateDefaults,
   parseDeviceStateOutput,
   parseEmuConsoleError,
+  parseResizableConfigs,
   parseRotationDegrees,
   parseWmSize,
+  readAvdResizablePresets,
   resetDeviceState,
   ROTATION_DEGREES,
   rotationStepsClockwise,
@@ -290,6 +297,7 @@ export {
   type ParsedWmSize,
   type ResetDeviceStateOptions,
   type ResetDeviceStateResult,
+  type ResizablePresetGeometry,
   type RotationDegrees,
 } from "./device-controls.js";
 

@@ -4,7 +4,6 @@ import { z } from "zod";
 import {
   applyDeviceStateChange,
   back,
-  clearAndroidSessionDeviceDefaults,
   clearLogcat,
   compactUiTree,
   DEFAULT_COMPACT_MAX_CHARS,
@@ -12,7 +11,6 @@ import {
   DEVICE_POSTURES,
   DISPLAY_PRESETS,
   FOLD_ACTIONS,
-  getAndroidSessionDeviceDefaults,
   getDeviceDisplayState,
   hasDeviceStateChange,
   getScreenDensity,
@@ -25,7 +23,8 @@ import {
   MAX_UI_TREE_MAX_CHARS,
   maybeWaitForGuestReady,
   MIN_UI_TREE_MAX_CHARS,
-  recordAndroidSessionDeviceDefaults,
+  mutateAndroidSessionDeviceState,
+  resetAndroidSessionDeviceState,
   resetDeviceState,
   ROTATION_DEGREES,
   runAdb,
@@ -884,18 +883,12 @@ async function handleAndroidDeviceState(
     throw new Error("Pass reset=true alone, not combined with state mutations");
   }
   if (args.reset === true) {
-    const defaults =
+    const result =
       target.sessionId === undefined
-        ? undefined
-        : await getAndroidSessionDeviceDefaults(target.sessionId, ctx.env);
-    const result = await resetDeviceState({
-      serial: target.serial,
-      env: ctx.env,
-      defaults,
-    });
-    if (target.sessionId !== undefined) {
-      await clearAndroidSessionDeviceDefaults(target.sessionId, ctx.env);
-    }
+        ? await resetDeviceState({ serial: target.serial, env: ctx.env })
+        : await resetAndroidSessionDeviceState(target.sessionId, ctx.env, {
+            env: ctx.env,
+          });
     return {
       data: {
         ...targetData(target),
@@ -919,18 +912,16 @@ async function handleAndroidDeviceState(
     ...(args.rotation === undefined ? {} : { rotation: args.rotation }),
     ...(args.rotate === true ? { rotate: true } : {}),
   };
-  const applied = await applyDeviceStateChange({
-    serial: target.serial,
-    env: ctx.env,
-    change,
-  });
-  if (target.sessionId !== undefined) {
-    await recordAndroidSessionDeviceDefaults(
-      target.sessionId,
-      applied.defaults,
-      ctx.env,
-    );
-  }
+  const applied =
+    target.sessionId === undefined
+      ? await applyDeviceStateChange({
+          serial: target.serial,
+          env: ctx.env,
+          change,
+        })
+      : await mutateAndroidSessionDeviceState(target.sessionId, change, ctx.env, {
+          env: ctx.env,
+        });
   return {
     data: {
       ...targetData(target),

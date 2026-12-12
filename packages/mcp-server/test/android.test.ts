@@ -1022,7 +1022,9 @@ process.exit(0);
         arguments: { session: devSessionId, displayPreset: "tablet" },
       });
       expect((unsupported as { isError?: boolean }).isError).toBe(true);
-      expect(parseToolJson(unsupported).errors[0]).toMatch(/Failed to resize display/i);
+      expect(parseToolJson(unsupported).errors[0]).toMatch(
+        /Unsupported Android device control "displayPreset"/i,
+      );
 
       // Reset returns to recorded OPENED state without losing form draft.
       const resetRes = parseToolJson(

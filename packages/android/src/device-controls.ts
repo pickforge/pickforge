@@ -1,5 +1,8 @@
+import fs from "node:fs";
+import path from "node:path";
 import { runCommand, type EnvLike } from "@pickforge/lab-core";
 import { assertSerial, buildDensityArgs, resolveAdb } from "./adb.js";
+import { avdDataDir } from "./avd.js";
 import { parseWmDensity } from "./ui-tree.js";
 import { sleep } from "./util.js";
 
@@ -41,6 +44,13 @@ const DISPLAY_PRESET_IDS: Readonly<Record<DisplayPreset, number>> = {
   desktop: 3,
 };
 
+const PRESET_BY_ID: Readonly<Record<number, DisplayPreset>> = {
+  0: "phone",
+  1: "unfolded",
+  2: "tablet",
+  3: "desktop",
+};
+
 const EMULATOR_SERIAL_RE = /^emulator-\d+$/;
 const EMU_KO_LINE_RE = /^\s*KO(?::|\s|$)(.*)$/im;
 const DEFAULT_CONTROL_TIMEOUT_MS = 15_000;
@@ -74,8 +84,16 @@ export interface DeviceStateChange {
   rotate?: boolean;
 }
 
+export interface ResizablePresetGeometry {
+  preset: DisplayPreset;
+  shortSide: number;
+  longSide: number;
+  density: number;
+}
+
 export interface DeviceControlTargetOptions {
   serial: string;
+  avdName?: string;
   sdk?: string | null;
   env?: EnvLike;
   timeoutMs?: number;
@@ -85,6 +103,14 @@ export interface ApplyDeviceStateOptions extends DeviceControlTargetOptions {
   change: DeviceStateChange;
   settleTimeoutMs?: number;
   pollIntervalMs?: number;
+  /**
+   * Invoked after preflight validation and before the first `adb emu` write,
+   * so session callers can persist defaults before any guest mutation occurs.
+   */
+  onBeforeMutate?: (
+    before: DeviceDisplayState,
+    defaults: DeviceStateDefaults,
+  ) => Promise<void>;
 }
 
 export interface ApplyDeviceStateResult {
@@ -117,6 +143,16 @@ export class UnsupportedDeviceControlError extends Error {
     this.control = control;
     this.serial = serial;
     this.reason = reason;
+  }
+}
+
+export class DeviceStateMutationError extends Error {
+  readonly rolledBack: boolean;
+
+  constructor(message: string, rolledBack: boolean, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.name = "DeviceStateMutationError";
+    this.rolledBack = rolledBack;
   }
 }
 
@@ -223,7 +259,12 @@ function parseSizeLine(
   if (match === null) return null;
   const width = Number(match[1]);
   const height = Number(match[2]);
-  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+  if (
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
     return null;
   }
   return { width, height };
@@ -258,15 +299,29 @@ function rotationIndexToDegrees(index: number): RotationDegrees | null {
   }
 }
 
+const DISPLAY_HEADER_RE = /(?:^|\n)\s*Display:\s*mDisplayId=(\d+)\b/gi;
+
+function extractPrimaryDisplayBlock(output: string): string {
+  const matches = [...output.matchAll(DISPLAY_HEADER_RE)];
+  if (matches.length === 0) return output;
+  const primaryIdx = matches.findIndex((entry) => entry[1] === "0");
+  if (primaryIdx < 0) return "";
+  const start = matches[primaryIdx]!.index ?? 0;
+  const next = matches[primaryIdx + 1]?.index;
+  return next === undefined ? output.slice(start) : output.slice(start, next);
+}
+
 export function parseRotationDegrees(output: string): RotationDegrees | null {
-  const named = /\bmCurrentRotation=ROTATION_(0|90|180|270)\b/i.exec(output);
+  const scoped = extractPrimaryDisplayBlock(output);
+  if (scoped === "") return null;
+  const named = /\bmCurrentRotation=ROTATION_(0|90|180|270)\b/i.exec(scoped);
   if (named !== null) {
     return Number(named[1]) as RotationDegrees;
   }
   const numeric =
-    /\bmCurrentRotation=([0-3])\b/i.exec(output) ??
-    /\bSurfaceOrientation:\s*([0-3])\b/i.exec(output) ??
-    /\brotation\s+([0-3])\b/i.exec(output);
+    /\bmCurrentRotation=([0-3])\b/i.exec(scoped) ??
+    /\bSurfaceOrientation:\s*([0-3])\b/i.exec(scoped) ??
+    /\brotation\s+([0-3])\b/i.exec(scoped);
   if (numeric !== null) {
     return rotationIndexToDegrees(Number(numeric[1]));
   }
@@ -302,38 +357,95 @@ export function deviceStateToPosture(
   return STATE_TO_POSTURE[deviceState.trim().toUpperCase()];
 }
 
-interface ResizablePresetGeometry {
-  preset: DisplayPreset;
-  shortSide: number;
-  longSide: number;
-  density: number;
+const RESIZABLE_CONFIG_ENTRY_RE =
+  /([a-z]+)-(\d+)-(\d+)-(\d+)-(\d+)/gi;
+
+/**
+ * Parse `hw.resizable.configs` from an AVD's `config.ini` (for example:
+ * `phone-0-1080-2400-420, foldable-1-1768-2208-420, tablet-2-1920-1200-240, desktop-3-1920-1080-160`).
+ */
+export function parseResizableConfigs(
+  configIni: string,
+): ResizablePresetGeometry[] {
+  const line = /^\s*hw\.resizable\.configs\s*=\s*(.+)$/im.exec(configIni);
+  if (line === null) return [];
+  const geometries: ResizablePresetGeometry[] = [];
+  for (const match of line[1].matchAll(RESIZABLE_CONFIG_ENTRY_RE)) {
+    const id = Number(match[2]);
+    const preset = PRESET_BY_ID[id];
+    const width = Number(match[3]);
+    const height = Number(match[4]);
+    const density = Number(match[5]);
+    if (
+      preset !== undefined &&
+      width > 0 &&
+      height > 0 &&
+      density > 0
+    ) {
+      geometries.push({
+        preset,
+        shortSide: Math.min(width, height),
+        longSide: Math.max(width, height),
+        density,
+      });
+    }
+  }
+  return geometries;
 }
 
+export function readAvdResizablePresets(
+  avdName: string,
+  env: EnvLike = process.env,
+): ResizablePresetGeometry[] {
+  try {
+    const configPath = path.join(avdDataDir(avdName, env), "config.ini");
+    return parseResizableConfigs(fs.readFileSync(configPath, "utf8"));
+  } catch {
+    return [];
+  }
+}
+
+/** AOSP default Resizable AVD preset geometries (`resizable_display_config.cpp`). */
 const RESIZABLE_PRESET_GEOMETRIES: readonly ResizablePresetGeometry[] = [
   { preset: "phone", shortSide: 1080, longSide: 2400, density: 420 },
   { preset: "phone", shortSide: 1080, longSide: 2340, density: 420 },
+  { preset: "unfolded", shortSide: 1768, longSide: 2208, density: 420 },
   { preset: "unfolded", shortSide: 1840, longSide: 2208, density: 420 },
+  { preset: "tablet", shortSide: 1200, longSide: 1920, density: 240 },
   { preset: "tablet", shortSide: 1200, longSide: 1920, density: 320 },
   { preset: "tablet", shortSide: 1600, longSide: 2560, density: 320 },
-  { preset: "desktop", shortSide: 1080, longSide: 1920, density: 320 },
   { preset: "desktop", shortSide: 1080, longSide: 1920, density: 160 },
+  { preset: "desktop", shortSide: 1080, longSide: 1920, density: 320 },
 ];
+
+function matchPresetGeometry(
+  geometries: readonly ResizablePresetGeometry[],
+  shortSide: number,
+  longSide: number,
+  density: number,
+): DisplayPreset | null {
+  const matched = geometries.find(
+    (entry) =>
+      entry.shortSide === shortSide &&
+      entry.longSide === longSide &&
+      entry.density === density,
+  );
+  return matched?.preset ?? null;
+}
 
 export function inferResizablePreset(
   state: Pick<DeviceDisplayState, "width" | "height" | "density">,
+  configuredGeometries: readonly ResizablePresetGeometry[] = [],
 ): DisplayPreset | null {
   if (state.width === null || state.height === null || state.density === null) {
     return null;
   }
   const shortSide = Math.min(state.width, state.height);
   const longSide = Math.max(state.width, state.height);
-  const matched = RESIZABLE_PRESET_GEOMETRIES.find(
-    (entry) =>
-      entry.shortSide === shortSide &&
-      entry.longSide === longSide &&
-      entry.density === state.density,
+  return (
+    matchPresetGeometry(configuredGeometries, shortSide, longSide, state.density) ??
+    matchPresetGeometry(RESIZABLE_PRESET_GEOMETRIES, shortSide, longSide, state.density)
   );
-  return matched?.preset ?? null;
 }
 
 export function rotationStepsClockwise(
@@ -347,12 +459,12 @@ export function hasDeviceStateDefaults(
   defaults: DeviceStateDefaults | undefined,
 ): boolean {
   if (defaults === undefined) return false;
-  return (
-    defaults.posture !== undefined ||
-    defaults.fold !== undefined ||
-    defaults.displayPreset !== undefined ||
-    defaults.rotation !== undefined
-  );
+  return [
+    defaults.posture,
+    defaults.fold,
+    defaults.displayPreset,
+    defaults.rotation,
+  ].some((value) => value !== undefined);
 }
 
 export function isDeviceStateDefaults(
@@ -397,30 +509,54 @@ function defaultFoldOrPosture(
   return { fold: "unfolded" };
 }
 
+/**
+ * Merge newly captured pre-mutation defaults into an existing baseline without
+ * overwriting previously recorded dimensions. Treats `posture` and `fold` as a
+ * single hinge baseline so the first recorded representation always wins.
+ */
+export function mergeDefaultsRecords(
+  existing: DeviceStateDefaults | undefined,
+  incoming: DeviceStateDefaults,
+): DeviceStateDefaults {
+  const base = existing ?? {};
+  const hasBaseHinge = base.posture !== undefined || base.fold !== undefined;
+  const hinge: Pick<DeviceStateDefaults, "posture" | "fold"> = hasBaseHinge
+    ? base.posture !== undefined
+      ? { posture: base.posture }
+      : { fold: base.fold }
+    : incoming.posture !== undefined
+      ? { posture: incoming.posture }
+      : incoming.fold !== undefined
+        ? { fold: incoming.fold }
+        : {};
+  const displayPreset = base.displayPreset ?? incoming.displayPreset;
+  const rotation = base.rotation ?? incoming.rotation;
+  return {
+    ...hinge,
+    ...(displayPreset === undefined ? {} : { displayPreset }),
+    ...(rotation === undefined ? {} : { rotation }),
+  };
+}
+
 export function mergeDeviceStateDefaults(
   existing: DeviceStateDefaults | undefined,
   before: DeviceDisplayState,
   change: DeviceStateChange,
 ): DeviceStateDefaults {
-  const next: DeviceStateDefaults = { ...existing };
-  if (
-    (change.fold !== undefined || change.posture !== undefined) &&
-    next.posture === undefined &&
-    next.fold === undefined
-  ) {
-    Object.assign(next, defaultFoldOrPosture(before));
+  const incoming: DeviceStateDefaults = {};
+  if (change.fold !== undefined || change.posture !== undefined) {
+    Object.assign(incoming, defaultFoldOrPosture(before));
   }
-  if (change.displayPreset !== undefined && next.displayPreset === undefined) {
-    next.displayPreset = before.displayPreset ?? "phone";
+  if (change.displayPreset !== undefined && before.displayPreset !== null) {
+    incoming.displayPreset = before.displayPreset;
   }
   if (
     (change.rotation !== undefined || change.rotate === true) &&
-    next.rotation === undefined &&
     before.rotation !== null
   ) {
-    next.rotation = before.rotation;
+    incoming.rotation = before.rotation;
   }
-  return next;
+  return mergeDefaultsRecords(existing, incoming);
 }
 
 async function execAdbControl(
@@ -470,6 +606,8 @@ export async function getDeviceDisplayState(
   const density = densityRes.ok ? parseWmDensity(densityRes.stdout) : null;
   const rotation = displayRes.ok ? parseRotationDegrees(displayRes.stdout) : null;
   const deviceState = stateRes.ok ? parseDeviceStateOutput(stateRes.stdout) : null;
+  const configured =
+    opts.avdName === undefined ? [] : readAvdResizablePresets(opts.avdName, opts.env);
   const base = {
     width: size?.width ?? null,
     height: size?.height ?? null,
@@ -479,7 +617,7 @@ export async function getDeviceDisplayState(
     rotation,
     deviceState,
   };
-  return { ...base, displayPreset: inferResizablePreset(base) };
+  return { ...base, displayPreset: inferResizablePreset(base, configured) };
 }
 
 export function hasDeviceStateChange(change: DeviceStateChange): boolean {
@@ -506,21 +644,6 @@ function assertValidChange(change: DeviceStateChange): void {
   }
 }
 
-const OBSERVED_STATE_KEYS = [
-  "width",
-  "height",
-  "density",
-  "rotation",
-  "deviceState",
-] as const;
-
-function stateChanged(
-  before: DeviceDisplayState,
-  after: DeviceDisplayState,
-): boolean {
-  return OBSERVED_STATE_KEYS.some((key) => before[key] !== after[key]);
-}
-
 function expectedPostureFor(change: DeviceStateChange): DevicePosture | undefined {
   if (change.posture !== undefined) return change.posture;
   if (change.fold === "folded") return "closed";
@@ -528,27 +651,50 @@ function expectedPostureFor(change: DeviceStateChange): DevicePosture | undefine
   return undefined;
 }
 
-function matchesExpectedState(
-  state: DeviceDisplayState,
+function postureTargetSatisfied(
+  before: DeviceDisplayState,
+  current: DeviceDisplayState,
   change: DeviceStateChange,
 ): boolean {
-  const expectedPosture = expectedPostureFor(change);
-  if (
-    expectedPosture !== undefined &&
-    deviceStateToPosture(state.deviceState) !== expectedPosture
-  ) {
-    return false;
+  const expected = expectedPostureFor(change);
+  if (expected === undefined) return true;
+  if (current.deviceState !== null) {
+    return deviceStateToPosture(current.deviceState) === expected;
   }
+  // If the guest does not expose `cmd device_state`, rely on the successful
+  // `adb emu` console acknowledgement rather than hanging forever.
+  return before.deviceState === null;
+}
+
+function rotationTargetSatisfied(
+  before: DeviceDisplayState,
+  current: DeviceDisplayState,
+  change: DeviceStateChange,
+): boolean {
+  if (change.rotation !== undefined) {
+    return current.rotation === change.rotation;
+  }
+  if (change.rotate === true) {
+    return current.rotation !== null && current.rotation !== before.rotation;
+  }
+  return true;
+}
+
+function allTargetsSatisfied(
+  before: DeviceDisplayState,
+  current: DeviceDisplayState,
+  change: DeviceStateChange,
+): boolean {
   if (
     change.displayPreset !== undefined &&
-    state.displayPreset !== change.displayPreset
+    current.displayPreset !== change.displayPreset
   ) {
     return false;
   }
-  if (change.rotation !== undefined && state.rotation !== change.rotation) {
-    return false;
-  }
-  return expectedPosture !== undefined || change.displayPreset !== undefined || change.rotation !== undefined;
+  return (
+    postureTargetSatisfied(before, current, change) &&
+    rotationTargetSatisfied(before, current, change)
+  );
 }
 
 async function waitForDisplaySettle(
@@ -560,9 +706,14 @@ async function waitForDisplaySettle(
 ): Promise<DeviceDisplayState> {
   const deadline = Date.now() + Math.max(0, settleTimeoutMs);
   let current = await getDeviceDisplayState(opts);
-  while (Date.now() < deadline) {
-    if (matchesExpectedState(current, change) || stateChanged(before, current)) {
-      return current;
+  while (!allTargetsSatisfied(before, current, change)) {
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Timed out waiting for Android device state to settle on ${opts.serial} ` +
+          `(observed size=${current.width ?? "?"}x${current.height ?? "?"}, ` +
+          `density=${current.density ?? "?"}, rotation=${current.rotation ?? "?"}, ` +
+          `deviceState=${current.deviceState ?? "none"}, preset=${current.displayPreset ?? "none"})`,
+      );
     }
     await sleep(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
     current = await getDeviceDisplayState(opts);
@@ -585,12 +736,17 @@ async function waitForRotationStep(
   return current;
 }
 
+interface ApplyTiming {
+  settleTimeoutMs: number;
+  pollIntervalMs: number;
+}
+
 async function applyTargetRotation(
   opts: DeviceControlTargetOptions,
   target: RotationDegrees,
   initial: RotationDegrees | null,
-  settleTimeoutMs: number,
-  pollIntervalMs: number,
+  timing: ApplyTiming,
+  onFirstRotate?: () => void,
 ): Promise<void> {
   if (initial === null) {
     throw new UnsupportedDeviceControlError(
@@ -601,13 +757,18 @@ async function applyTargetRotation(
   }
   if (initial === target) return;
   let observed: RotationDegrees | null = initial;
+  let notified = false;
   for (let step = 0; step < MAX_ROTATE_STEPS; step += 1) {
     await runEmuControl(opts, "rotate", buildEmuRotateArgs(opts.serial));
+    if (!notified) {
+      notified = true;
+      onFirstRotate?.();
+    }
     observed = await waitForRotationStep(
       opts,
       observed,
-      settleTimeoutMs,
-      pollIntervalMs,
+      timing.settleTimeoutMs,
+      timing.pollIntervalMs,
     );
     if (observed === target) return;
   }
@@ -638,8 +799,7 @@ async function applyFoldOrPosture(
 async function restoreRecordedDefaults(
   opts: DeviceControlTargetOptions,
   defaults: DeviceStateDefaults,
-  settleTimeoutMs: number,
-  pollIntervalMs: number,
+  timing: ApplyTiming,
 ): Promise<string[]> {
   const restored: string[] = [];
   if (defaults.displayPreset !== undefined) {
@@ -663,13 +823,7 @@ async function restoreRecordedDefaults(
   }
   if (defaults.rotation !== undefined) {
     const current = await getDeviceDisplayState(opts);
-    await applyTargetRotation(
-      opts,
-      defaults.rotation,
-      current.rotation,
-      settleTimeoutMs,
-      pollIntervalMs,
-    );
+    await applyTargetRotation(opts, defaults.rotation, current.rotation, timing);
     restored.push(`rotation=${defaults.rotation}`);
   }
   return restored;
@@ -683,9 +837,25 @@ function primaryControlName(change: DeviceStateChange): string {
   return "rotate";
 }
 
-interface ApplyTiming {
-  settleTimeoutMs: number;
-  pollIntervalMs: number;
+function assertRestorableBeforeState(
+  opts: DeviceControlTargetOptions,
+  before: DeviceDisplayState,
+  change: DeviceStateChange,
+): void {
+  if (change.displayPreset !== undefined && before.displayPreset === null) {
+    throw new UnsupportedDeviceControlError(
+      "displayPreset",
+      opts.serial,
+      "current display geometry does not match a known Resizable preset, so the original preset cannot be restored",
+    );
+  }
+  if (change.rotate === true && before.rotation === null) {
+    throw new UnsupportedDeviceControlError(
+      "rotate",
+      opts.serial,
+      "current display rotation could not be read from dumpsys window displays",
+    );
+  }
 }
 
 async function applyRotationStep(
@@ -703,13 +873,41 @@ async function applyRotationStep(
       opts,
       change.rotation,
       current.rotation,
-      timing.settleTimeoutMs,
-      timing.pollIntervalMs,
+      timing,
+      () => {
+        if (before.rotation !== null) applied.rotation = before.rotation;
+      },
     );
-    if (before.rotation !== null) applied.rotation = before.rotation;
   } else if (change.rotate === true) {
     await runEmuControl(opts, "rotate", buildEmuRotateArgs(opts.serial));
     if (before.rotation !== null) applied.rotation = before.rotation;
+  }
+}
+
+async function rollbackAppliedDefaults(
+  opts: DeviceControlTargetOptions,
+  applied: DeviceStateDefaults,
+  timing: ApplyTiming,
+): Promise<boolean> {
+  if (!hasDeviceStateDefaults(applied)) return true;
+  try {
+    const beforeRollback = await getDeviceDisplayState(opts);
+    await restoreRecordedDefaults(opts, applied, timing);
+    await waitForDisplaySettle(
+      opts,
+      beforeRollback,
+      {
+        displayPreset: applied.displayPreset,
+        posture: applied.posture,
+        fold: applied.fold,
+        rotation: applied.rotation,
+      },
+      timing.settleTimeoutMs,
+      timing.pollIntervalMs,
+    );
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -725,8 +923,12 @@ export async function applyDeviceStateChange(
     pollIntervalMs: opts.pollIntervalMs ?? DEFAULT_SETTLE_POLL_MS,
   };
   const before = await getDeviceDisplayState(opts);
-  const applied: DeviceStateDefaults = {};
+  assertRestorableBeforeState(opts, before, change);
 
+  const defaults = mergeDeviceStateDefaults(undefined, before, change);
+  await opts.onBeforeMutate?.(before, defaults);
+
+  const applied: DeviceStateDefaults = {};
   try {
     if (change.displayPreset !== undefined) {
       await runEmuControl(
@@ -734,54 +936,47 @@ export async function applyDeviceStateChange(
         "displayPreset",
         buildEmuResizeDisplayArgs(opts.serial, change.displayPreset),
       );
-      applied.displayPreset = before.displayPreset ?? "phone";
+      applied.displayPreset = before.displayPreset!;
     }
     if (change.fold !== undefined || change.posture !== undefined) {
       await applyFoldOrPosture(opts, change);
       Object.assign(applied, defaultFoldOrPosture(before));
     }
     await applyRotationStep(opts, before, change, applied, timing);
+    const after = await waitForDisplaySettle(
+      opts,
+      before,
+      change,
+      timing.settleTimeoutMs,
+      timing.pollIntervalMs,
+    );
+    return { before, after, defaults };
   } catch (error) {
-    if (hasDeviceStateDefaults(applied)) {
-      await restoreRecordedDefaults(
-        opts,
-        applied,
-        timing.settleTimeoutMs,
-        timing.pollIntervalMs,
-      ).catch(() => {});
+    const rolledBack = await rollbackAppliedDefaults(opts, applied, timing);
+    if (!rolledBack) {
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new DeviceStateMutationError(
+        `${msg} (rollback to prior device state also failed)`,
+        false,
+        error,
+      );
     }
     throw error;
   }
-
-  const after = await waitForDisplaySettle(
-    opts,
-    before,
-    change,
-    timing.settleTimeoutMs,
-    timing.pollIntervalMs,
-  );
-  return {
-    before,
-    after,
-    defaults: mergeDeviceStateDefaults(undefined, before, change),
-  };
 }
 
 export async function resetDeviceState(
   opts: ResetDeviceStateOptions,
 ): Promise<ResetDeviceStateResult> {
   assertEmulatorSerial(opts.serial, "reset");
-  const settleTimeoutMs = opts.settleTimeoutMs ?? DEFAULT_SETTLE_TIMEOUT_MS;
-  const pollIntervalMs = opts.pollIntervalMs ?? DEFAULT_SETTLE_POLL_MS;
+  const timing: ApplyTiming = {
+    settleTimeoutMs: opts.settleTimeoutMs ?? DEFAULT_SETTLE_TIMEOUT_MS,
+    pollIntervalMs: opts.pollIntervalMs ?? DEFAULT_SETTLE_POLL_MS,
+  };
 
   if (hasDeviceStateDefaults(opts.defaults)) {
     const before = await getDeviceDisplayState(opts);
-    const restored = await restoreRecordedDefaults(
-      opts,
-      opts.defaults!,
-      settleTimeoutMs,
-      pollIntervalMs,
-    );
+    const restored = await restoreRecordedDefaults(opts, opts.defaults!, timing);
     const state = await waitForDisplaySettle(
       opts,
       before,
@@ -791,8 +986,8 @@ export async function resetDeviceState(
         fold: opts.defaults!.fold,
         rotation: opts.defaults!.rotation,
       },
-      settleTimeoutMs,
-      pollIntervalMs,
+      timing.settleTimeoutMs,
+      timing.pollIntervalMs,
     );
     return { restored, state };
   }
@@ -800,12 +995,14 @@ export async function resetDeviceState(
   const before = await getDeviceDisplayState(opts);
   const restored: string[] = [];
   const posture = deviceStateToPosture(before.deviceState);
-  if (posture !== undefined && posture !== "opened") {
+  const needsUnfold = posture !== undefined && posture !== "opened";
+  if (needsUnfold) {
     await runEmuControl(opts, "unfold", buildEmuUnfoldArgs(opts.serial));
     restored.push("fold=unfolded");
   }
-  if (before.rotation !== null && before.rotation !== 0) {
-    await applyTargetRotation(opts, 0, before.rotation, settleTimeoutMs, pollIntervalMs);
+  const needsRotate = before.rotation !== null && before.rotation !== 0;
+  if (needsRotate) {
+    await applyTargetRotation(opts, 0, before.rotation, timing);
     restored.push("rotation=0");
   }
   const state =
@@ -814,9 +1011,12 @@ export async function resetDeviceState(
       : await waitForDisplaySettle(
           opts,
           before,
-          { fold: posture !== undefined && posture !== "opened" ? "unfolded" : undefined, rotation: 0 },
-          settleTimeoutMs,
-          pollIntervalMs,
+          {
+            ...(needsUnfold ? { fold: "unfolded" as const } : {}),
+            ...(needsRotate ? { rotation: 0 as const } : {}),
+          },
+          timing.settleTimeoutMs,
+          timing.pollIntervalMs,
         );
   return { restored, state };
 }
@@ -838,6 +1038,7 @@ export async function withDeviceState<T>(
   try {
     await resetDeviceState({
       serial: opts.serial,
+      avdName: opts.avdName,
       sdk: opts.sdk,
       env: opts.env,
       timeoutMs: opts.timeoutMs,

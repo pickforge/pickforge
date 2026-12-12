@@ -28,11 +28,17 @@ import {
 } from "./backend.js";
 import { startFailureRecord, type EmulatorBootMode } from "./diagnostics.js";
 import {
+  applyDeviceStateChange,
+  DeviceStateMutationError,
   hasDeviceStateDefaults,
   isDeviceStateDefaults,
   isEmulatorSerial,
+  mergeDefaultsRecords,
   resetDeviceState,
+  type ApplyDeviceStateResult,
+  type DeviceStateChange,
   type DeviceStateDefaults,
+  type ResetDeviceStateResult,
 } from "./device-controls.js";
 import { startEmulator, stopEmulator, waitForBoot } from "./emulator.js";
 import {
@@ -477,14 +483,8 @@ export async function recordAndroidSessionDeviceDefaults(
   const record = await getSession(id, registryEnv);
   if (record === undefined) return undefined;
   const raw = record.meta?.[ANDROID_DEVICE_DEFAULTS_META_KEY];
-  const existing = isDeviceStateDefaults(raw) ? raw : {};
-  const merged: DeviceStateDefaults = {
-    ...(defaults.posture !== undefined ? { posture: defaults.posture } : {}),
-    ...(defaults.fold !== undefined ? { fold: defaults.fold } : {}),
-    ...(defaults.displayPreset !== undefined ? { displayPreset: defaults.displayPreset } : {}),
-    ...(defaults.rotation !== undefined ? { rotation: defaults.rotation } : {}),
-    ...existing,
-  };
+  const existing = isDeviceStateDefaults(raw) ? raw : undefined;
+  const merged = mergeDefaultsRecords(existing, defaults);
   await updateSession(
     id,
     { meta: { ...record.meta, [ANDROID_DEVICE_DEFAULTS_META_KEY]: merged } },
@@ -507,6 +507,131 @@ export async function clearAndroidSessionDeviceDefaults(
   await updateSession(id, { meta }, registryEnv);
 }
 
+async function restoreSessionDefaultsMeta(
+  id: string,
+  previous: DeviceStateDefaults | undefined,
+  registryEnv: EnvLike,
+): Promise<void> {
+  const latest = await getSession(id, registryEnv);
+  if (latest === undefined) return;
+  const meta = { ...latest.meta };
+  if (previous === undefined) {
+    delete meta[ANDROID_DEVICE_DEFAULTS_META_KEY];
+  } else {
+    meta[ANDROID_DEVICE_DEFAULTS_META_KEY] = previous;
+  }
+  await updateSession(id, { meta }, registryEnv);
+}
+
+export interface SessionDeviceStateOptions extends AndroidSessionOpOptions {
+  settleTimeoutMs?: number;
+  pollIntervalMs?: number;
+  lockOptions?: SessionVncLockOptions;
+}
+
+/**
+ * Serialize a device-state mutation against concurrent mutations, resets, and
+ * session teardown, persisting pre-mutation defaults before the first `adb emu`
+ * write.
+ */
+export async function mutateAndroidSessionDeviceState(
+  id: string,
+  change: DeviceStateChange,
+  registryEnv: EnvLike = process.env,
+  opts: SessionDeviceStateOptions = {},
+): Promise<ApplyDeviceStateResult> {
+  return withSessionVncLock(
+    id,
+    registryEnv,
+    async () => {
+      const record = await getSession(id, registryEnv);
+      if (record === undefined) {
+        throw new Error(`Android session not found: ${id}`);
+      }
+      const serial = record.android?.serial;
+      if (serial === undefined) {
+        throw new Error(`Session ${id} has no device serial recorded`);
+      }
+      const raw = record.meta?.[ANDROID_DEVICE_DEFAULTS_META_KEY];
+      const existing =
+        isDeviceStateDefaults(raw) && hasDeviceStateDefaults(raw) ? raw : undefined;
+      let persisted = false;
+      try {
+        return await applyDeviceStateChange({
+          serial,
+          avdName: record.android?.avdName,
+          sdk: opts.sdk,
+          env: opts.env,
+          timeoutMs: opts.timeoutMs,
+          settleTimeoutMs: opts.settleTimeoutMs,
+          pollIntervalMs: opts.pollIntervalMs,
+          change,
+          onBeforeMutate: async (_before, defaults) => {
+            const merged = mergeDefaultsRecords(existing, defaults);
+            if (hasDeviceStateDefaults(merged)) {
+              await updateSession(
+                id,
+                { meta: { ...record.meta, [ANDROID_DEVICE_DEFAULTS_META_KEY]: merged } },
+                registryEnv,
+              );
+              persisted = true;
+            }
+          },
+        });
+      } catch (error) {
+        const rollbackFailed =
+          error instanceof DeviceStateMutationError && !error.rolledBack;
+        if (persisted && !rollbackFailed) {
+          await restoreSessionDefaultsMeta(id, existing, registryEnv).catch(() => {});
+        }
+        throw error;
+      }
+    },
+    opts.lockOptions,
+  );
+}
+
+/**
+ * Serialize a device-state reset against concurrent mutations and session
+ * teardown, clearing recorded defaults only after the reset settles.
+ */
+export async function resetAndroidSessionDeviceState(
+  id: string,
+  registryEnv: EnvLike = process.env,
+  opts: SessionDeviceStateOptions = {},
+): Promise<ResetDeviceStateResult> {
+  return withSessionVncLock(
+    id,
+    registryEnv,
+    async () => {
+      const record = await getSession(id, registryEnv);
+      if (record === undefined) {
+        throw new Error(`Android session not found: ${id}`);
+      }
+      const serial = record.android?.serial;
+      if (serial === undefined) {
+        throw new Error(`Session ${id} has no device serial recorded`);
+      }
+      const raw = record.meta?.[ANDROID_DEVICE_DEFAULTS_META_KEY];
+      const defaults =
+        isDeviceStateDefaults(raw) && hasDeviceStateDefaults(raw) ? raw : undefined;
+      const result = await resetDeviceState({
+        serial,
+        avdName: record.android?.avdName,
+        sdk: opts.sdk,
+        env: opts.env,
+        timeoutMs: opts.timeoutMs,
+        settleTimeoutMs: opts.settleTimeoutMs,
+        pollIntervalMs: opts.pollIntervalMs,
+        defaults,
+      });
+      await clearAndroidSessionDeviceDefaults(id, registryEnv);
+      return result;
+    },
+    opts.lockOptions,
+  );
+}
+
 async function resetBeforeStop(
   record: SessionRecord,
   opts: AndroidSessionOpOptions,
@@ -518,6 +643,7 @@ async function resetBeforeStop(
   if (!isDeviceStateDefaults(raw) || !hasDeviceStateDefaults(raw)) return;
   await resetDeviceState({
     serial,
+    avdName: record.android?.avdName,
     sdk: opts.sdk,
     env: opts.env,
     timeoutMs: opts.timeoutMs,

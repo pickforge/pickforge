@@ -3,14 +3,12 @@ import {
   applyDeviceStateChange,
   assertUiTreeMaxChars,
   back,
-  clearAndroidSessionDeviceDefaults,
   clearLogcat,
   compactUiTree,
   DEFAULT_RAW_MAX_CHARS,
   DEVICE_POSTURES,
   DISPLAY_PRESETS,
   FOLD_ACTIONS,
-  getAndroidSessionDeviceDefaults,
   getDeviceDisplayState,
   hasDeviceStateChange,
   getScreenDensity,
@@ -21,7 +19,8 @@ import {
   limitRawUiTree,
   logcat,
   maybeWaitForGuestReady,
-  recordAndroidSessionDeviceDefaults,
+  mutateAndroidSessionDeviceState,
+  resetAndroidSessionDeviceState,
   resetDeviceState,
   ROTATION_DEGREES,
   runAdb,
@@ -577,14 +576,10 @@ export async function runAndroidDeviceState(
       throw new Error("Pass --reset alone, not combined with state mutations");
     }
     if (opts.reset === true) {
-      const defaults =
+      const result =
         target.sessionId === undefined
-          ? undefined
-          : await getAndroidSessionDeviceDefaults(target.sessionId);
-      const result = await resetDeviceState({ serial: target.serial, defaults });
-      if (target.sessionId !== undefined) {
-        await clearAndroidSessionDeviceDefaults(target.sessionId);
-      }
+          ? await resetDeviceState({ serial: target.serial })
+          : await resetAndroidSessionDeviceState(target.sessionId);
       return {
         data: {
           ...targetData(target),
@@ -605,16 +600,13 @@ export async function runAndroidDeviceState(
         lines: [describeDisplayState(target.serial, state)],
       };
     }
-    const applied = await applyDeviceStateChange({
-      serial: target.serial,
-      change,
-    });
-    if (target.sessionId !== undefined) {
-      await recordAndroidSessionDeviceDefaults(
-        target.sessionId,
-        applied.defaults,
-      );
-    }
+    const applied =
+      target.sessionId === undefined
+        ? await applyDeviceStateChange({
+            serial: target.serial,
+            change,
+          })
+        : await mutateAndroidSessionDeviceState(target.sessionId, change);
     return {
       data: {
         ...targetData(target),
