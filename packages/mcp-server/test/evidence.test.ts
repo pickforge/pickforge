@@ -2,10 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  EVIDENCE_MAX_BYTES,
   listRuns,
   readActions,
   resolveRunStorage,
+  saveTextEvidenceArtifact,
   type EnvLike,
+  type EvidenceAction,
 } from "@pickforge/lab-core";
 import { withMcpEvidence } from "../src/evidence.js";
 import {
@@ -161,5 +164,48 @@ describe("MCP evidence producer", () => {
     } finally {
       stderr.mockRestore();
     }
+  });
+
+  it("retains a metadata-only unavailable action when text-artifact capture is capped (#388)", async () => {
+    const result = await withMcpEvidence(
+      { projectDir: dirs.projectDir, env: { PICKFORGE_HOME: dirs.home } },
+      { sessionId, tool: "android_logcat" },
+      async ({ actionId, run, record }) => {
+        const filler = path.join(run!.dir, "screenshots", "cap-filler.bin");
+        await fs.promises.writeFile(filler, "");
+        await fs.promises.truncate(filler, EVIDENCE_MAX_BYTES);
+        const saved = await saveTextEvidenceArtifact(run!, {
+          actionId,
+          origin: "android-logcat",
+          content: "I/App: hello",
+        });
+        record.textArtifacts.push(saved.record);
+        return { data: { ok: true, evidenceArtifact: saved.record } };
+      },
+    );
+
+    expect(result.data?.evidenceArtifact).toMatchObject({
+      origin: "android-logcat",
+      kind: "log",
+      status: "unavailable",
+      reason: "Evidence run cap reached",
+    });
+    const [manifest] = await listRuns(dirs.projectDir, env);
+    const { runsDir } = await resolveRunStorage(dirs.projectDir, env);
+    const runDir = path.join(runsDir, manifest!.runId);
+    expect(await fs.promises.readdir(path.join(runDir, "logs"))).toEqual([]);
+    const actions = (await evidenceRecords()).filter(
+      (entry): entry is EvidenceAction => "tool" in entry,
+    );
+    expect(actions).toHaveLength(1);
+    expect(actions[0]?.artifacts).toBeUndefined();
+    expect(actions[0]?.textArtifacts).toMatchObject([
+      {
+        origin: "android-logcat",
+        kind: "log",
+        status: "unavailable",
+        reason: "Evidence run cap reached",
+      },
+    ]);
   });
 });

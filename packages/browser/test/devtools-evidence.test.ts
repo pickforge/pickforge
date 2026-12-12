@@ -518,7 +518,57 @@ describe("DevTools evidence recorder", () => {
     expect(JSON.stringify(records)).not.toContain(SECRET);
   });
 
-  it("removes captured log artifacts when an action is dropped by the evidence cap (#388)", async () => {
+  it("redacts numeric and nested credentials in structured console output before writing (#388)", async () => {
+    const evidence = await recorder();
+    await evidence.beforeForward(call(1, "list_console_messages", {}));
+    await evidence.afterResponse(
+      response(1, {
+        content: [],
+        structuredContent: {
+          sessionCount: 3,
+          consoleMessages: [
+            {
+              type: "log",
+              args: [
+                { otp: 482913, totp: 987654 },
+                { password: { raw: "NESTED_PW_1", pin: 1357 } },
+                { credentials: ["DEEP_SECRET_1", 2468] },
+                { sessionId: 555111 },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+
+    const records = await actions();
+    const [manifest] = await listRuns(projectDir);
+    const runDir = path.join(projectDir, ".picklab", "runs", manifest!.runId);
+    const cons = records.find((r) => r.tool === "chrome_devtools/list_console_messages");
+    const rel = cons?.textArtifacts?.[0]?.path;
+    expect(rel).toMatch(/^logs\/devtools-console-.+\.txt$/);
+    const stored = fs.readFileSync(path.join(runDir, rel!), "utf8");
+    for (const leaked of ["482913", "987654", "NESTED_PW_1", "1357", "DEEP_SECRET_1", "2468", "555111"]) {
+      expect(stored).not.toContain(leaked);
+    }
+    expect(stored).toContain('"sessionCount": 3');
+    expect(JSON.parse(stored)).toMatchObject({
+      sessionCount: 3,
+      consoleMessages: [
+        {
+          type: "log",
+          args: [
+            { otp: "[REDACTED]", totp: "[REDACTED]" },
+            { password: "[REDACTED]" },
+            { credentials: "[REDACTED]" },
+            { sessionId: "[REDACTED]" },
+          ],
+        },
+      ],
+    });
+  });
+
+  it("removes captured log artifacts and records metadata-only unavailable on cap (#388)", async () => {
     const evidence = await createDevtoolsEvidenceRecorder({
       projectDir,
       sessionId: "browser-text-cap",
@@ -529,7 +579,7 @@ describe("DevTools evidence recorder", () => {
     await evidence!.afterResponse(response(1, { content: [] }));
     await evidence!.beforeForward(call(2, "take_snapshot", {}));
     await evidence!.afterResponse(
-      response(2, { content: [{ type: "text", text: "RootWebArea \"Capped\"" }] }),
+      response(2, { content: [{ type: "text", text: 'RootWebArea "Capped"' }] }),
     );
 
     const [manifest] = await listRuns(projectDir);
@@ -537,5 +587,17 @@ describe("DevTools evidence recorder", () => {
       path.join(projectDir, ".picklab", "runs", manifest!.runId, "logs"),
     );
     expect(logs).toEqual([]);
+    const records = await actions();
+    const snap = records.find((r) => r.tool === "chrome_devtools/take_snapshot");
+    expect(snap).toBeDefined();
+    expect(snap?.artifacts).toBeUndefined();
+    expect(snap?.textArtifacts).toMatchObject([
+      {
+        kind: "tree",
+        origin: "devtools-accessibility",
+        status: "unavailable",
+        reason: "Evidence run cap reached",
+      },
+    ]);
   });
 });

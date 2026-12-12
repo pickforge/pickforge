@@ -5,7 +5,9 @@ import {
   appendAction,
   beginEvidenceRun,
   isEvidenceEnabled,
+  isSecretKey,
   loadConfig,
+  redactSecrets,
   sanitizeActionTarget,
   sanitizeErrorText,
   sanitizeNetworkFailure,
@@ -388,6 +390,37 @@ function extractTextBlocks(message: JsonRpcMessage): string {
   return parts.join("\n");
 }
 
+const SESSION_SECRET_KEY_RE =
+  /sess(?:ion)?[-_]?id(?![a-z0-9])|session(?![a-z0-9_-])/i;
+
+function isStructuredSecretKey(key: string): boolean {
+  return isSecretKey(key) || SESSION_SECRET_KEY_RE.test(key);
+}
+
+function redactStructuredValue(
+  value: unknown,
+  seen: Set<object> = new Set(),
+): unknown {
+  if (typeof value === "string") return redactSecrets(value);
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return "[Circular]";
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => redactStructuredValue(item, seen));
+    }
+    const result: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      result[key] = isStructuredSecretKey(key)
+        ? "[REDACTED]"
+        : redactStructuredValue(entry, seen);
+    }
+    return result;
+  } finally {
+    seen.delete(value);
+  }
+}
+
 function extractDevtoolsTextPayload(
   message: JsonRpcMessage,
   origin: EvidenceTextArtifactOrigin,
@@ -395,10 +428,12 @@ function extractDevtoolsTextPayload(
   const structured = structuredContent(message);
   const text = extractTextBlocks(message);
   if (origin === "devtools-console" && structured !== undefined) {
-    return JSON.stringify(structured, null, 2);
+    return JSON.stringify(redactStructuredValue(structured), null, 2);
   }
   if (text.trim().length > 0) return text;
-  if (structured !== undefined) return JSON.stringify(structured, null, 2);
+  if (structured !== undefined) {
+    return JSON.stringify(redactStructuredValue(structured), null, 2);
+  }
   return undefined;
 }
 
@@ -596,6 +631,25 @@ async function recordResponse(
   );
   const outcome = await appendRecorderAction(ctx, record);
   await removeRejectedArtifacts(ctx, artifacts, outcome);
+  if (outcome === "capped" && textResult.records.length > 0) {
+    const cappedText = textResult.records.map((item) =>
+      item.status === "unavailable"
+        ? item
+        : unavailableTextArtifact(
+            item.origin,
+            "Evidence run cap reached",
+            item.capturedAt,
+          ),
+    );
+    const metadataRecord = responseActionRecord(
+      ctx,
+      action,
+      [],
+      cappedText,
+      error,
+    );
+    await appendRecorderAction(ctx, metadataRecord);
+  }
   await appendResponseDiagnostics(ctx, message);
 }
 

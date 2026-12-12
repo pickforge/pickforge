@@ -126,11 +126,25 @@ describe("evidence text artifacts (#388)", () => {
 
     const md = renderRunReport(run.manifest, run.dir, records).join("\n");
     expect(md).toContain("log (devtools-console): logs/devtools-console-a3.txt (json,");
-    expect(md).toContain("tree (atspi-tree): unavailable: AT-SPI unavailable (#359)");
+    expect(md).toContain("tree (atspi-tree): unavailable: `AT-SPI unavailable (#359)`");
 
     const html = renderEvidenceHtml(run.manifest, records, new Set());
     expect(html).toContain("devtools-console (log, json): logs/devtools-console-a3.txt");
     expect(html).toContain("atspi-tree (tree): unavailable");
     expect(html).not.toContain("CONSOLE_SECRET");
+
+    const markupReason = unavailableTextArtifact(
+      "devtools-console",
+      "failed <img src=x onerror=alert(1)> ![pixel](https://evil.example/p.png) with `backtick`",
+    );
+    const markupAction: EvidenceAction = {
+      ...action,
+      actionId: "a4",
+      textArtifacts: [markupReason],
+    };
+    const markupMd = renderRunReport(run.manifest, run.dir, [markupAction]).join("\n");
+    expect(markupMd).toContain(
+      "- log (devtools-console): unavailable: `` failed <img src=x onerror=alert(1)> ![pixel](https://evil.example/p.png) with `backtick` ``",
+    );
   });
 });

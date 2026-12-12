@@ -148,6 +148,18 @@ function actionTitle(action: EvidenceAction): string {
   return `${safeText(action.source)} / ${safeText(action.tool)}`;
 }
 
+function markdownCodeSpan(value: unknown): string {
+  const text = safeText(value).replace(/[\r\n]+/g, " ");
+  let maxTicks = 0;
+  for (const match of text.matchAll(/`+/g)) {
+    if (match[0].length > maxTicks) maxTicks = match[0].length;
+  }
+  const fence = "`".repeat(maxTicks + 1);
+  const edgeTick = text.startsWith("`") || text.endsWith("`");
+  const edgeSpace = text.startsWith(" ") && text.endsWith(" ") && text.trim().length > 0;
+  return edgeTick || edgeSpace ? `${fence} ${text} ${fence}` : `${fence}${text}${fence}`;
+}
+
 function formatTextArtifactLines(
   textArtifacts: EvidenceAction["textArtifacts"],
 ): string[] {
@@ -156,7 +168,7 @@ function formatTextArtifactLines(
     const detail =
       item.status === "captured"
         ? `${safeText(item.path ?? "")} (${safeText(item.format ?? "text")}, ${item.bytes ?? 0} bytes)`
-        : `unavailable: ${safeText(item.reason ?? "unavailable")}`;
+        : `unavailable: ${markdownCodeSpan(item.reason ?? "unavailable")}`;
     return `- ${safeText(item.kind)} (${safeText(item.origin)}): ${detail}`;
   });
 }

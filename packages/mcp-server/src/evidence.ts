@@ -344,14 +344,30 @@ async function recordBestEffort(
   }
 }
 
+function cappedTextArtifacts(
+  textArtifacts: readonly EvidenceTextArtifactRecord[],
+): EvidenceTextArtifactRecord[] {
+  return textArtifacts.map((item) =>
+    item.status === "unavailable"
+      ? item
+      : unavailableTextArtifact(
+          item.origin,
+          "Evidence run cap reached",
+          item.capturedAt,
+        ),
+  );
+}
+
 async function handleCappedSuccess<T extends ToolReport>(
   attempt: EvidenceAttempt,
   options: McpEvidenceOptions<T>,
   result: T,
+  action: EvidenceAction,
   run: RunHandle,
 ): Promise<T> {
   let next = result;
-  if (attempt.record.textArtifacts.length > 0) {
+  const hasText = attempt.record.textArtifacts.length > 0;
+  if (hasText) {
     await removeWrittenTextArtifacts(options.tool, run, attempt.record.textArtifacts);
     next = downgradeEvidenceArtifactInResult(next, "Evidence run cap reached");
   }
@@ -361,6 +377,19 @@ async function handleCappedSuccess<T extends ToolReport>(
     // metadata path can retain the input's partial effect, without artifacts.
     await recordFailure(attempt, new Error(failed.errors?.join("; ")));
     return failed;
+  }
+  if (hasText) {
+    const { artifacts: _a, captures: _c, ...base } = action;
+    const metadataAction: EvidenceAction = {
+      ...base,
+      textArtifacts: cappedTextArtifacts(attempt.record.textArtifacts),
+    };
+    await recordBestEffort(options.tool, async () => {
+      await appendAction(run, metadataAction);
+    });
+    if (options.refreshReportAfterRecord === true) {
+      await recordBestEffort(options.tool, () => refreshFinalizedReport(run));
+    }
   }
   return next;
 }
@@ -380,7 +409,7 @@ async function recordSuccess<T extends ToolReport>(
     }
     const appended = await appendAction(run, action);
     if (appended.outcome === "capped") {
-      return await handleCappedSuccess(attempt, options, result, run);
+      return await handleCappedSuccess(attempt, options, result, action, run);
     }
     // Both appended and truncated mean the caller record was written.
   } catch (error) {
