@@ -3,6 +3,7 @@
 //! a credential's quotes. JSON is rewritten token by token, so numbers, spacing and key order
 //! stay as written. Text that redaction does not change is stored byte for byte.
 
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -39,9 +40,998 @@ pub(super) fn redact_text_artifact(text: &str, origin: ArtifactOrigin) -> String
     if body.starts_with('<') && !lighthouse {
         return redact_markup(text);
     }
-    text.split_inclusive('\n')
-        .map(|line| redact_fragment(line, lighthouse))
+    let split_cr_logcat = origin == ArtifactOrigin::AndroidLogcat;
+    let mut tracker = MultilineJsonTracker::default();
+    ArtifactLines::new(text, split_cr_logcat)
+        .map(|line| tracker.redact_line(line, origin))
         .collect()
+}
+
+/// Splits text into lines on `\n`, and for Android logcat also splits on bare `\r`
+/// when a new logcat header immediately follows so CR-delimited records stay separate (#401).
+struct ArtifactLines<'a> {
+    text: &'a str,
+    pos: usize,
+    split_cr_logcat: bool,
+}
+
+impl<'a> ArtifactLines<'a> {
+    fn new(text: &'a str, split_cr_logcat: bool) -> Self {
+        Self {
+            text,
+            pos: 0,
+            split_cr_logcat,
+        }
+    }
+}
+
+impl<'a> Iterator for ArtifactLines<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.text.len() {
+            return None;
+        }
+        let start = self.pos;
+        let bytes = self.text.as_bytes();
+        let mut i = start;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\n' => {
+                    self.pos = i + 1;
+                    return Some(&self.text[start..self.pos]);
+                }
+                b'\r'
+                    if self.split_cr_logcat
+                        && bytes.get(i + 1) != Some(&b'\n')
+                        && split_logcat_prefix(&self.text[i + 1..]).is_some() =>
+                {
+                    self.pos = i + 1;
+                    return Some(&self.text[start..self.pos]);
+                }
+                _ => i += 1,
+            }
+        }
+        self.pos = bytes.len();
+        Some(&self.text[start..self.pos])
+    }
+}
+
+/// Carried JSON container context across lines of one log stream (#401).
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum PendingSecret {
+    #[default]
+    None,
+    /// Previous line ended with a standalone quoted secret key, waiting for `:` or `=`.
+    BeforeColon,
+    /// Previous line ended with a secret key and `:` / `=`, waiting for its value.
+    BeforeValue,
+}
+
+#[derive(Default)]
+struct MultilineJsonState {
+    frames: Vec<Frame>,
+    expect: Option<Expect>,
+    pending_secret: PendingSecret,
+}
+
+impl MultilineJsonState {
+    fn is_active(&self) -> bool {
+        !self.frames.is_empty() || self.pending_secret != PendingSecret::None
+    }
+
+    fn mark_secret(&mut self) {
+        // Child frames inherit `secret` when pushed, so a secret root guarantees the whole stack.
+        if matches!(
+            self.frames.first(),
+            Some(Frame::Object { secret: true, .. } | Frame::Array { secret: true, .. })
+        ) {
+            return;
+        }
+        for frame in &mut self.frames {
+            match frame {
+                Frame::Object { secret, .. } | Frame::Array { secret, .. } => *secret = true,
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Tracks independent multiline JSON secret contexts per Android logcat stream (#401).
+/// Total stream state is bounded by input size, so no active stream is ever evicted.
+#[derive(Default)]
+struct MultilineJsonTracker {
+    streams: HashMap<Option<String>, MultilineJsonState>,
+    last_stream: Option<Option<String>>,
+}
+
+impl MultilineJsonTracker {
+    fn put_stream(&mut self, key: Option<String>, state: MultilineJsonState) {
+        if state.is_active() {
+            self.last_stream = Some(key.clone());
+            self.streams.insert(key, state);
+        } else if self.last_stream.as_ref() == Some(&key) {
+            self.last_stream = None;
+        }
+    }
+
+    fn try_unprefixed_continuation(&mut self, line: &str, lighthouse: bool) -> Option<String> {
+        let last_key = self.last_stream.clone()?;
+        let mut state = self.streams.remove(&last_key)?;
+        let result = redact_active_multiline(line, "", line, lighthouse, &mut state);
+        self.put_stream(last_key, state);
+        result
+    }
+
+    fn redact_line(&mut self, line: &str, origin: ArtifactOrigin) -> String {
+        let lighthouse = origin == ArtifactOrigin::Lighthouse;
+        let parsed_logcat = (origin == ArtifactOrigin::AndroidLogcat)
+            .then(|| split_logcat_prefix(line))
+            .flatten();
+        let line_stream = parsed_logcat.as_ref().map(|(_, s, _)| s.clone());
+        let (prefix, body) = match &parsed_logcat {
+            Some((p, _, b)) => (*p, *b),
+            None => ("", line),
+        };
+        let prefix_secret = !prefix.is_empty() && assigns_secret(prefix, &QuoteTracker::default());
+        if let Some(mut state) = self.streams.remove(&line_stream) {
+            let result = redact_active_multiline(line, prefix, body, lighthouse, &mut state);
+            if prefix_secret {
+                state.mark_secret();
+            }
+            self.put_stream(line_stream.clone(), state);
+            if let Some(redacted) = result {
+                return redacted;
+            }
+        } else if line_stream.is_none() && origin == ArtifactOrigin::AndroidLogcat {
+            if let Some(redacted) = self.try_unprefixed_continuation(line, lighthouse) {
+                return redacted;
+            }
+        }
+        let mut fresh_state = MultilineJsonState::default();
+        let out = redact_fresh_line(line, false, lighthouse, &mut fresh_state);
+        if prefix_secret {
+            fresh_state.mark_secret();
+        }
+        if !fresh_state.is_active() && standalone_secret_key(body.trim_end_matches(['\r', '\n'])) {
+            fresh_state.pending_secret = PendingSecret::BeforeColon;
+        }
+        self.put_stream(line_stream, fresh_state);
+        out
+    }
+}
+
+fn is_logcat_priority(byte: u8) -> bool {
+    matches!(byte, b'V' | b'D' | b'I' | b'W' | b'E' | b'F' | b'A' | b'S')
+}
+
+fn matches_ts_template(bytes: &[u8], template: &[u8]) -> bool {
+    bytes.len() >= template.len()
+        && template
+            .iter()
+            .enumerate()
+            .all(|(i, &expected)| match expected {
+                b'd' => bytes[i].is_ascii_digit(),
+                lit => bytes[i] == lit,
+            })
+}
+
+fn strip_calendar_timestamp(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    let offset = if matches_ts_template(b, b"dddd-") {
+        5
+    } else {
+        0
+    };
+    if !matches_ts_template(&b[offset..], b"dd-dd dd:dd:dd.ddd") {
+        return None;
+    }
+    let mut end = offset + 18;
+    while end < b.len() && b[end].is_ascii_digit() {
+        end += 1;
+    }
+    if b.get(end) != Some(&b' ') {
+        return None;
+    }
+    let rest = s[end..].trim_start_matches(' ');
+    let rb = rest.as_bytes();
+    if rb.len() >= 6 && matches!(rb[0], b'+' | b'-') && matches_ts_template(&rb[1..], b"dddd ") {
+        return Some(rest[5..].trim_start_matches(' '));
+    }
+    Some(rest)
+}
+
+fn strip_epoch_timestamp(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start_matches(' ');
+    if s.len() - trimmed.len() > 16 {
+        return None;
+    }
+    let b = trimmed.as_bytes();
+    let secs = b.iter().take_while(|c| c.is_ascii_digit()).count();
+    if secs == 0 || secs > 14 || b.get(secs) != Some(&b'.') {
+        return None;
+    }
+    let frac = b[secs + 1..]
+        .iter()
+        .take_while(|c| c.is_ascii_digit())
+        .count();
+    if frac == 0 || frac > 9 {
+        return None;
+    }
+    let end = secs + 1 + frac;
+    (b.get(end) == Some(&b' ')).then(|| trimmed[end..].trim_start_matches(' '))
+}
+
+/// Strip an optional Android logcat timestamp (`[YYYY-]MM-DD HH:MM:SS.mmm ` or epoch `SSSSSS.mmm `) from `s`.
+fn strip_logcat_timestamp(s: &str) -> Option<&str> {
+    strip_calendar_timestamp(s).or_else(|| strip_epoch_timestamp(s))
+}
+
+fn find_header_colon(s: &str, max_len: usize) -> Option<usize> {
+    let limit = s.len().min(max_len + 1);
+    for (i, &byte) in s.as_bytes()[..limit].iter().enumerate() {
+        match byte {
+            b':' => return Some(i),
+            b'\r' | b'\n' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_brief_prefix<'a>(
+    line: &'a str,
+    rest: &'a str,
+    offset: usize,
+) -> Option<(&'a str, String, &'a str)> {
+    let bytes = rest.as_bytes();
+    if bytes.len() < 3 || !is_logcat_priority(bytes[0]) || bytes[1] != b'/' {
+        return None;
+    }
+    let colon = find_header_colon(rest, 160)?;
+    if colon < 3 {
+        return None;
+    }
+    let body_start = match bytes.get(colon + 1) {
+        Some(&b' ') => colon + 2,
+        None | Some(b'\r' | b'\n') => colon + 1,
+        _ => return None,
+    };
+    let stream = rest[..colon].trim_end_matches(' ').to_owned();
+    Some((
+        &line[..offset + body_start],
+        stream,
+        &line[offset + body_start..],
+    ))
+}
+
+fn split_threadtime_prefix<'a>(line: &'a str, rest: &'a str) -> Option<(&'a str, String, &'a str)> {
+    let pid_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let pid = (pid_len > 0).then(|| &rest[..pid_len])?;
+    let after_pid = rest[pid_len..].trim_start_matches(' ');
+    if after_pid.len() == rest.len() - pid_len {
+        return None;
+    }
+    let tid_len = after_pid.bytes().take_while(u8::is_ascii_digit).count();
+    let tid = (tid_len > 0).then(|| &after_pid[..tid_len])?;
+    let after_tid = after_pid[tid_len..].trim_start_matches(' ');
+    let tb = after_tid.as_bytes();
+    if tb.len() < 3 || !is_logcat_priority(tb[0]) || tb[1] != b' ' {
+        return None;
+    }
+    let priority = char::from(tb[0]);
+    let after_prio = after_tid[2..].trim_start_matches(' ');
+    let colon = find_header_colon(after_prio, 160)?;
+    if colon == 0 {
+        return None;
+    }
+    let body_rel = match after_prio.as_bytes().get(colon + 1) {
+        Some(&b' ') => colon + 2,
+        None | Some(b'\r' | b'\n') => colon + 1,
+        _ => return None,
+    };
+    let tag = after_prio[..colon].trim_end_matches(' ');
+    let prefix_len = line.len() - after_prio.len() + body_rel;
+    Some((
+        &line[..prefix_len],
+        format!("{pid}:{tid}:{priority}:{tag}"),
+        &line[prefix_len..],
+    ))
+}
+
+/// Parse an Android logcat prefix in `brief`, `time`, or `threadtime` format (#401).
+/// Returns `(full_prefix, stream_key_without_timestamp, body)`.
+fn split_logcat_prefix(line: &str) -> Option<(&str, String, &str)> {
+    let rest = strip_logcat_timestamp(line).unwrap_or(line);
+    let offset = line.len() - rest.len();
+    if let Some(parsed) = split_brief_prefix(line, rest, offset) {
+        return Some(parsed);
+    }
+    if offset == 0 {
+        return None;
+    }
+    split_threadtime_prefix(line, rest)
+}
+
+struct StrictChunk {
+    stored: String,
+    used: usize,
+    hit_error: bool,
+    closed: bool,
+}
+
+fn json_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let end = match bytes[start] {
+        b't' if bytes[start..].starts_with(b"true") => start + 4,
+        b'f' if bytes[start..].starts_with(b"false") => start + 5,
+        b'n' if bytes[start..].starts_with(b"null") => start + 4,
+        _ => return None,
+    };
+    match bytes.get(end) {
+        None | Some(b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']') => Some(end),
+        _ => None,
+    }
+}
+
+enum StrictStep {
+    Advance(usize),
+    Closed(usize),
+    Error(usize),
+}
+
+#[derive(Clone, Copy)]
+struct StrictOpts {
+    root_secret: bool,
+    lighthouse: bool,
+    redact_secret_keys: bool,
+}
+
+fn object_key_terminated(bytes: &[u8], end: usize, inherited: bool) -> bool {
+    let next = bytes[end..]
+        .iter()
+        .copied()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+    matches!(next, None | Some(b':')) || (inherited && next == Some(b'='))
+}
+
+fn step_strict_string(
+    json: &str,
+    index: usize,
+    (inherited, opts): (bool, StrictOpts),
+    frames: &mut [Frame],
+    expect: &mut Expect,
+    stored: &mut String,
+) -> StrictStep {
+    let bytes = json.as_bytes();
+    let is_key = matches!(*expect, Expect::Key | Expect::KeyOrClose);
+    let Some(end) = json_string_end(bytes, index) else {
+        if inherited {
+            stored.push_str(&format!("\"{REDACTED}\""));
+            return StrictStep::Error(json.len());
+        }
+        return StrictStep::Error(index);
+    };
+    let token = &json[index..end];
+    if is_key {
+        if !object_key_terminated(bytes, end, inherited) {
+            return StrictStep::Error(index);
+        }
+        let root = frames.len() == 1;
+        if let Some(Frame::Object { key, audit_map, .. }) = frames.last_mut() {
+            *key = serde_json::from_str::<String>(token).map_or(Key::Secret, |name| {
+                key_kind(&name, *audit_map, opts.lighthouse && root)
+            });
+        }
+        stored.push_str(&redact_json_string(
+            token,
+            opts.redact_secret_keys && inherited,
+        ));
+        *expect = Expect::Colon;
+    } else {
+        if !array_scalar_terminated(bytes, end, frames) {
+            return StrictStep::Error(index);
+        }
+        mark_value_started(frames);
+        stored.push_str(&redact_json_string(token, inherited));
+        *expect = Expect::CommaOrClose;
+    }
+    StrictStep::Advance(end)
+}
+
+fn array_scalar_terminated(bytes: &[u8], end: usize, frames: &[Frame]) -> bool {
+    if !matches!(frames.last(), Some(Frame::Array { .. })) {
+        return true;
+    }
+    let next = bytes[end..]
+        .iter()
+        .copied()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+    matches!(next, None | Some(b',' | b']'))
+}
+
+fn step_strict_scalar(
+    json: &str,
+    index: usize,
+    inherited: bool,
+    frames: &mut [Frame],
+    expect: &mut Expect,
+    stored: &mut String,
+) -> StrictStep {
+    let bytes = json.as_bytes();
+    match bytes[index] {
+        b'-' | b'0'..=b'9' => {
+            let Some(end) = json_number_end(bytes, index) else {
+                return StrictStep::Error(index);
+            };
+            if !array_scalar_terminated(bytes, end, frames) {
+                return StrictStep::Error(index);
+            }
+            mark_value_started(frames);
+            if inherited {
+                stored.push_str(&format!("\"{REDACTED}\""));
+            } else {
+                stored.push_str(&json[index..end]);
+            }
+            *expect = Expect::CommaOrClose;
+            StrictStep::Advance(end)
+        }
+        b't' | b'f' | b'n' => {
+            let Some(end) = json_literal_end(bytes, index) else {
+                return StrictStep::Error(index);
+            };
+            if !array_scalar_terminated(bytes, end, frames) {
+                return StrictStep::Error(index);
+            }
+            mark_value_started(frames);
+            stored.push_str(&json[index..end]);
+            *expect = Expect::CommaOrClose;
+            StrictStep::Advance(end)
+        }
+        _ => StrictStep::Error(index),
+    }
+}
+
+fn step_missing_comma(
+    json: &str,
+    index: usize,
+    opts: StrictOpts,
+    frames: &mut Vec<Frame>,
+    expect: &mut Expect,
+    stored: &mut String,
+) -> Option<StrictStep> {
+    let inherited = opts.root_secret || inherited_secret(frames, false);
+    if !inherited {
+        return None;
+    }
+    let byte = json.as_bytes()[index];
+    match frames.last() {
+        Some(Frame::Object { .. }) if byte == b'"' => {
+            let end = json_string_end(json.as_bytes(), index)?;
+            colon_follows(json, end, frames, false, inherited).then(|| {
+                *expect = Expect::Key;
+                step_strict_string(json, index, (inherited, opts), frames, expect, stored)
+            })
+        }
+        Some(Frame::Array { .. })
+            if matches!(
+                byte,
+                b'"' | b'{' | b'[' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n'
+            ) =>
+        {
+            *expect = Expect::Value;
+            Some(step_strict_token(json, index, opts, frames, expect, stored))
+        }
+        _ => None,
+    }
+}
+
+fn single_quoted_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'\'' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn relaxed_object_key_end(bytes: &[u8], index: usize) -> Option<usize> {
+    let key_end = if bytes[index] == b'\'' {
+        single_quoted_end(bytes, index)?
+    } else {
+        let len = bytes[index..]
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.' | b'-'))
+            .count();
+        if len == 0 {
+            return None;
+        }
+        index + len
+    };
+    let ws = bytes[key_end..]
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .count();
+    let sep = key_end + ws;
+    matches!(bytes.get(sep), Some(b':' | b'=')).then_some(sep + 1)
+}
+
+fn step_relaxed_single_quote(
+    bytes: &[u8],
+    index: usize,
+    frames: &mut [Frame],
+    expect: &mut Expect,
+    stored: &mut String,
+) -> StrictStep {
+    match single_quoted_end(bytes, index) {
+        Some(end) => {
+            if !array_scalar_terminated(bytes, end, frames) {
+                return StrictStep::Error(index);
+            }
+            mark_value_started(frames);
+            stored.push_str(&format!("'{REDACTED}'"));
+            *expect = Expect::CommaOrClose;
+            StrictStep::Advance(end)
+        }
+        None => {
+            mark_value_started(frames);
+            stored.push_str(&format!("'{REDACTED}'"));
+            StrictStep::Error(bytes.len())
+        }
+    }
+}
+
+fn relaxed_bare_value_end(
+    bytes: &[u8],
+    index: usize,
+    expect: Expect,
+    in_array: bool,
+) -> Option<usize> {
+    if matches!(bytes[index], b',' | b'}' | b']') {
+        return None;
+    }
+    let len = bytes[index..]
+        .iter()
+        .take_while(|b| !matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'))
+        .count();
+    if len == 0 {
+        return None;
+    }
+    let end = index + len;
+    if !in_array && expect == Expect::Value {
+        return Some(end);
+    }
+    if !in_array
+        || !matches!(
+            expect,
+            Expect::Value | Expect::ValueOrClose | Expect::CommaOrClose
+        )
+    {
+        return None;
+    }
+    let next = bytes[end..]
+        .iter()
+        .copied()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+    matches!(next, None | Some(b',' | b']')).then_some(end)
+}
+
+fn step_relaxed_secret_token(
+    json: &str,
+    index: usize,
+    frames: &mut [Frame],
+    expect: &mut Expect,
+    stored: &mut String,
+) -> Option<StrictStep> {
+    let bytes = json.as_bytes();
+    if *expect == Expect::Colon && bytes[index] == b'=' {
+        stored.push('=');
+        *expect = Expect::Value;
+        return Some(StrictStep::Advance(index + 1));
+    }
+    let in_array = matches!(frames.last(), Some(Frame::Array { .. }));
+    if !in_array
+        && matches!(
+            *expect,
+            Expect::Key | Expect::KeyOrClose | Expect::CommaOrClose
+        )
+    {
+        if let Some(sep_end) = relaxed_object_key_end(bytes, index) {
+            stored.push_str(&json[index..sep_end]);
+            *expect = Expect::Value;
+            return Some(StrictStep::Advance(sep_end));
+        }
+    }
+    let accepts_value = matches!(*expect, Expect::Value | Expect::ValueOrClose)
+        || (in_array && *expect == Expect::CommaOrClose);
+    if accepts_value && bytes[index] == b'\'' {
+        return Some(step_relaxed_single_quote(
+            bytes, index, frames, expect, stored,
+        ));
+    }
+    if let Some(end) = relaxed_bare_value_end(bytes, index, *expect, in_array) {
+        mark_value_started(frames);
+        stored.push_str(REDACTED);
+        *expect = Expect::CommaOrClose;
+        return Some(StrictStep::Advance(end));
+    }
+    None
+}
+
+fn step_strict_token(
+    json: &str,
+    index: usize,
+    opts: StrictOpts,
+    frames: &mut Vec<Frame>,
+    expect: &mut Expect,
+    stored: &mut String,
+) -> StrictStep {
+    let inherited = opts.root_secret || inherited_secret(frames, false);
+    let byte = json.as_bytes()[index];
+    let wants_value = matches!(*expect, Expect::Value | Expect::ValueOrClose);
+    let can_close = frames.last().map(Frame::closer) == Some(byte)
+        && matches!(
+            *expect,
+            Expect::CommaOrClose
+                | Expect::ValueOrClose
+                | Expect::KeyOrClose
+                | Expect::Key
+                | Expect::Value
+        );
+    let step = match byte {
+        b'{' if wants_value => {
+            track_structure(b'{', inherited, frames);
+            stored.push('{');
+            *expect = Expect::KeyOrClose;
+            StrictStep::Advance(index + 1)
+        }
+        b'[' if wants_value => {
+            track_structure(b'[', inherited, frames);
+            stored.push('[');
+            *expect = Expect::ValueOrClose;
+            StrictStep::Advance(index + 1)
+        }
+        b'}' | b']' if can_close => {
+            track_structure(byte, inherited, frames);
+            stored.push(char::from(byte));
+            *expect = Expect::CommaOrClose;
+            if frames.is_empty() {
+                StrictStep::Closed(index + 1)
+            } else {
+                StrictStep::Advance(index + 1)
+            }
+        }
+        b',' if *expect == Expect::CommaOrClose => {
+            track_structure(b',', inherited, frames);
+            stored.push(',');
+            *expect = match frames.last() {
+                Some(Frame::Object { .. }) => Expect::Key,
+                _ => Expect::Value,
+            };
+            StrictStep::Advance(index + 1)
+        }
+        b':' if *expect == Expect::Colon => {
+            track_structure(b':', inherited, frames);
+            stored.push(':');
+            *expect = Expect::Value;
+            StrictStep::Advance(index + 1)
+        }
+        b'"' if wants_value || matches!(*expect, Expect::Key | Expect::KeyOrClose) => {
+            step_strict_string(json, index, (inherited, opts), frames, expect, stored)
+        }
+        _ if wants_value => step_strict_scalar(json, index, inherited, frames, expect, stored),
+        _ if *expect == Expect::CommaOrClose => {
+            step_missing_comma(json, index, opts, frames, expect, stored)
+                .unwrap_or(StrictStep::Error(index))
+        }
+        _ => StrictStep::Error(index),
+    };
+    match step {
+        StrictStep::Error(at) if inherited && at == index => {
+            step_relaxed_secret_token(json, index, frames, expect, stored)
+                .unwrap_or(StrictStep::Error(at))
+        }
+        other => other,
+    }
+}
+
+/// Advance strict JSON token redaction across one line fragment while keeping
+/// `frames` and `expect` in sync across pretty-printed lines (#401).
+fn rewrite_strict_json_chunk(
+    json: &str,
+    frames: &mut Vec<Frame>,
+    expect: &mut Expect,
+    opts: StrictOpts,
+) -> StrictChunk {
+    let bytes = json.as_bytes();
+    let mut stored = String::with_capacity(json.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let ws = bytes[index..]
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            .count();
+        if ws > 0 {
+            stored.push_str(&json[index..index + ws]);
+            index += ws;
+            if index >= bytes.len() {
+                break;
+            }
+        }
+        match step_strict_token(json, index, opts, frames, expect, &mut stored) {
+            StrictStep::Advance(next) => index = next,
+            StrictStep::Closed(next) => {
+                return StrictChunk {
+                    stored,
+                    used: next,
+                    hit_error: false,
+                    closed: true,
+                };
+            }
+            StrictStep::Error(at) => {
+                return StrictChunk {
+                    stored,
+                    used: at,
+                    hit_error: true,
+                    closed: false,
+                };
+            }
+        }
+    }
+    StrictChunk {
+        stored,
+        used: index,
+        hit_error: false,
+        closed: false,
+    }
+}
+
+fn expand_masked(masked: &str, values: &[String]) -> String {
+    let redacted = redact_secrets(masked);
+    if values.is_empty() && !redacted.contains(VALUE_START) {
+        return redacted;
+    }
+    static MARKER: OnceLock<Regex> = OnceLock::new();
+    let marker = MARKER.get_or_init(|| Regex::new(r"\x{FDD0}(?:([0-9]+)\x{FDD1}|x)").unwrap());
+    marker
+        .replace_all(&redacted, |captures: &regex::Captures<'_>| {
+            match captures.get(1) {
+                Some(index) => index
+                    .as_str()
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| values.get(index))
+                    .map_or_else(|| captures[0].to_owned(), Clone::clone),
+                None => VALUE_START.to_string(),
+            }
+        })
+        .into_owned()
+}
+
+fn redact_fresh_line(
+    text: &str,
+    leading_secret: bool,
+    lighthouse: bool,
+    state: &mut MultilineJsonState,
+) -> String {
+    let (masked, values, carried) = mask_json_values_carrying(text, leading_secret, lighthouse);
+    if let Some(next_state) = carried {
+        *state = next_state;
+    }
+    expand_masked(&masked, &values)
+}
+
+fn redact_secret_tail(
+    body: &str,
+    chunk_used: usize,
+    content_len: usize,
+    lighthouse: bool,
+    state: &mut MultilineJsonState,
+) -> String {
+    let tail_content = &body[chunk_used..content_len];
+    let eol = &body[content_len..];
+    if tail_content.trim().is_empty() {
+        if let Some(expect) = state.expect.as_mut() {
+            *expect = Expect::CommaOrClose;
+        }
+        return format!("{tail_content}{eol}");
+    }
+    let closers = tail_content
+        .bytes()
+        .filter(|b| matches!(b, b'}' | b']'))
+        .count();
+    let keep = state.frames.len().min(closers + 1);
+    let openers: String = state.frames[state.frames.len() - keep..]
+        .iter()
+        .map(|frame| match frame {
+            Frame::Object { .. } => '{',
+            Frame::Array { .. } => '[',
+        })
+        .collect();
+    let wrapped = format!("{openers}{tail_content}");
+    let rewrite = rewrite_json(&wrapped, true, (lighthouse, true));
+    let mut stored = redact_secrets(&rewrite.stored);
+    if let Some(stripped) = stored.strip_prefix(&openers) {
+        stored = stripped.to_owned();
+    }
+    if rewrite.uncertain {
+        stored.push_str(REDACTED);
+        if let Some(expect) = state.expect.as_mut() {
+            *expect = Expect::CommaOrClose;
+        }
+        return format!("{stored}{eol}");
+    }
+    let consumed = rewrite.used.saturating_sub(openers.len());
+    let new_len = state.frames.len() - keep;
+    state.frames.truncate(new_len);
+    if state.frames.is_empty() {
+        state.clear();
+        let rest_out = redact_fresh_line(&body[chunk_used + consumed..], false, lighthouse, state);
+        return format!("{stored}{rest_out}");
+    }
+    if let Some(expect) = state.expect.as_mut() {
+        *expect = Expect::CommaOrClose;
+    }
+    format!(
+        "{stored}{}",
+        redact_fragment(&body[chunk_used + consumed..], lighthouse)
+    )
+}
+
+fn continue_json_frames(
+    prefix: &str,
+    body: &str,
+    lighthouse: bool,
+    state: &mut MultilineJsonState,
+) -> Option<String> {
+    let content = body.trim_end_matches(['\r', '\n']);
+    let eol = &body[content.len()..];
+    let expect = state.expect.as_mut().expect("active frames carry expect");
+    let prefix_secret = !prefix.is_empty() && assigns_secret(prefix, &QuoteTracker::default());
+    let opts = StrictOpts {
+        root_secret: prefix_secret,
+        lighthouse,
+        redact_secret_keys: prefix_secret,
+    };
+    let chunk = rewrite_strict_json_chunk(content, &mut state.frames, expect, opts);
+    if chunk.hit_error && content[..chunk.used].trim().is_empty() {
+        state.clear();
+        return None;
+    }
+    let tail = &body[chunk.used..];
+    if chunk.closed {
+        state.clear();
+        let tail_out = redact_fresh_line(tail, prefix_secret, lighthouse, state);
+        let out = format!("{prefix}{}{tail_out}", chunk.stored);
+        return Some(if prefix_secret {
+            redact_secrets(&out)
+        } else {
+            out
+        });
+    }
+    if chunk.hit_error {
+        if prefix_secret || inherited_secret(&state.frames, false) {
+            let tail_out = redact_secret_tail(body, chunk.used, content.len(), lighthouse, state);
+            let out = format!("{prefix}{}{tail_out}", chunk.stored);
+            return Some(if prefix_secret {
+                redact_secrets(&out)
+            } else {
+                out
+            });
+        }
+        state.clear();
+        return Some(format!(
+            "{prefix}{}{}",
+            chunk.stored,
+            redact_fragment(tail, lighthouse)
+        ));
+    }
+    Some(format!("{prefix}{}{eol}", chunk.stored))
+}
+
+fn redact_synthetic_secret_value(
+    rest: &str,
+    sep: char,
+    lighthouse: bool,
+    state: &mut MultilineJsonState,
+) -> String {
+    let synthetic_prefix = format!("password{sep}");
+    let synthetic = format!("{synthetic_prefix}{rest}");
+    let redacted = redact_fresh_line(&synthetic, false, lighthouse, state);
+    redacted
+        .strip_prefix(&synthetic_prefix)
+        .unwrap_or(&redacted)
+        .to_owned()
+}
+
+fn is_pending_scalar_value(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    match bytes.first().copied() {
+        Some(b'"') => !json_string_end(bytes, 0)
+            .is_some_and(|end| trimmed[end..].trim_start().starts_with(':')),
+        Some(b'\'') => !single_quoted_end(bytes, 0)
+            .is_some_and(|end| trimmed[end..].trim_start().starts_with(':')),
+        Some(b'0'..=b'9') => true,
+        Some(b'-') => bytes.get(1).is_some_and(u8::is_ascii_digit),
+        Some(b'}' | b']' | b',') | None => false,
+        Some(_) => !trimmed.contains(char::is_whitespace),
+    }
+}
+
+fn redact_pending_before_colon(
+    prefix: &str,
+    body: &str,
+    lighthouse: bool,
+    state: &mut MultilineJsonState,
+) -> Option<String> {
+    let content = body.trim_end_matches(['\r', '\n']);
+    let eol = &body[content.len()..];
+    let trimmed = content.trim_start();
+    let sep_offset = content.len() - trimmed.len();
+    let sep_byte = trimmed.as_bytes().first().copied()?;
+    if !matches!(sep_byte, b':' | b'=') {
+        state.clear();
+        return None;
+    }
+    let sep = char::from(sep_byte);
+    let after_sep = &content[sep_offset + 1..];
+    if after_sep.trim().is_empty() {
+        state.pending_secret = PendingSecret::BeforeValue;
+        return Some(format!("{prefix}{content}{eol}"));
+    }
+    state.pending_secret = PendingSecret::None;
+    let lead = &content[..sep_offset + 1];
+    let rest = &body[sep_offset + 1..];
+    if after_sep.trim_start().starts_with(['{', '[']) {
+        let out = redact_fresh_line(rest, true, lighthouse, state);
+        return Some(format!("{prefix}{lead}{out}"));
+    }
+    let tail = redact_synthetic_secret_value(rest, sep, lighthouse, state);
+    Some(format!("{prefix}{lead}{tail}"))
+}
+
+fn redact_active_multiline(
+    line: &str,
+    prefix: &str,
+    body: &str,
+    lighthouse: bool,
+    state: &mut MultilineJsonState,
+) -> Option<String> {
+    let content = body.trim_end_matches(['\r', '\n']);
+    if content.trim().is_empty() {
+        return Some(line.to_owned());
+    }
+    if !state.frames.is_empty() {
+        return continue_json_frames(prefix, body, lighthouse, state);
+    }
+    let trimmed = content.trim_start();
+    match state.pending_secret {
+        PendingSecret::BeforeColon => redact_pending_before_colon(prefix, body, lighthouse, state),
+        PendingSecret::BeforeValue if trimmed.starts_with(['{', '[']) => {
+            state.pending_secret = PendingSecret::None;
+            let out = redact_fresh_line(body, true, lighthouse, state);
+            Some(format!("{prefix}{out}"))
+        }
+        PendingSecret::BeforeValue if is_pending_scalar_value(trimmed) => {
+            state.pending_secret = PendingSecret::None;
+            let out = redact_synthetic_secret_value(body, ':', lighthouse, state);
+            Some(format!("{prefix}{out}"))
+        }
+        _ => {
+            state.clear();
+            None
+        }
+    }
 }
 
 /// Redact one line or one decoded value. Each JSON object or array in it, as in
@@ -50,22 +1040,7 @@ pub(super) fn redact_text_artifact(text: &str, origin: ArtifactOrigin) -> String
 /// covers the JSON in it too.
 fn redact_fragment(text: &str, lighthouse: bool) -> String {
     let (masked, values) = mask_json_values(text, lighthouse);
-    static MARKER: OnceLock<Regex> = OnceLock::new();
-    let marker = MARKER.get_or_init(|| Regex::new(r"\x{FDD0}(?:([0-9]+)\x{FDD1}|x)").unwrap());
-    marker
-        .replace_all(
-            &redact_secrets(&masked),
-            |captures: &regex::Captures<'_>| match captures.get(1) {
-                Some(index) => index
-                    .as_str()
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|index| values.get(index))
-                    .map_or_else(|| captures[0].to_owned(), Clone::clone),
-                None => VALUE_START.to_string(),
-            },
-        )
-        .into_owned()
+    expand_masked(&masked, &values)
 }
 
 /// Tracks the last two unescaped `"` and escaped `\"` positions on the current line of `masked`
@@ -124,16 +1099,76 @@ impl QuoteTracker {
 /// A value after a secret name, as in `password=[1,2]`, is secret as a whole. The search goes
 /// on after each value, so each byte is read at most twice.
 fn mask_json_values(text: &str, lighthouse: bool) -> (String, Vec<String>) {
+    let (masked, values, _) = mask_json_values_carrying(text, false, lighthouse);
+    (masked, values)
+}
+
+fn standalone_secret_key(line: &str) -> bool {
+    let trimmed = line.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'"' || json_string_end(bytes, 0) != Some(bytes.len()) {
+        return false;
+    }
+    serde_json::from_str::<String>(trimmed).map_or(true, |name| secret_key(&name))
+}
+
+fn mask_unclosed_json(
+    slice: &str,
+    (secret, lighthouse): (bool, bool),
+    masked: &mut String,
+    values: &mut Vec<String>,
+    quotes: &mut QuoteTracker,
+) -> (usize, Option<MultilineJsonState>) {
+    let mut frames = Vec::new();
+    let mut expect = Expect::Value;
+    let opts = StrictOpts {
+        root_secret: secret,
+        lighthouse,
+        redact_secret_keys: true,
+    };
+    let chunk = rewrite_strict_json_chunk(slice, &mut frames, &mut expect, opts);
+    if !chunk.hit_error && !chunk.closed && !frames.is_empty() {
+        values.push(chunk.stored);
+        masked.push_str(&format!("{VALUE_START}{}{VALUE_END}", values.len() - 1));
+        let carried = MultilineJsonState {
+            frames,
+            expect: Some(expect),
+            pending_secret: PendingSecret::None,
+        };
+        return (slice.len(), Some(carried));
+    }
+    let used = push_broken_json(slice, (secret, lighthouse), masked, values, quotes);
+    let unclosed = chunk.used == slice.len()
+        || (used == slice.len() && !slice.trim_end().ends_with(['}', ']']));
+    let carried = (!chunk.closed && unclosed && inherited_secret(&frames, false)).then_some(
+        MultilineJsonState {
+            frames,
+            expect: Some(Expect::CommaOrClose),
+            pending_secret: PendingSecret::None,
+        },
+    );
+    (used, carried)
+}
+
+fn mask_json_values_carrying(
+    text: &str,
+    leading_secret: bool,
+    lighthouse: bool,
+) -> (String, Vec<String>, Option<MultilineJsonState>) {
     let mut masked = String::with_capacity(text.len());
     let mut values = Vec::new();
     let mut quotes = QuoteTracker::default();
     let end = text.trim_end_matches(['\r', '\n']).len();
     let mut last = 0;
+    let mut carried: Option<MultilineJsonState> = None;
+    let mut first_container = true;
     while let Some(offset) = text[last..end].find(['{', '[']) {
         let start = last + offset;
         let prefix = &text[last..start];
         push_plain(&mut masked, prefix, &mut quotes);
-        let secret = assigns_secret(&masked, &quotes);
+        let secret = (first_container && leading_secret && prefix.trim().is_empty())
+            || assigns_secret(&masked, &quotes);
+        first_container = false;
         last = match json_value_end(&text.as_bytes()[start..]) {
             Some(length) => {
                 let json = &text[start..start + length];
@@ -142,18 +1177,30 @@ fn mask_json_values(text: &str, lighthouse: bool) -> (String, Vec<String>) {
                 start + length
             }
             None => {
-                push_broken_json(
+                let (used, next) = mask_unclosed_json(
                     &text[start..end],
                     (secret, lighthouse),
                     &mut masked,
                     &mut values,
                     &mut quotes,
-                ) + start
+                );
+                if next.is_some() {
+                    carried = next;
+                }
+                start + used
             }
         };
     }
-    push_plain(&mut masked, &text[last..], &mut quotes);
-    (masked, values)
+    push_plain(&mut masked, &text[last..end], &mut quotes);
+    if carried.is_none() && assigns_secret(&masked, &quotes) {
+        carried = Some(MultilineJsonState {
+            frames: Vec::new(),
+            expect: None,
+            pending_secret: PendingSecret::BeforeValue,
+        });
+    }
+    push_plain(&mut masked, &text[end..], &mut quotes);
+    (masked, values, carried)
 }
 
 /// Push JSON that breaks off, rewritten leniently up to where its outer container closes.
@@ -1628,6 +2675,422 @@ mod tests {
         let stray_comma = "D/app: {\"\\u0070assword\"]: , \"SAMPLE\"}";
         assert!(
             !redact_text_artifact(stray_comma, ArtifactOrigin::AndroidLogcat).contains("SAMPLE")
+        );
+    }
+
+    #[test]
+    fn redacts_pretty_printed_json_objects_and_arrays_across_log_lines() {
+        // Issue #401 literal excerpt.
+        let snippet = "  \"password\": {\n    \"v\": \"pw2\"\n  }\n";
+        assert_eq!(
+            redact_text_artifact(snippet, ArtifactOrigin::AndroidLogcat),
+            "  \"password\": {\n    \"v\": \"[REDACTED]\"\n  }\n"
+        );
+
+        // Nested objects, arrays, numbers, flags and non-secret siblings.
+        let nested = concat!(
+            "{\n",
+            "  \"password\": {\n",
+            "    \"v\": \"pw2\",\n",
+            "    \"code\": 994411,\n",
+            "    \"enabled\": true,\n",
+            "    \"extra\": null,\n",
+            "    \"items\": [\n",
+            "      \"arr_secret_1\",\n",
+            "      12345,\n",
+            "      false,\n",
+            "      { \"deep\": \"arr_secret_2\" }\n",
+            "    ]\n",
+            "  },\n",
+            "  \"public\": \"keep_me\"\n",
+            "}\n",
+        );
+        let stored = redact_text_artifact(nested, ArtifactOrigin::DevtoolsConsole);
+        for secret in ["pw2", "994411", "arr_secret_1", "12345", "arr_secret_2"] {
+            assert!(!stored.contains(secret), "{secret} leaked in {stored}");
+        }
+        assert!(stored.contains("\"enabled\": true"), "{stored}");
+        assert!(stored.contains("\"extra\": null"), "{stored}");
+        assert!(stored.contains("false,"), "{stored}");
+        assert!(stored.contains("\"public\": \"keep_me\""), "{stored}");
+
+        // Pretty-printed array directly under a secret key and newline before `{` / `[`.
+        let split_colon = concat!(
+            "I/app: payload:\n",
+            "  \"password\":\n",
+            "  [\n",
+            "    \"pw_a\",\n",
+            "    \"pw_b\"\n",
+            "  ]\n",
+            "  \"user\": \"alice\"\n",
+        );
+        let stored = redact_text_artifact(split_colon, ArtifactOrigin::AndroidLogcat);
+        assert!(
+            !stored.contains("pw_a") && !stored.contains("pw_b"),
+            "{stored}"
+        );
+        assert!(stored.contains("\"user\": \"alice\""), "{stored}");
+
+        // Escaped secret key opening a multiline container.
+        let escaped = "  \"\\u0070assword\": {\n    \"v\": \"esc_pw\"\n  }\n";
+        assert_eq!(
+            redact_text_artifact(escaped, ArtifactOrigin::AndroidLogcat),
+            "  \"\\u0070assword\": {\n    \"v\": \"[REDACTED]\"\n  }\n"
+        );
+
+        // Closing line that immediately opens a second secret container.
+        let chained = concat!(
+            "D/app: {\"password\": {\n",
+            "D/app:   \"a\": \"secret_one\"\n",
+            "D/app: }, \"token\": {\n",
+            "D/app:   \"b\": \"secret_two\"\n",
+            "D/app: }, \"public\": \"safe_tail\"}\n",
+        );
+        let stored = redact_text_artifact(chained, ArtifactOrigin::AndroidLogcat);
+        assert!(
+            !stored.contains("secret_one") && !stored.contains("secret_two"),
+            "{stored}"
+        );
+        assert!(stored.contains("\"public\": \"safe_tail\""), "{stored}");
+    }
+
+    #[test]
+    fn redacts_logcat_prefixed_multiline_json_across_interleaved_tags_and_aborts_on_prose() {
+        // Threadtime logcat with ticking timestamps and an interleaved unrelated tag.
+        let threadtime = concat!(
+            "04-12 10:00:00.001  1234  5678 D Auth    : {\n",
+            "04-12 10:00:00.001  1234  5678 D Auth    :   \"password\": {\n",
+            "04-12 10:00:00.002  9999  9999 I Activity: Displayed \"com.example/.Main\" ok\n",
+            "04-12 10:00:00.003  1234  5678 D Auth    :     \"v\": \"pw_threadtime\"\n",
+            "04-12 10:00:00.003  1234  5678 D Auth    :   }\n",
+            "04-12 10:00:00.004  1234  5678 D Auth    : }\n",
+        );
+        let stored = redact_text_artifact(threadtime, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("pw_threadtime"), "{stored}");
+        assert!(
+            stored.contains(
+                "04-12 10:00:00.002  9999  9999 I Activity: Displayed \"com.example/.Main\" ok"
+            ),
+            "{stored}"
+        );
+        assert!(
+            stored.contains("04-12 10:00:00.003  1234  5678 D Auth    :     \"v\": \"[REDACTED]\""),
+            "{stored}"
+        );
+
+        // Truncated multiline JSON followed by normal log prose aborts cleanly without erasing prose.
+        let truncated = concat!(
+            "D/app:   \"password\": {\n",
+            "D/app:     \"v\": \"pw_cut\n",
+            "D/app: normal log message stays intact\n",
+        );
+        let stored = redact_text_artifact(truncated, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("pw_cut"), "{stored}");
+        assert!(
+            stored.contains("D/app: normal log message stays intact\n"),
+            "{stored}"
+        );
+
+        // Non-JSON lines stay byte for byte identical.
+        let non_json = "I/app: boot complete\nW/app: opening { section\nD/app: count=42\n";
+        assert_eq!(
+            redact_text_artifact(non_json, ArtifactOrigin::AndroidLogcat),
+            non_json
+        );
+
+        // Two concurrent interleaved logcat streams each retain their own secret context.
+        let dual_streams = concat!(
+            "D/TagA: \"password\": {\n",
+            "D/TagB: \"password\": {\n",
+            "D/TagA:   \"a\": \"A_SECRET\"\n",
+            "D/TagB:   \"b\": \"B_SECRET\"\n",
+            "D/TagA: }\n",
+            "D/TagB: }\n",
+            "D/TagB: \"public\": \"B_SAFE\"\n",
+        );
+        let stored = redact_text_artifact(dual_streams, ArtifactOrigin::AndroidLogcat);
+        assert!(
+            !stored.contains("A_SECRET") && !stored.contains("B_SECRET"),
+            "{stored}"
+        );
+        assert!(
+            stored.contains("D/TagB: \"public\": \"B_SAFE\""),
+            "{stored}"
+        );
+
+        // Missing comma inside a multiline secret object or array keeps the secret scope.
+        let missing_comma = concat!(
+            "\"password\": {\n",
+            "  \"first\": \"FIRST_SECRET\"\n",
+            "  \"second\": \"SECOND_SECRET\"\n",
+            "}\n",
+            "\"public\": \"KEEP_AFTER\"\n",
+        );
+        let stored = redact_text_artifact(missing_comma, ArtifactOrigin::AndroidLogcat);
+        assert!(
+            !stored.contains("FIRST_SECRET") && !stored.contains("SECOND_SECRET"),
+            "{stored}"
+        );
+        assert!(stored.contains("\"public\": \"KEEP_AFTER\""), "{stored}");
+
+        let missing_comma_arr =
+            "\"password\": [\n  \"ARR_ONE\"\n  \"ARR_TWO\"\n]\n\"ok\": \"KEEP\"\n";
+        let stored = redact_text_artifact(missing_comma_arr, ArtifactOrigin::AndroidLogcat);
+        assert!(
+            !stored.contains("ARR_ONE") && !stored.contains("ARR_TWO"),
+            "{stored}"
+        );
+        assert!(stored.contains("\"ok\": \"KEEP\""), "{stored}");
+
+        // Bare CR-delimited logcat records split cleanly and preserve unrelated trailing records.
+        let bare_cr_logcat =
+            "D/App: \"password\": {\rD/App: \"v\": \"CR_SECRET\"\rD/App: }\rI/Other: startup complete";
+        let stored = redact_text_artifact(bare_cr_logcat, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("CR_SECRET"), "{stored}");
+        assert!(stored.ends_with("I/Other: startup complete"), "{stored}");
+    }
+
+    #[test]
+    fn redacts_many_streams_truncated_openers_and_split_key_colons() {
+        // Over 64 concurrent open logcat streams never evict earlier streams' secret context.
+        let mut many_streams = String::new();
+        for i in 0..70 {
+            many_streams.push_str(&format!("D/T{i}: \"password\": {{\n"));
+        }
+        many_streams.push_str("D/T0:   \"v\": \"STREAM0_SECRET\"\nD/T0: }\n");
+        let stored = redact_text_artifact(&many_streams, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("STREAM0_SECRET"), "{stored}");
+
+        // Truncated opening line inside a secret container still carries the scope to the next line.
+        let truncated_open =
+            "D/App: \"password\": {\"v\": \"CUT_FIRST\nD/App: \"next\": \"NEXT_SECRET\"\nD/App: }\n";
+        let stored = redact_text_artifact(truncated_open, ArtifactOrigin::AndroidLogcat);
+        assert!(
+            !stored.contains("CUT_FIRST") && !stored.contains("NEXT_SECRET"),
+            "{stored}"
+        );
+
+        // Key and colon on separate lines inside a multiline JSON object still redact nested values.
+        let split_key_colon = concat!(
+            "D/App: {\n",
+            "D/App:   \"password\"\n",
+            "D/App:   : {\n",
+            "D/App:     \"v\": \"SAMPLE_SECRET\"\n",
+            "D/App:   }\n",
+            "D/App: }\n",
+        );
+        let stored = redact_text_artifact(split_key_colon, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("SAMPLE_SECRET"), "{stored}");
+        assert!(
+            stored.contains("D/App:     \"v\": \"[REDACTED]\""),
+            "{stored}"
+        );
+
+        // Standalone secret key on its own line followed by `: {` on the next line (plain & logcat).
+        let split_standalone = "  \"password\"\n  : {\n    \"v\": \"STANDALONE_SPLIT\"\n  }\n";
+        let stored = redact_text_artifact(split_standalone, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("STANDALONE_SPLIT"), "{stored}");
+        let split_logcat =
+            "D/App:   \"password\"\nD/App:   : {\nD/App:     \"v\": \"LOGCAT_SPLIT\"\nD/App:   }\n";
+        let stored = redact_text_artifact(split_logcat, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("LOGCAT_SPLIT"), "{stored}");
+
+        // Standalone split assignment across three lines with a scalar value.
+        let split_scalar = "D/App: \"password\"\nD/App: :\nD/App: \"SCALAR_SPLIT\"\n";
+        let stored = redact_text_artifact(split_scalar, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("SCALAR_SPLIT"), "{stored}");
+        assert!(stored.contains("D/App: \"[REDACTED]\""), "{stored}");
+        let split_colon_scalar = "D/App: \"password\"\nD/App: : \"COLON_SCALAR\"\n";
+        let stored = redact_text_artifact(split_colon_scalar, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("COLON_SCALAR"), "{stored}");
+
+        // Relaxed/unquoted member inside a known secret container still redacts its value.
+        let unquoted_member =
+            "D/App: \"password\": {\nD/App:   v: \"RELAXED_SECRET\"\nD/App:   'w': 'SINGLE_SECRET'\nD/App: }\nD/App: \"public\": \"SAFE_AFTER\"\n";
+        let stored = redact_text_artifact(unquoted_member, ArtifactOrigin::AndroidLogcat);
+        assert!(
+            !stored.contains("RELAXED_SECRET") && !stored.contains("SINGLE_SECRET"),
+            "{stored}"
+        );
+        assert!(
+            stored.contains("D/App: \"public\": \"SAFE_AFTER\""),
+            "{stored}"
+        );
+    }
+
+    #[test]
+    fn redacts_epoch_logcat_equals_members_and_bare_secret_arrays() {
+        // Epoch-format logcat headers preserve multiline JSON secret context across ticking timestamps.
+        let epoch_logcat = concat!(
+            "1797048000.001  1234  5678 D App     : {\n",
+            "1797048000.002  1234  5678 D App     : \"password\": {\n",
+            "1797048000.003  1234  5678 D App     : \"v\": \"EPOCH_SECRET\"\n",
+            "1797048000.004  1234  5678 D App     : }\n",
+            "1797048000.005  1234  5678 D App     : }\n",
+        );
+        let stored = redact_text_artifact(epoch_logcat, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("EPOCH_SECRET"), "{stored}");
+        assert!(
+            stored.contains("1797048000.003  1234  5678 D App     : \"v\": \"[REDACTED]\""),
+            "{stored}"
+        );
+
+        // Quoted key followed by `=` inside an unclosed secret object preserves state for later lines.
+        let equals_member = concat!(
+            "D/App: \"password\": {\"v\"= \"EQUALS_FIRST\",\n",
+            "D/App: \"more\": \"EQUALS_SECOND\"\n",
+            "D/App: }\n",
+        );
+        let stored = redact_text_artifact(equals_member, ArtifactOrigin::AndroidLogcat);
+        assert!(
+            !stored.contains("EQUALS_FIRST") && !stored.contains("EQUALS_SECOND"),
+            "{stored}"
+        );
+
+        // Bare first item inside a multiline secret array masks both items and keeps unrelated lines.
+        let bare_array = concat!(
+            "D/App: \"password\": [\n",
+            "D/App:   BARE_ARRAY_FIRST,\n",
+            "D/App:   \"BARE_ARRAY_SECOND\"\n",
+            "D/App: ]\n",
+            "I/Other: startup complete\n",
+        );
+        let stored = redact_text_artifact(bare_array, ArtifactOrigin::AndroidLogcat);
+        assert!(
+            !stored.contains("BARE_ARRAY_FIRST") && !stored.contains("BARE_ARRAY_SECOND"),
+            "{stored}"
+        );
+        assert!(stored.contains("I/Other: startup complete\n"), "{stored}");
+
+        // Same-stream prose (including numeric-leading prose) after a trailing comma stays intact.
+        let truncated_array_prose = concat!(
+            "D/App: \"password\": [\n",
+            "D/App: FIRST_TRUNCATED,\n",
+            "D/App: normal log message\n",
+        );
+        let stored = redact_text_artifact(truncated_array_prose, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("FIRST_TRUNCATED"), "{stored}");
+        assert!(stored.contains("D/App: normal log message\n"), "{stored}");
+
+        let truncated_array_numeric = concat!(
+            "D/App: \"password\": [\n",
+            "D/App: FIRST_TRUNCATED,\n",
+            "D/App: 404 startup failed\n",
+        );
+        let stored = redact_text_artifact(truncated_array_numeric, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("FIRST_TRUNCATED"), "{stored}");
+        assert!(stored.contains("D/App: 404 startup failed\n"), "{stored}");
+
+        let truncated_array_quoted = concat!(
+            "D/App: \"password\": [\n",
+            "D/App: FIRST_TRUNCATED,\n",
+            "D/App: \"cache\" startup failed\n",
+        );
+        let stored = redact_text_artifact(truncated_array_quoted, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("FIRST_TRUNCATED"), "{stored}");
+        assert!(
+            stored.contains("D/App: \"cache\" startup failed\n"),
+            "{stored}"
+        );
+
+        // Valid JSON CR whitespace before an array comma preserves secret array redaction.
+        let cr_before_comma =
+            "D/App: \"password\": [\nD/App: \"CR_FIRST\"\r,\nD/App: \"CR_SECOND\"\nD/App: ]\n";
+        let stored = redact_text_artifact(cr_before_comma, ArtifactOrigin::AndroidLogcat);
+        assert!(
+            !stored.contains("CR_FIRST") && !stored.contains("CR_SECOND"),
+            "{stored}"
+        );
+
+        // Truncated opening secret object redacts keys as well as values, matching base behavior.
+        let truncated_key =
+            "D/App: \"password\": {\"TRUNCATED_SECRET_KEY\": \"TRUNCATED_VALUE\",\n";
+        let stored = redact_text_artifact(truncated_key, ArtifactOrigin::AndroidLogcat);
+        assert!(
+            !stored.contains("TRUNCATED_SECRET_KEY") && !stored.contains("TRUNCATED_VALUE"),
+            "{stored}"
+        );
+
+        // Quoted-leading prose after an unclosed secret object opener stays intact.
+        let object_quoted_prose = "D/App: \"password\": {\nD/App: \"cache\" startup failed\n";
+        let stored = redact_text_artifact(object_quoted_prose, ArtifactOrigin::AndroidLogcat);
+        assert!(
+            stored.contains("D/App: \"cache\" startup failed\n"),
+            "{stored}"
+        );
+    }
+
+    #[test]
+    fn redacts_secret_named_logcat_tag_multiline_arrays() {
+        // Secret-named logcat tags (such as D/Cookie:) still redact multiline JSON array values.
+        let cookie_tag = "D/Cookie: [\nD/Cookie: \"COOKIE_VAL_1\"\nD/Cookie: ]\n";
+        let stored = redact_text_artifact(cookie_tag, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("COOKIE_VAL_1"), "{stored}");
+        let cookie_tag_prefixed = "D/Cookie: items [\nD/Cookie: \"COOKIE_VAL_2\"\nD/Cookie: ]\n";
+        let stored = redact_text_artifact(cookie_tag_prefixed, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("COOKIE_VAL_2"), "{stored}");
+        let cookie_unprefixed = "D/Cookie: items [\n  \"COOKIE_VAL_3\"\n]\n";
+        let stored = redact_text_artifact(cookie_unprefixed, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("COOKIE_VAL_3"), "{stored}");
+        let cookie_reopen = "D/Cookie: items [\nD/Cookie: ] items [\n  \"COOKIE_VAL_4\"\n]\n";
+        let stored = redact_text_artifact(cookie_reopen, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("COOKIE_VAL_4"), "{stored}");
+        let cookie_error_reopen =
+            "D/Cookie: items [\nD/Cookie: broken ] items [\n  \"COOKIE_VAL_5\"\n]\n";
+        let stored = redact_text_artifact(cookie_error_reopen, ArtifactOrigin::AndroidLogcat);
+        assert!(!stored.contains("COOKIE_VAL_5"), "{stored}");
+    }
+
+    #[test]
+    fn multiline_json_redaction_stays_linear_on_4_mib_input() {
+        let mut log = String::with_capacity(4 * 1024 * 1024 + 1024);
+        log.push_str("D/app: start\n");
+        let block = concat!(
+            "D/app:   \"password\": {\n",
+            "D/app:     \"v\": \"secret_payload_value_1234567890\",\n",
+            "D/app:     \"arr\": [\"item_secret_1\", \"item_secret_2\"]\n",
+            "D/app:   }\n",
+            "D/app:   \"public\": \"benign_payload_value_1234567890\"\n",
+        );
+        while log.len() < 4 * 1024 * 1024 {
+            log.push_str(block);
+        }
+        let started = std::time::Instant::now();
+        let stored = redact_text_artifact(&log, ArtifactOrigin::AndroidLogcat);
+        let elapsed = started.elapsed();
+        assert!(!stored.contains("secret_payload_value"));
+        assert!(!stored.contains("item_secret_1"));
+        assert!(!stored.contains("item_secret_2"));
+        assert!(stored.contains("benign_payload_value_1234567890"));
+        assert!(
+            elapsed.as_secs() < 30,
+            "4 MiB multiline JSON redaction took {elapsed:?}"
+        );
+
+        // Repeated bare CR + `D/a` without colons stays strictly linear on 4 MiB input.
+        let cr_spam = "\rD/a".repeat(1024 * 1024);
+        let started = std::time::Instant::now();
+        let stored = redact_text_artifact(&cr_spam, ArtifactOrigin::AndroidLogcat);
+        let elapsed = started.elapsed();
+        assert_eq!(stored.len(), cr_spam.len());
+        assert!(
+            elapsed.as_secs() < 30,
+            "4 MiB bare-CR prefix scan took {elapsed:?}"
+        );
+
+        // Deeply nested secret-tagged opener followed by many blank lines stays linear.
+        let deep_cookie = format!(
+            "D/Cookie: items {}\n{}",
+            "[".repeat(40_000),
+            "D/Cookie: \n".repeat(40_000)
+        );
+        let started = std::time::Instant::now();
+        let stored = redact_text_artifact(&deep_cookie, ArtifactOrigin::AndroidLogcat);
+        let elapsed = started.elapsed();
+        assert!(stored.ends_with("D/Cookie: \n"));
+        assert!(
+            elapsed.as_secs() < 10,
+            "deep secret-tag blank-line scan took {elapsed:?}"
         );
     }
 }
