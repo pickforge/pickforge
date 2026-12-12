@@ -362,67 +362,114 @@ fn open_regular_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-fn consume_gradle_quoted(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-    quote: char,
-    out: &mut String,
-) {
-    out.push(quote);
+#[derive(Debug, PartialEq, Eq)]
+enum GradleToken {
+    Ident(String),
+    Str(String),
+    Punct(char),
+}
+
+fn read_gradle_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, quote: char) -> String {
+    let mut value = String::new();
     while let Some(ch) = chars.next() {
-        out.push(ch);
         if ch == '\\' {
             if let Some(escaped) = chars.next() {
-                out.push(escaped);
+                value.push(escaped);
             }
         } else if ch == quote {
             break;
+        } else {
+            value.push(ch);
         }
     }
+    value
 }
 
-fn skip_gradle_block_comment(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    while let Some(c) = chars.next() {
-        if c == '*' && chars.peek() == Some(&'/') {
-            chars.next();
+fn skip_gradle_comment(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    if chars.peek() == Some(&'/') {
+        for c in chars.by_ref() {
+            if c == '\n' {
+                break;
+            }
+        }
+        return true;
+    }
+    if chars.peek() == Some(&'*') {
+        chars.next();
+        while let Some(c) = chars.next() {
+            if c == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                break;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn read_gradle_ident(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, first: char) -> String {
+    let mut ident = String::from(first);
+    while let Some(&next) = chars.peek() {
+        if !(next.is_ascii_alphanumeric() || next == '_') {
             break;
         }
+        ident.push(next);
+        chars.next();
     }
+    ident
 }
 
-fn strip_gradle_comments(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn tokenize_gradle(text: &str) -> Vec<GradleToken> {
+    let mut tokens = Vec::new();
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
-        if matches!(ch, '"' | '\'') {
-            consume_gradle_quoted(&mut chars, ch, &mut out);
-        } else if ch == '/' && chars.peek() == Some(&'/') {
-            for c in chars.by_ref() {
-                if c == '\n' {
-                    out.push('\n');
-                    break;
-                }
-            }
-        } else if ch == '/' && chars.peek() == Some(&'*') {
-            chars.next();
-            skip_gradle_block_comment(&mut chars);
-            out.push(' ');
-        } else {
-            out.push(ch);
+        if ch.is_whitespace() || (ch == '/' && skip_gradle_comment(&mut chars)) {
+            continue;
         }
+        let token = if matches!(ch, '"' | '\'') {
+            GradleToken::Str(read_gradle_string(&mut chars, ch))
+        } else if ch.is_ascii_alphabetic() || ch == '_' {
+            GradleToken::Ident(read_gradle_ident(&mut chars, ch))
+        } else {
+            GradleToken::Punct(ch)
+        };
+        tokens.push(token);
     }
-    out
+    tokens
+}
+
+fn is_android_plugin_id(token: &GradleToken) -> bool {
+    matches!(
+        token,
+        GradleToken::Str(s) if s == "com.android.application" || s == "com.android.library"
+    )
+}
+
+fn is_plugin_declaration_at(tokens: &[GradleToken], i: usize) -> bool {
+    match tokens.get(i) {
+        Some(GradleToken::Ident(name)) if name == "id" => match tokens.get(i + 1) {
+            Some(GradleToken::Punct('(')) => tokens.get(i + 2).is_some_and(is_android_plugin_id),
+            Some(next) => is_android_plugin_id(next),
+            None => false,
+        },
+        Some(GradleToken::Ident(name)) if name == "apply" => {
+            matches!(
+                tokens.get(i + 1..i + 5),
+                Some([GradleToken::Punct('('), GradleToken::Ident(p), GradleToken::Punct('='), arg])
+                    if p == "plugin" && is_android_plugin_id(arg)
+            ) || matches!(
+                tokens.get(i + 1..i + 4),
+                Some([GradleToken::Ident(p), GradleToken::Punct(':'), arg])
+                    if p == "plugin" && is_android_plugin_id(arg)
+            )
+        }
+        _ => false,
+    }
 }
 
 fn has_android_plugin_declaration(text: &str) -> bool {
-    static PLUGIN_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = PLUGIN_RE.get_or_init(|| {
-        regex::Regex::new(concat!(
-            r#"\b(?:id\s*\(\s*|id\s+|apply\s*\(\s*plugin\s*=\s*|apply\s+plugin\s*:\s*)"#,
-            r#"(?:"com\.android\.(?:application|library)"|'com\.android\.(?:application|library)')"#,
-        ))
-        .unwrap()
-    });
-    re.is_match(&strip_gradle_comments(text))
+    let tokens = tokenize_gradle(text);
+    (0..tokens.len()).any(|i| is_plugin_declaration_at(&tokens, i))
 }
 
 fn file_contains_android_plugin(path: &Path) -> bool {

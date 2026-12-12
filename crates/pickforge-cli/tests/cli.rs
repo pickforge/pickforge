@@ -758,7 +758,8 @@ fn monorepo_and_hybrid_projects_require_explicit_pack_while_flutter_android_subd
         serde_json::from_slice(&dart_init.get_output().stdout).unwrap();
     assert_eq!(dart_init_json["plan"]["pack"]["name"], "pickforge-base");
 
-    // 3b. A JVM-only Gradle project with commented-out Android plugins selects base.
+    // 3b. A JVM-only Gradle project with commented-out or string-literal Android
+    // plugin mentions selects base.
     let jvm_gradle = temp.path().join("jvm-gradle");
     std::fs::create_dir_all(&jvm_gradle).unwrap();
     std::fs::write(
@@ -768,7 +769,7 @@ fn monorepo_and_hybrid_projects_require_explicit_pack_while_flutter_android_subd
     .unwrap();
     std::fs::write(
         jvm_gradle.join("build.gradle.kts"),
-        "// Removed com.android.application\n/* id(\"com.android.library\") */\nplugins { java }\n",
+        "// Removed com.android.application\n/* id(\"com.android.library\") */\nplugins { id(\"java\") }\nval example = \"id 'com.android.application'\"\n",
     )
     .unwrap();
     let jvm_init = pickforge(temp.path(), &["claude"])
