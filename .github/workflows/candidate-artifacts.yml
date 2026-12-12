@@ -64,7 +64,7 @@ jobs:
           VERSION="$(node scripts/check-release-versions.mjs)"
           mkdir -p candidate/npm
           (cd packages/cli && npm pack --pack-destination "$GITHUB_WORKSPACE/candidate/npm")
-          TARBALL="pickforge-${VERSION}.tgz"
+          TARBALL="pickforge-brontes-${VERSION}.tgz"
           test -f "candidate/npm/${TARBALL}"
           (cd candidate/npm && sha256sum "${TARBALL}" > "${TARBALL}.sha256")
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -105,18 +105,21 @@ jobs:
           key: release-${{ matrix.rust-target }}
 
       - name: Build Rust binary
-        run: cargo build --release --locked --target "${{ matrix.rust-target }}" -p pickforge-cli
+        run: cargo build --release --locked --target "${{ matrix.rust-target }}" -p pickforge-brontes
 
       - name: Build Linux native viewer
         if: runner.os == 'Linux'
-        run: cargo build --release --locked --target x86_64-unknown-linux-gnu -p pickforge-viewer
+        run: cargo build --release --locked --target x86_64-unknown-linux-gnu -p pickforge-brontes-viewer
 
+      # `brontes-*` is the new asset name. The same bytes also go out as the
+      # legacy `pickforge-*` asset, which older installers and updaters ask for.
       - name: Prepare release assets
         shell: bash
         run: |
           mkdir -p release-assets
-          asset="pickforge-${{ matrix.asset-target }}"
-          cp "target/${{ matrix.rust-target }}/release/pickforge" "release-assets/$asset"
+          asset="brontes-${{ matrix.asset-target }}"
+          legacy="pickforge-${{ matrix.asset-target }}"
+          cp "target/${{ matrix.rust-target }}/release/brontes" "release-assets/$asset"
           strip "release-assets/$asset"
           if [ "$RUNNER_OS" = "macOS" ]; then
             # `strip` invalidates the ad-hoc signature the linker applied, and
@@ -125,24 +128,29 @@ jobs:
             codesign --force --sign - "release-assets/$asset"
             codesign --verify --strict "release-assets/$asset"
           fi
-          if command -v sha256sum >/dev/null 2>&1; then
-            (cd release-assets && sha256sum "$asset" > "$asset.sha256")
-          else
-            (cd release-assets && shasum -a 256 "$asset" > "$asset.sha256")
-          fi
+          cp "release-assets/$asset" "release-assets/$legacy"
+          for name in "$asset" "$legacy"; do
+            if command -v sha256sum >/dev/null 2>&1; then
+              (cd release-assets && sha256sum "$name" > "$name.sha256")
+            else
+              (cd release-assets && shasum -a 256 "$name" > "$name.sha256")
+            fi
+          done
 
       - name: Prepare Linux viewer asset
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          asset=pickforge-viewer-linux-x86_64
-          cp target/x86_64-unknown-linux-gnu/release/pickforge-viewer "release-assets/$asset"
+          asset=brontes-viewer-linux-x86_64
+          legacy=pickforge-viewer-linux-x86_64
+          cp target/x86_64-unknown-linux-gnu/release/brontes-viewer "release-assets/$asset"
           strip "release-assets/$asset"
-          (cd release-assets && sha256sum "$asset" > "$asset.sha256")
+          cp "release-assets/$asset" "release-assets/$legacy"
+          (cd release-assets && sha256sum "$asset" > "$asset.sha256" && sha256sum "$legacy" > "$legacy.sha256")
 
       - name: Check the glibc floor of the Linux assets
         if: runner.os == 'Linux'
-        run: scripts/check-glibc-floor.sh 2.39 release-assets/pickforge-linux-x86_64 release-assets/pickforge-viewer-linux-x86_64
+        run: scripts/check-glibc-floor.sh 2.39 release-assets/brontes-linux-x86_64 release-assets/brontes-viewer-linux-x86_64
 
       - uses: actions/upload-artifact@v4
         with:

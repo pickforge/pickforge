@@ -9,7 +9,12 @@ import fs from "node:fs";
 import path from "node:path";
 
 // `pickforge-lab update` asks for these by name; see packages/cli/src/update/install.ts.
+// Each `brontes*` asset has a legacy `pickforge*` twin with the same bytes, which
+// older updaters ask for.
 const BINARIES = [
+  "brontes-linux-x86_64",
+  "brontes-macos-arm64",
+  "brontes-viewer-linux-x86_64",
   "pickforge-linux-x86_64",
   "pickforge-macos-arm64",
   "pickforge-viewer-linux-x86_64",
@@ -39,6 +44,12 @@ for (const name of BINARIES) {
     fail(`${file} does not match ${name}.sha256`);
   }
   assets[name] = { size: data.length, sha256 };
+}
+for (const name of BINARIES.filter((binary) => binary.startsWith("pickforge"))) {
+  const twin = name.replace(/^pickforge/, "brontes");
+  if (assets[name].sha256 !== assets[twin].sha256) {
+    fail(`${name} and ${twin} are not the same bytes`);
+  }
 }
 fs.writeFileSync(
   path.join(dir, "update.json"),

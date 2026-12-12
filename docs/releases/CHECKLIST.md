@@ -62,7 +62,7 @@ machine or after a Flutter upgrade, run one online `flutter create` in a
 scratch directory first, or the test fails at fixture creation.
 
 ```sh
-PICKFORGE_LIVE_FLUTTER=1 cargo test -p pickforge-cli --test live_flutter
+PICKFORGE_LIVE_FLUTTER=1 cargo test -p pickforge-brontes --test live_flutter
 ```
 
 Stop if the live target is absent, skipped, or fails.
@@ -97,14 +97,14 @@ npx --yes @sentry/cli@3.8.0 sourcemaps inject packages/cli/dist
 cargo build --release --locked
 rm -rf /tmp/candidate && mkdir -p /tmp/candidate/npm /tmp/candidate/assets
 (cd packages/cli && npm pack --pack-destination /tmp/candidate/npm)
-cargo build --release --locked -p pickforge-viewer
+cargo build --release --locked -p pickforge-brontes-viewer
 cp target/release/pickforge-viewer /tmp/candidate/assets/pickforge-viewer-linux-x86_64
 strip /tmp/candidate/assets/pickforge-viewer-linux-x86_64
 (cd /tmp/candidate/assets && sha256sum pickforge-viewer-linux-x86_64 > pickforge-viewer-linux-x86_64.sha256)
 cp target/release/pickforge /tmp/candidate/assets/pickforge-linux-x86_64
 strip /tmp/candidate/assets/pickforge-linux-x86_64
 (cd /tmp/candidate/assets && sha256sum pickforge-linux-x86_64 > pickforge-linux-x86_64.sha256)
-(cd /tmp/candidate/npm && sha256sum "pickforge-${VERSION}.tgz" > "pickforge-${VERSION}.tgz.sha256")
+(cd /tmp/candidate/npm && sha256sum "pickforge-brontes-${VERSION}.tgz" > "pickforge-brontes-${VERSION}.tgz.sha256")
 rm -rf /tmp/smoke-evidence && mkdir -m 777 /tmp/smoke-evidence
 docker run --rm --platform linux/amd64 \
   -v "$PWD/scripts:/opt/pickforge/scripts:ro" \
@@ -112,7 +112,7 @@ docker run --rm --platform linux/amd64 \
   -v /tmp/smoke-evidence:/opt/pickforge/evidence \
   -e "PICKFORGE_SMOKE_VERSION=$VERSION" \
   -e PICKFORGE_SMOKE_ASSET_DIR=/opt/pickforge/candidate/assets \
-  -e "PICKFORGE_SMOKE_TARBALL=/opt/pickforge/candidate/npm/pickforge-${VERSION}.tgz" \
+  -e "PICKFORGE_SMOKE_TARBALL=/opt/pickforge/candidate/npm/pickforge-brontes-${VERSION}.tgz" \
   -e PICKFORGE_SMOKE_EVIDENCE=/opt/pickforge/evidence \
   -e NODE_VERSION=24.20.0 \
   -e NODE_SHA256=2f2c0da162318f0de47665410c7c8c2ed3d36c8f3105de4bbc61176c70a7cbf2 \
@@ -305,8 +305,8 @@ for file in pickforge-linux-x86_64 pickforge-linux-x86_64.sha256; do
     -o "$PUBLIC_ASSET_DIR/$file"
 done
 (cd "$PUBLIC_ASSET_DIR" && sha256sum -c pickforge-linux-x86_64.sha256)
-npm view "pickforge@$VERSION" version
-npm view pickforge dist-tags --json
+npm view "@pickforge/brontes@$VERSION" version
+npm view @pickforge/brontes dist-tags --json
 curl -fsSL https://pickforge.dev/install.sh | head -n 5
 ```
 
@@ -314,7 +314,7 @@ Require all of these final facts:
 
 - The GitHub release is public, and marked prerelease exactly when `$VERSION`
   is a prerelease.
-- `npm view pickforge@$VERSION version` matches `$VERSION`, and `latest` moved
+- `npm view @pickforge/brontes@$VERSION version` matches `$VERSION`, and `latest` moved
   only for a stable release.
 - Both Rust targets and both checksum files are public.
 - `https://pickforge.dev/install.sh` serves the canonical installer.
@@ -323,13 +323,13 @@ When the publish run's Sentry step uploaded sourcemaps, send one opted-in fatal
 report from the published package and open it in the Sentry `picklab` project:
 
 ```sh
-PICKFORGE_TELEMETRY=1 npx --yes -p "pickforge@$VERSION" \
+PICKFORGE_TELEMETRY=1 npx --yes -p "@pickforge/brontes@$VERSION" \
   pickforge-lab internal takeover-watchdog --session pf-symbolication-check \
   --lease pf-symbolication-check --interval invalid
 ```
 
 It exits 1 with `error: Invalid --interval "invalid"`. That event's frames must
-resolve to `src/` TypeScript files under release `pickforge@$VERSION`, not to
+resolve to `src/` TypeScript files under release `@pickforge/brontes@$VERSION`, not to
 `dist/` chunks.
 
 ## 11. Reset the notes for the next release

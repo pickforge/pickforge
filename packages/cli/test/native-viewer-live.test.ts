@@ -43,7 +43,7 @@ function resolveLiveViewerBinary(): string | null {
 
 const binary = resolveLiveViewerBinary();
 const viewerHint =
-  "PICKFORGE_REQUIRE_VIEWER requires a protocol-matched pickforge-viewer (build with: cargo build -p pickforge-viewer --release)";
+  "PICKFORGE_REQUIRE_VIEWER requires a protocol-matched pickforge-viewer (build with: cargo build -p pickforge-brontes-viewer --release)";
 const required = process.env.PICKFORGE_REQUIRE_VIEWER === "1";
 const imageCommand = findOnPath("magick") ?? findOnPath("convert");
 const missing = ["Xvfb", "xdotool", "xterm"].filter((name) => findOnPath(name) === null);

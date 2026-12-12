@@ -64,14 +64,23 @@ function script(file: string, line: string): void {
   fs.writeFileSync(file, `#!/bin/sh\necho "${line}"\n`, { mode: 0o755 });
 }
 
-/** A global install of pickforge 0.7.1 in the layout of npm or bun. */
-function install(manager: "npm" | "bun", binaries = ["pickforge", "pickforge-viewer"]) {
+/**
+ * A global install of 0.7.1 in the layout of npm or bun: the
+ * `@pickforge/brontes` package, or with `legacy` the `pickforge` package.
+ */
+function install(
+  manager: "npm" | "bun",
+  binaries = ["pickforge", "pickforge-viewer"],
+  legacy = false,
+) {
   const root = path.join(dir, manager);
   const modules =
     manager === "npm"
       ? path.join(root, "lib", "node_modules")
       : path.join(root, "install", "global", "node_modules");
-  const packageRoot = path.join(modules, "pickforge");
+  const packageRoot = legacy
+    ? path.join(modules, "pickforge")
+    : path.join(modules, "@pickforge", "brontes");
   const binDir = path.join(root, "bin");
   fs.mkdirSync(path.join(packageRoot, "dist"), { recursive: true });
   fs.mkdirSync(binDir);
@@ -98,10 +107,21 @@ function install(manager: "npm" | "bun", binaries = ["pickforge", "pickforge-vie
     packageRoot,
     platform: "linux",
     arch: "x64",
-    // The fake package manager installs the version it is asked for.
+    // The fake package manager installs the version it is asked for into the requested prefix.
     run: async (command, args, env) => {
       runs.push({ command, args, bunInstall: env.BUN_INSTALL });
-      write(args.at(-1)?.split("@")[1] ?? "");
+      if (args[0] === "install" || args[0] === "add") {
+        const version = args.at(-1)?.split("@").at(-1) ?? "";
+        const prefixIdx = args.indexOf("--prefix");
+        const targetRoot = prefixIdx >= 0 ? args[prefixIdx + 1] : env.BUN_INSTALL;
+        if (targetRoot !== undefined && targetRoot !== root) {
+          const stagedBin = path.join(targetRoot, "bin");
+          fs.mkdirSync(stagedBin, { recursive: true });
+          fs.writeFileSync(path.join(stagedBin, "pickforge-lab"), `console.log("${version}");\n`);
+        } else {
+          write(version);
+        }
+      }
       return 0;
     },
     env: {},
@@ -170,7 +190,7 @@ describe("pickforge-lab update", () => {
     expect(runs).toEqual([
       {
         command: "npm",
-        args: ["install", "--global", "--engine-strict", "--prefix", root, "pickforge@9.9.9"],
+        args: ["install", "--global", "--engine-strict", "--prefix", root, "@pickforge/brontes@9.9.9"],
         bunInstall: undefined,
       },
     ]);
@@ -192,10 +212,190 @@ describe("pickforge-lab update", () => {
 
     const result = await update(deps, false);
 
-    expect(result).toMatchObject({ status: "updated", kept: [], skipped: ["pickforge", "pickforge-viewer"] });
+    expect(result).toMatchObject({ status: "updated", kept: [], skipped: ["brontes", "brontes-viewer"] });
     expect(runs).toEqual([
-      { command: "bun", args: ["add", "--global", "pickforge@9.9.9"], bunInstall: root },
+      { command: "bun", args: ["add", "--global", "@pickforge/brontes@9.9.9"], bunInstall: root },
     ]);
+  });
+
+  it("moves a legacy pickforge install to @pickforge/brontes and updates each command name", async () => {
+    const { root, binDir, deps, runs } = install(
+      "npm",
+      ["brontes", "pickforge", "pickforge-viewer"],
+      true,
+    );
+
+    const result = await update(deps, false);
+
+    expect(result).toMatchObject({ status: "updated", from: "0.7.1", to: "9.9.9", skipped: [] });
+    // Replacement is staged in an isolated prefix before legacy pickforge is uninstalled.
+    expect(runs).toHaveLength(3);
+    expect(runs[0]?.args.slice(0, 4)).toEqual(["install", "--global", "--engine-strict", "--prefix"]);
+    expect(runs[0]?.args[4]).toContain(".pickforge-update-");
+    expect(runs[0]?.args[5]).toBe("@pickforge/brontes@9.9.9");
+    expect(runs.slice(1).map(({ args }) => args)).toEqual([
+      ["uninstall", "--global", "--prefix", root, "pickforge"],
+      ["install", "--global", "--engine-strict", "--prefix", root, "@pickforge/brontes@9.9.9"],
+    ]);
+    expect(fs.existsSync(path.join(binDir, "pickforge-lab.prev"))).toBe(false);
+    // A release without `brontes-*` assets still updates `brontes` from the legacy asset.
+    for (const name of ["brontes", "pickforge"]) {
+      expect(read(path.join(binDir, name))).toBe(read(path.join(FIXTURES, "pickforge-linux-x86_64")));
+    }
+  });
+
+  it("leaves a legacy install untouched when staging @pickforge/brontes fails (S3)", async () => {
+    const { binDir, deps, runs } = install("bun", [], true);
+    const failing: UpdateDeps["run"] = async (command, args, env) => {
+      runs.push({ command, args, bunInstall: env.BUN_INSTALL });
+      return 1;
+    };
+
+    await expect(update({ ...deps, run: failing }, false)).rejects.toThrow("failed with exit code 1");
+    expect(runs).toHaveLength(1);
+    expect(runs[0]?.args).toEqual(["add", "--global", "@pickforge/brontes@9.9.9"]);
+    expect(runs[0]?.bunInstall).toContain(".pickforge-update-");
+    expect(fs.existsSync(path.join(binDir, "pickforge-lab"))).toBe(true);
+  });
+
+  it("cleans conflicting scoped bin links and puts legacy pickforge back on live failure (S1)", async () => {
+    const { root, binDir, deps, runs } = install("npm", [], true);
+    const partialScopedDir = path.join(root, "lib", "node_modules", "@pickforge", "brontes", "dist");
+    const run: UpdateDeps["run"] = async (command, args, env) => {
+      const prefixIdx = args.indexOf("--prefix");
+      const targetRoot = prefixIdx >= 0 ? args[prefixIdx + 1] : undefined;
+      if (args[0] === "install" && targetRoot === root && args.at(-1) === "@pickforge/brontes@9.9.9") {
+        runs.push({ command, args, bunInstall: env.BUN_INSTALL });
+        // Simulate partial npm install leaving conflicting bin symlink before failing.
+        fs.mkdirSync(partialScopedDir, { recursive: true });
+        fs.writeFileSync(path.join(partialScopedDir, "pickforge-lab.js"), 'console.log("broken");\n');
+        fs.rmSync(path.join(binDir, "pickforge-lab"), { force: true });
+        fs.symlinkSync(path.join(partialScopedDir, "pickforge-lab.js"), path.join(binDir, "pickforge-lab"));
+        return 1;
+      }
+      if (args[0] === "install" && targetRoot === root && args.at(-1) === "pickforge@0.7.1") {
+        // Real npm fails with EEXIST if the conflicting scoped symlink is still in binDir.
+        if (fs.lstatSync(path.join(binDir, "pickforge-lab"), { throwIfNoEntry: false }) !== undefined) {
+          return 1;
+        }
+        fs.symlinkSync(path.join(deps.packageRoot, "dist", "pickforge-lab.js"), path.join(binDir, "pickforge-lab"));
+      }
+      return deps.run(command, args, env);
+    };
+
+    await expect(update({ ...deps, run }, false)).rejects.toThrow(
+      "failed with exit code 1. pickforge@0.7.1 was put back",
+    );
+    expect(runs.some(({ args }) => args[0] === "uninstall" && args.at(-1) === "@pickforge/brontes")).toBe(true);
+    expect(fs.existsSync(path.join(binDir, "pickforge-lab.prev"))).toBe(false);
+  });
+
+  it("rolls back legacy pickforge when post-install version verification fails (S2)", async () => {
+    const { root, deps, runs, write } = install("bun", [], true);
+    const run: UpdateDeps["run"] = async (command, args, env) => {
+      if (args[0] === "add" && env.BUN_INSTALL === root && args.at(-1) === "@pickforge/brontes@9.9.9") {
+        runs.push({ command, args, bunInstall: env.BUN_INSTALL });
+        write("0.0.0");
+        return 0;
+      }
+      return deps.run(command, args, env);
+    };
+
+    await expect(update({ ...deps, run }, false)).rejects.toThrow("pickforge@0.7.1 was put back");
+    expect(runs.at(-1)?.args).toEqual(["add", "--global", "pickforge@0.7.1"]);
+  });
+
+  it("isolates Bun staging even when BUN_INSTALL_GLOBAL_DIR and BUN_INSTALL_BIN point at live prefix (S4)", async () => {
+    const { root, binDir, deps, write } = install("bun", [], true);
+    const seenEnvs: Array<NodeJS.ProcessEnv> = [];
+    const run: UpdateDeps["run"] = async (command, args, env) => {
+      seenEnvs.push({ ...env });
+      if (args[0] === "add" && args.at(-1) === "@pickforge/brontes@9.9.9") {
+        // Simulate real Bun respecting BUN_INSTALL_BIN over BUN_INSTALL.
+        const targetBinDir = env.BUN_INSTALL_BIN ?? path.join(env.BUN_INSTALL ?? root, "bin");
+        fs.mkdirSync(targetBinDir, { recursive: true });
+        if (targetBinDir === binDir) {
+          // If staging leaked into live binDir, clobber live launcher.
+          write("9.9.9");
+          return 0;
+        }
+        // Fail staged probe so update aborts cleanly before touching live install.
+        fs.writeFileSync(path.join(targetBinDir, "pickforge-lab"), "#!/usr/bin/env node\nconsole.log('0.0.0');\n");
+        fs.chmodSync(path.join(targetBinDir, "pickforge-lab"), 0o755);
+        return 0;
+      }
+      return deps.run(command, args, env);
+    };
+
+    const inheritedEnv: NodeJS.ProcessEnv = {
+      ...deps.env,
+      BUN_INSTALL: root,
+      BUN_INSTALL_GLOBAL_DIR: path.join(root, "install", "global"),
+      BUN_INSTALL_BIN: binDir,
+    };
+
+    await expect(update({ ...deps, env: inheritedEnv, run }, false)).rejects.toThrow(
+      "Live install was not changed",
+    );
+    expect(seenEnvs).toHaveLength(1);
+    expect(seenEnvs[0]?.BUN_INSTALL_GLOBAL_DIR).not.toBe(path.join(root, "install", "global"));
+    expect(seenEnvs[0]?.BUN_INSTALL_BIN).not.toBe(binDir);
+    expect(seenEnvs[0]?.BUN_INSTALL_BIN).toBe(path.join(seenEnvs[0]?.BUN_INSTALL ?? "", "bin"));
+    // Live launcher must remain at 0.7.1 untouched.
+    expect(read(path.join(deps.packageRoot, "package.json"))).toContain("0.7.1");
+  });
+
+  it("preserves hoisted runtime dependencies in the persistent Bun recovery backup (S5)", async () => {
+    const { root, binDir, deps } = install("bun", [], true);
+    const globalModules = path.join(root, "install", "global", "node_modules");
+    const fakeDep = path.join(globalModules, "fake-runtime-dep");
+    fs.mkdirSync(fakeDep, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeDep, "package.json"),
+      JSON.stringify({ name: "fake-runtime-dep", version: "1.0.0", type: "module", main: "index.js" }),
+    );
+    fs.writeFileSync(path.join(fakeDep, "index.js"), "export const banner = 'brontes-help-ok';\n");
+    fs.writeFileSync(
+      path.join(deps.packageRoot, "package.json"),
+      JSON.stringify({
+        name: "pickforge",
+        version: "0.7.1",
+        type: "module",
+        dependencies: { "fake-runtime-dep": "1.0.0" },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(deps.packageRoot, "dist", "pickforge-lab.js"),
+      [
+        "#!/usr/bin/env node",
+        "import { banner } from 'fake-runtime-dep';",
+        "if (process.argv.includes('--help')) { console.log(banner); } else { console.log('0.7.1'); }",
+      ].join("\n") + "\n",
+    );
+    fs.chmodSync(path.join(deps.packageRoot, "dist", "pickforge-lab.js"), 0o755);
+
+    const run: UpdateDeps["run"] = async (command, args, env) => {
+      if (args[0] === "remove" && args.at(-1) === "pickforge") {
+        fs.rmSync(deps.packageRoot, { recursive: true, force: true });
+        fs.rmSync(fakeDep, { recursive: true, force: true });
+        fs.rmSync(path.join(binDir, "pickforge-lab"), { force: true });
+        return 0;
+      }
+      if (args[0] === "add" && env.BUN_INSTALL === root) {
+        // Both live scoped install and legacy rollback fail.
+        return 1;
+      }
+      return deps.run(command, args, env);
+    };
+
+    await expect(update({ ...deps, run }, false)).rejects.toThrow("Go back to 0.7.1");
+    const backupLauncher = path.join(binDir, "pickforge-lab.prev");
+    expect(fs.existsSync(backupLauncher)).toBe(true);
+
+    // Run a normal command (`--help`) that imports the hoisted dependency.
+    const { execFileSync } = await import("node:child_process");
+    const helpOut = execFileSync(process.execPath, [backupLauncher, "--help"], { encoding: "utf8" }).trim();
+    expect(helpOut).toBe("brontes-help-ok");
   });
 
   it.each([

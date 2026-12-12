@@ -133,6 +133,17 @@ verify_asset() {
   actual="$(sha256_file "${asset_path}")"
   [ "${expected}" = "${actual}" ] || fail "asset checksum mismatch: ${actual} != ${expected}"
   printf 'asset sha256: %s\n' "${actual}" | tee -a "${EVIDENCE}/facts.txt"
+  verify_twin "${asset_path}"
+}
+
+# A release ships each legacy `pickforge*` asset again under its `brontes*`
+# name. When the twin is there, it must be the same bytes this smoke runs.
+verify_twin() {
+  twin="$(dirname "$1")/brontes$(basename "$1" | sed 's/^pickforge//')"
+  [ "${twin}" != "$1" ] && [ -f "${twin}" ] || return 0
+  [ "$(sha256_file "${twin}")" = "$(sha256_file "$1")" ] \
+    || fail "$(basename "${twin}") differs from $(basename "$1")"
+  printf 'same bytes: %s\n' "$(basename "${twin}")" | tee -a "${EVIDENCE}/facts.txt"
 }
 
 verify_viewer_asset() {
@@ -143,6 +154,7 @@ verify_viewer_asset() {
   actual="$(sha256_file "${viewer_asset}")"
   [ "${expected}" = "${actual}" ] || fail "viewer asset checksum mismatch"
   printf 'viewer asset sha256: %s\n' "${actual}" | tee -a "${EVIDENCE}/facts.txt"
+  verify_twin "${viewer_asset}"
 }
 
 # The npm tarball crosses an artifact upload/download before it gets here, and

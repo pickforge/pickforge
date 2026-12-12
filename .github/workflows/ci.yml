@@ -114,7 +114,7 @@ jobs:
 
       - name: Build the native viewer for live TypeScript tests
         run: |
-          cargo build --release --locked -p pickforge-viewer
+          cargo build --release --locked -p pickforge-brontes-viewer
           echo "$GITHUB_WORKSPACE/target/release" >> "$GITHUB_PATH"
 
       - name: Ensure a headed browser is available

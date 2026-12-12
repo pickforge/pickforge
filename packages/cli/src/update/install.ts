@@ -17,6 +17,12 @@ const PROBE_TIMEOUT_MS = 10_000;
 const PROBE_OUTPUT_LIMIT = 4096;
 const LOCK_FILE = ".pickforge-update.lock";
 const INSTALLER = "curl -fsSL https://pickforge.dev/install.sh | sh";
+/** The npm package that releases publish. */
+const PACKAGE = "@pickforge/brontes";
+/** The npm package of releases before the rename. Updates move it to `PACKAGE`. */
+const LEGACY_PACKAGE = "pickforge";
+/** The names that the lab entry point can have in the `bin` folder. */
+const LAB_BINS = ["brontes-lab", "pickforge-lab"];
 
 /** A global install that a package manager owns. */
 export interface Install {
@@ -26,20 +32,33 @@ export interface Install {
   /** Where `pickforge-lab` and the Rust binaries are. */
   binDir: string;
   packageRoot: string;
+  /** The npm package that is installed: `PACKAGE` or `LEGACY_PACKAGE`. */
+  packageName: string;
 }
 
 /**
  * The global npm or bun install that `packageRoot` is, by its place on disk:
- * `<prefix>/lib/node_modules/pickforge` or
- * `<bun>/install/global/node_modules/pickforge`. `undefined` for anything
+ * `<prefix>/lib/node_modules/<package>` or
+ * `<bun>/install/global/node_modules/<package>`, where the package is
+ * `@pickforge/brontes` or the legacy `pickforge`. `undefined` for anything
  * else, such as a source checkout or a `node_modules` of a project, and when
- * `bin/pickforge-lab` of that install does not run this package.
+ * neither `bin/brontes-lab` nor `bin/pickforge-lab` runs this package.
  */
 export function findInstall(packageRoot: string): Install | undefined {
   try {
     const real = fs.realpathSync(packageRoot);
-    const modules = path.dirname(real);
-    if (path.basename(real) !== "pickforge" || path.basename(modules) !== "node_modules") {
+    let packageName: string;
+    let modules: string;
+    if (path.basename(real) === "brontes" && path.basename(path.dirname(real)) === "@pickforge") {
+      packageName = PACKAGE;
+      modules = path.dirname(path.dirname(real));
+    } else if (path.basename(real) === LEGACY_PACKAGE) {
+      packageName = LEGACY_PACKAGE;
+      modules = path.dirname(real);
+    } else {
+      return undefined;
+    }
+    if (path.basename(modules) !== "node_modules") {
       return undefined;
     }
     const parent = path.dirname(modules);
@@ -56,11 +75,18 @@ export function findInstall(packageRoot: string): Install | undefined {
       return undefined;
     }
     const binDir = path.join(root, "bin");
-    const entry = fs.realpathSync(path.join(binDir, "pickforge-lab"));
-    if (entry !== path.join(real, "dist", "pickforge-lab.js")) {
+    const entry = path.join(real, "dist", "pickforge-lab.js");
+    const runsThis = LAB_BINS.some((name) => {
+      try {
+        return fs.realpathSync(path.join(binDir, name)) === entry;
+      } catch {
+        return false;
+      }
+    });
+    if (!runsThis) {
       return undefined;
     }
-    return { manager, root, binDir, packageRoot: real };
+    return { manager, root, binDir, packageRoot: real, packageName };
   } catch {
     return undefined;
   }
@@ -109,23 +135,44 @@ export type UpdateResult =
       skipped: string[];
     };
 
-interface Binary {
-  asset: string;
-  name: string;
+/**
+ * One Rust program of a release. It installs as `brontes` or the legacy
+ * `pickforge` name, and a release names its asset either way.
+ */
+interface Program {
+  /** The names of the program in `bin`, the new one first. */
+  names: string[];
+  /** The asset names in update.json, the new one first. */
+  assets: string[];
 }
 
-/** The Rust binaries that a release has for a platform. */
-function platformBinaries(platform: string, arch: string): Binary[] {
+interface Binary {
+  /** The file name in `bin`. */
+  name: string;
+  program: Program;
+}
+
+/** The Rust programs that a release has for a platform. */
+function platformPrograms(platform: string, arch: string): Program[] {
+  const program = (names: string[], target: string): Program => ({
+    names,
+    assets: names.map((name) => `${name}-${target}`),
+  });
   if (platform === "linux" && arch === "x64") {
     return [
-      { asset: "pickforge-linux-x86_64", name: "pickforge" },
-      { asset: "pickforge-viewer-linux-x86_64", name: "pickforge-viewer" },
+      program(["brontes", "pickforge"], "linux-x86_64"),
+      program(["brontes-viewer", "pickforge-viewer"], "linux-x86_64"),
     ];
   }
   if (platform === "darwin" && arch === "arm64") {
-    return [{ asset: "pickforge-macos-arm64", name: "pickforge" }];
+    return [program(["brontes", "pickforge"], "macos-arm64")];
   }
   return [];
+}
+
+/** Whether `reported` is what a program prints for `--version` at `version`. */
+function reports(program: Program, reported: string, version: string): boolean {
+  return program.names.some((name) => reported === `${name} ${version}`);
 }
 
 function message(error: unknown): string {
@@ -170,7 +217,7 @@ function ahead(installed: string, version: string): boolean {
 interface Behind {
   /** The installed binaries that do not report the version of the release. */
   stale: Array<Binary & { target: string }>;
-  /** The binaries of this platform that are not installed. */
+  /** The programs of this platform that are not installed under any name. */
   skipped: string[];
 }
 
@@ -181,13 +228,20 @@ async function binariesBehind(
   version: string,
 ): Promise<Behind> {
   const behind: Behind = { stale: [], skipped: [] };
-  for (const binary of platformBinaries(deps.platform, deps.arch)) {
-    const target = path.join(install.binDir, binary.name);
-    const stat = fs.lstatSync(target, { throwIfNoEntry: false });
-    if (stat === undefined) {
-      behind.skipped.push(binary.name);
-    } else if ((await versionOf(target)) !== `${binary.name} ${version}`) {
-      behind.stale.push({ ...binary, target });
+  for (const program of platformPrograms(deps.platform, deps.arch)) {
+    let installed = false;
+    for (const name of program.names) {
+      const target = path.join(install.binDir, name);
+      if (fs.lstatSync(target, { throwIfNoEntry: false }) === undefined) {
+        continue;
+      }
+      installed = true;
+      if (!reports(program, await versionOf(target), version)) {
+        behind.stale.push({ name, program, target });
+      }
+    }
+    if (!installed) {
+      behind.skipped.push(program.names[0] ?? "");
     }
   }
   return behind;
@@ -208,25 +262,24 @@ async function stage(
   binary: Binary & { target: string },
   staging: string,
 ): Promise<Staged> {
-  const entry = release.assets[binary.asset];
-  if (entry === undefined) {
-    throw new Error(`update.json of ${release.version} has no ${binary.asset}`);
+  const asset = binary.program.assets.find((name) => release.assets[name] !== undefined);
+  const entry = asset === undefined ? undefined : release.assets[asset];
+  if (asset === undefined || entry === undefined) {
+    throw new Error(
+      `update.json of ${release.version} has no ${binary.program.assets.join(" or ")}`,
+    );
   }
-  const data = await deps.fetch(
-    downloadUrl(release.version, binary.asset),
-    entry.size,
-    DOWNLOAD_TIMEOUT_MS,
-  );
+  const data = await deps.fetch(downloadUrl(release.version, asset), entry.size, DOWNLOAD_TIMEOUT_MS);
   const sha256 = crypto.createHash("sha256").update(data).digest("hex");
   if (data.length !== entry.size || sha256 !== entry.sha256) {
-    throw new Error(`${binary.asset} does not match update.json`);
+    throw new Error(`${asset} does not match update.json`);
   }
   const file = path.join(staging, binary.name);
   fs.writeFileSync(file, data);
   fs.chmodSync(file, 0o755);
-  const expected = `${binary.name} ${release.version}`;
   const reported = await versionOf(file);
-  if (reported !== expected) {
+  if (!reports(binary.program, reported, release.version)) {
+    const expected = `${binary.name} ${release.version}`;
     throw new Error(`the new ${binary.name} reported "${reported}"; expected "${expected}"`);
   }
   return { target: binary.target, file, previous: keep(binary.target, staging) };
@@ -246,8 +299,12 @@ function keep(target: string, staging: string): string {
   return previous;
 }
 
-function packageCommand(install: Install, version: string): { args: string[]; text: string } {
-  const spec = `pickforge@${version}`;
+interface Command {
+  args: string[];
+  text: string;
+}
+
+function packageCommand(install: Install, spec: string): Command {
   if (install.manager === "bun") {
     const args = ["add", "--global", spec];
     return { args, text: `BUN_INSTALL=${install.root} bun ${args.join(" ")}` };
@@ -257,33 +314,258 @@ function packageCommand(install: Install, version: string): { args: string[]; te
   return { args, text: `npm ${args.join(" ")}` };
 }
 
-/** Installs `pickforge@<version>` into the install with its package manager. */
+function removeCommand(install: Install, name: string): Command {
+  if (install.manager === "bun") {
+    const args = ["remove", "--global", name];
+    return { args, text: `BUN_INSTALL=${install.root} bun ${args.join(" ")}` };
+  }
+  const args = ["uninstall", "--global", "--prefix", install.root, name];
+  return { args, text: `npm ${args.join(" ")}` };
+}
+
+/** The commands that bring the install back to `name@version`. */
+function restoreText(install: Install, name: string, version: string): string {
+  const steps: string[] = [];
+  if (name !== PACKAGE) {
+    steps.push(removeCommand(install, PACKAGE).text);
+  }
+  steps.push(packageCommand(install, `${name}@${version}`).text);
+  return steps.join(" && ");
+}
+
+const LEGACY_BACKUP_DIR = ".pickforge-legacy.prev";
+const LEGACY_BACKUP_LAUNCHER = "pickforge-lab.prev";
+const PACKAGE_BINS = ["brontes-lab", "brontes-mcp", "pickforge-lab", "pickforge-mcp"] as const;
+
+type RunCommand = (cmd: Command, envOverride?: NodeJS.ProcessEnv) => Promise<void>;
+
+function bunEnv(base: NodeJS.ProcessEnv, root: string): NodeJS.ProcessEnv {
+  return {
+    ...base,
+    BUN_INSTALL: root,
+    BUN_INSTALL_GLOBAL_DIR: path.join(root, "install", "global"),
+    BUN_INSTALL_BIN: path.join(root, "bin"),
+  };
+}
+
+function makeRunner(deps: UpdateDeps, install: Install): RunCommand {
+  const command = install.manager;
+  return async ({ args, text }, envOverride) => {
+    const baseEnv = command === "bun" ? bunEnv(deps.env, install.root) : deps.env;
+    const env = envOverride === undefined ? baseEnv : { ...baseEnv, ...envOverride };
+    let code: number;
+    try {
+      code = await deps.run(command, args, env);
+    } catch (error) {
+      throw new Error(`${command} did not start: ${message(error)}`);
+    }
+    if (code !== 0) {
+      throw new Error(`${text} failed with exit code ${code}`);
+    }
+  };
+}
+
+function packageDepNames(pkgDir: string): string[] {
+  try {
+    const raw = fs.readFileSync(path.join(pkgDir, "package.json"), "utf8");
+    const parsed = JSON.parse(raw) as {
+      dependencies?: Record<string, string>;
+      optionalDependencies?: Record<string, string>;
+      peerDependencies?: Record<string, string>;
+    };
+    return [
+      ...Object.keys(parsed.dependencies ?? {}),
+      ...Object.keys(parsed.optionalDependencies ?? {}),
+      ...Object.keys(parsed.peerDependencies ?? {}),
+    ];
+  } catch {
+    return [];
+  }
+}
+
+function copyDereferenced(src: string, dst: string): void {
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  fs.cpSync(src, dst, {
+    recursive: true,
+    dereference: true,
+    filter: (entry) => {
+      try {
+        fs.statSync(entry);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  });
+}
+
+function localNodeModulesOf(pkgDir: string): string {
+  const parent = path.dirname(pkgDir);
+  return path.basename(parent).startsWith("@") ? path.dirname(parent) : parent;
+}
+
+function resolveDependencyDir(
+  depName: string,
+  fromRealDir: string,
+  parentNodeModules: string,
+): string | undefined {
+  const candidates = [
+    path.join(fromRealDir, "node_modules", depName),
+    path.join(localNodeModulesOf(fromRealDir), depName),
+    path.join(parentNodeModules, depName),
+  ];
+  return candidates.find((candidate) => fs.existsSync(candidate));
+}
+
+function saveLegacyBackup(install: Install): { backupDir: string; launcher: string } {
+  const backupDir = path.join(install.binDir, LEGACY_BACKUP_DIR);
+  const launcher = path.join(install.binDir, LEGACY_BACKUP_LAUNCHER);
+  fs.rmSync(backupDir, { recursive: true, force: true });
+  fs.rmSync(launcher, { force: true });
+
+  const backupModules = path.join(backupDir, "node_modules");
+  const rootDest = path.join(backupModules, install.packageName);
+  const parentNodeModules = localNodeModulesOf(install.packageRoot);
+  copyDereferenced(install.packageRoot, rootDest);
+
+  const copied = new Set<string>([install.packageName]);
+  const queue: string[] = [install.packageRoot];
+  while (queue.length > 0) {
+    const currentSrc = queue.shift()!;
+    const realSrc = fs.realpathSync(currentSrc);
+    for (const depName of packageDepNames(realSrc)) {
+      if (copied.has(depName)) continue;
+      const depSrc = resolveDependencyDir(depName, realSrc, parentNodeModules);
+      if (depSrc === undefined) continue;
+      copied.add(depName);
+      copyDereferenced(depSrc, path.join(backupModules, depName));
+      queue.push(depSrc);
+    }
+  }
+
+  fs.symlinkSync(path.join(rootDest, "dist", "pickforge-lab.js"), launcher);
+  return { backupDir, launcher };
+}
+
+function clearLegacyBackup(backup: { backupDir: string; launcher: string }): void {
+  fs.rmSync(backup.launcher, { force: true });
+  fs.rmSync(backup.backupDir, { recursive: true, force: true });
+}
+
+function removeConflictingBinLinks(binDir: string): void {
+  for (const name of PACKAGE_BINS) {
+    const linkPath = path.join(binDir, name);
+    const stat = fs.lstatSync(linkPath, { throwIfNoEntry: false });
+    if (stat === undefined || !stat.isSymbolicLink()) continue;
+    try {
+      const target = fs.readlinkSync(linkPath);
+      const broken = !fs.existsSync(linkPath);
+      if (broken || target.includes("@pickforge/brontes") || target.includes(`@pickforge${path.sep}brontes`)) {
+        fs.unlinkSync(linkPath);
+      }
+    } catch {
+      // Ignore concurrent cleanup failures; restore verification checks the final state.
+    }
+  }
+}
+
+async function stageLegacyReplacement(
+  run: RunCommand,
+  deps: UpdateDeps,
+  install: Install,
+  version: string,
+  staging: string,
+): Promise<void> {
+  const stageRoot = path.join(staging, "pkg-stage");
+  fs.mkdirSync(path.join(stageRoot, "bin"), { recursive: true });
+  const stagedInstall: Install = { ...install, root: stageRoot, binDir: path.join(stageRoot, "bin") };
+  const envOverride = install.manager === "bun" ? bunEnv(deps.env, stageRoot) : undefined;
+  await run(packageCommand(stagedInstall, `${PACKAGE}@${version}`), envOverride);
+  const stagedLab = path.join(stageRoot, "bin", "pickforge-lab");
+  const reported = await versionOf(process.execPath, [stagedLab]);
+  if (reported !== version) {
+    throw new Error(
+      `staged ${PACKAGE}@${version} reported "${reported}"; expected "${version}". Live install was not changed`,
+    );
+  }
+}
+
+async function verifyLiveLab(
+  install: Install,
+  expected: string,
+  from: string,
+  restore: string,
+): Promise<void> {
+  // `pickforge-lab` is the command that both packages have.
+  const reported = await versionOf(process.execPath, [path.join(install.binDir, "pickforge-lab")]);
+  if (reported !== expected) {
+    throw new Error(
+      `after ${install.manager} finished, pickforge-lab reported "${reported}"; expected ` +
+        `"${expected}". Go back to ${from} with: ${restore}`,
+    );
+  }
+}
+
+async function rollbackLegacyInstall(
+  run: RunCommand,
+  install: Install,
+  from: string,
+  restore: string,
+  cause: unknown,
+): Promise<never> {
+  try {
+    await run(removeCommand(install, PACKAGE)).catch(() => {});
+    removeConflictingBinLinks(install.binDir);
+    await run(packageCommand(install, `${install.packageName}@${from}`));
+    const restored = await versionOf(process.execPath, [path.join(install.binDir, "pickforge-lab")]);
+    if (restored !== from) {
+      throw new Error(`restored pickforge-lab reported "${restored}"`);
+    }
+  } catch {
+    throw new Error(`${message(cause)}. Go back to ${from} with: ${restore}`);
+  }
+  throw new Error(`${message(cause)}. ${install.packageName}@${from} was put back`);
+}
+
+/**
+ * Installs `@pickforge/brontes@<version>` into the install with its package
+ * manager. For a legacy `pickforge` install, the new package is staged and
+ * verified in an isolated prefix first, a local recovery backup is saved, then
+ * legacy `pickforge` is swapped out. Any install or version-probe failure
+ * removes partial scoped links and restores the legacy package.
+ */
 async function installPackage(
   deps: UpdateDeps,
   install: Install,
   version: string,
   from: string,
+  staging: string,
 ): Promise<void> {
-  const command = install.manager;
-  const { args, text } = packageCommand(install, version);
-  const env = command === "bun" ? { ...deps.env, BUN_INSTALL: install.root } : deps.env;
-  let code: number;
+  const run = makeRunner(deps, install);
+  const restore = restoreText(install, install.packageName, from);
+  const legacy = install.packageName !== PACKAGE;
+  if (!legacy) {
+    await run(packageCommand(install, `${PACKAGE}@${version}`));
+    await verifyLiveLab(install, version, from, restore);
+    return;
+  }
+
+  await stageLegacyReplacement(run, deps, install, version, staging);
+  const backup = saveLegacyBackup(install);
   try {
-    code = await deps.run(command, args, env);
+    await run(removeCommand(install, install.packageName));
+    await run(packageCommand(install, `${PACKAGE}@${version}`));
+    await verifyLiveLab(install, version, from, restore);
+    clearLegacyBackup(backup);
   } catch (error) {
-    throw new Error(`${command} did not start: ${message(error)}`);
-  }
-  if (code !== 0) {
-    throw new Error(`${text} failed with exit code ${code}`);
-  }
-  const reported = await versionOf(process.execPath, [
-    path.join(install.binDir, "pickforge-lab"),
-  ]);
-  if (reported !== version) {
-    throw new Error(
-      `after ${command} finished, pickforge-lab reported "${reported}"; expected ` +
-        `"${version}". Go back to ${from} with: ${packageCommand(install, from).text}`,
-    );
+    try {
+      await rollbackLegacyInstall(run, install, from, restore, error);
+    } finally {
+      const live = await versionOf(process.execPath, [path.join(install.binDir, "pickforge-lab")]);
+      if (live === from) {
+        clearLegacyBackup(backup);
+      }
+    }
   }
 }
 
@@ -332,7 +614,7 @@ async function installRelease(
     }
     // The binaries are ready. Only now does anything of the install change.
     if (packageBehind) {
-      await installPackage(deps, install, release.version, from);
+      await installPackage(deps, install, release.version, from, staging);
     }
     const kept = staged.map((entry) => replace(entry, release.version));
     return { status: "updated", from, to: release.version, kept, skipped };

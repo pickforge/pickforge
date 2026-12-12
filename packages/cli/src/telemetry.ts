@@ -38,7 +38,7 @@ export async function initTelemetry(env: EnvLike = process.env): Promise<void> {
     const { version } = require("../package.json") as { version: string };
     loaded.init({
       dsn: DSN,
-      release: `pickforge@${version}`,
+      release: `@pickforge/brontes@${version}`,
       tracesSampleRate: 0,
       defaultIntegrations: false,
       integrations: [
