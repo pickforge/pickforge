@@ -201,8 +201,8 @@ jobs:
         run: |
           set -eu
           cd candidate/npm
-          sha256sum -c "pickforge-${RELEASE_VERSION}.tgz.sha256"
-          echo "TARBALL=$PWD/pickforge-${RELEASE_VERSION}.tgz" >> "$GITHUB_ENV"
+          sha256sum -c "pickforge-brontes-${RELEASE_VERSION}.tgz.sha256"
+          echo "TARBALL=$PWD/pickforge-brontes-${RELEASE_VERSION}.tgz" >> "$GITHUB_ENV"
 
       # `pickforge-lab update` trusts only this file and its signature. Both
       # are made before anything is published, so a missing or wrong key stops
@@ -265,7 +265,7 @@ jobs:
           test -d sentry-sourcemaps/package/dist
           if ! npx --yes @sentry/cli@3.8.0 sourcemaps upload \
             --org "$SENTRY_ORG" --project "$SENTRY_PROJECT" \
-            --release "pickforge@$RELEASE_VERSION" sentry-sourcemaps/package/dist; then
+            --release "@pickforge/brontes@$RELEASE_VERSION" sentry-sourcemaps/package/dist; then
             echo "::warning::Sentry sourcemap upload failed; continuing release"
           fi
           rm -rf sentry-sourcemaps
@@ -273,11 +273,11 @@ jobs:
       # Publishing the packed tarball, not a rebuild, is what makes the smokes
       # meaningful. If npm ever rejects provenance for a tarball publish, fix
       # the workflow: do not fall back to publishing a rebuilt, unsmoked tree.
-      - name: Publish pickforge
+      - name: Publish @pickforge/brontes
         run: |
           set -eu
-          if npm view "pickforge@$RELEASE_VERSION" version >/dev/null 2>&1; then
-            echo "pickforge@$RELEASE_VERSION is already published; skipping"
+          if npm view "@pickforge/brontes@$RELEASE_VERSION" version >/dev/null 2>&1; then
+            echo "@pickforge/brontes@$RELEASE_VERSION is already published; skipping"
           elif [[ "$RELEASE_VERSION" == *-* ]]; then
             npm publish "$TARBALL" --access public --provenance --tag next
           else

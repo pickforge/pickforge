@@ -64,14 +64,23 @@ function script(file: string, line: string): void {
   fs.writeFileSync(file, `#!/bin/sh\necho "${line}"\n`, { mode: 0o755 });
 }
 
-/** A global install of pickforge 0.7.1 in the layout of npm or bun. */
-function install(manager: "npm" | "bun", binaries = ["pickforge", "pickforge-viewer"]) {
+/**
+ * A global install of 0.7.1 in the layout of npm or bun: the
+ * `@pickforge/brontes` package, or with `legacy` the `pickforge` package.
+ */
+function install(
+  manager: "npm" | "bun",
+  binaries = ["pickforge", "pickforge-viewer"],
+  legacy = false,
+) {
   const root = path.join(dir, manager);
   const modules =
     manager === "npm"
       ? path.join(root, "lib", "node_modules")
       : path.join(root, "install", "global", "node_modules");
-  const packageRoot = path.join(modules, "pickforge");
+  const packageRoot = legacy
+    ? path.join(modules, "pickforge")
+    : path.join(modules, "@pickforge", "brontes");
   const binDir = path.join(root, "bin");
   fs.mkdirSync(path.join(packageRoot, "dist"), { recursive: true });
   fs.mkdirSync(binDir);
@@ -101,7 +110,9 @@ function install(manager: "npm" | "bun", binaries = ["pickforge", "pickforge-vie
     // The fake package manager installs the version it is asked for.
     run: async (command, args, env) => {
       runs.push({ command, args, bunInstall: env.BUN_INSTALL });
-      write(args.at(-1)?.split("@")[1] ?? "");
+      if (args[0] === "install" || args[0] === "add") {
+        write(args.at(-1)?.split("@").at(-1) ?? "");
+      }
       return 0;
     },
     env: {},
@@ -170,7 +181,7 @@ describe("pickforge-lab update", () => {
     expect(runs).toEqual([
       {
         command: "npm",
-        args: ["install", "--global", "--engine-strict", "--prefix", root, "pickforge@9.9.9"],
+        args: ["install", "--global", "--engine-strict", "--prefix", root, "@pickforge/brontes@9.9.9"],
         bunInstall: undefined,
       },
     ]);
@@ -192,10 +203,45 @@ describe("pickforge-lab update", () => {
 
     const result = await update(deps, false);
 
-    expect(result).toMatchObject({ status: "updated", kept: [], skipped: ["pickforge", "pickforge-viewer"] });
+    expect(result).toMatchObject({ status: "updated", kept: [], skipped: ["brontes", "brontes-viewer"] });
     expect(runs).toEqual([
-      { command: "bun", args: ["add", "--global", "pickforge@9.9.9"], bunInstall: root },
+      { command: "bun", args: ["add", "--global", "@pickforge/brontes@9.9.9"], bunInstall: root },
     ]);
+  });
+
+  it("moves a legacy pickforge install to @pickforge/brontes and updates each command name", async () => {
+    const { root, binDir, deps, runs } = install(
+      "npm",
+      ["brontes", "pickforge", "pickforge-viewer"],
+      true,
+    );
+
+    const result = await update(deps, false);
+
+    expect(result).toMatchObject({ status: "updated", from: "0.7.1", to: "9.9.9", skipped: [] });
+    expect(runs.map(({ args }) => args)).toEqual([
+      ["uninstall", "--global", "--prefix", root, "pickforge"],
+      ["install", "--global", "--engine-strict", "--prefix", root, "@pickforge/brontes@9.9.9"],
+    ]);
+    // A release without `brontes-*` assets still updates `brontes` from the legacy asset.
+    for (const name of ["brontes", "pickforge"]) {
+      expect(read(path.join(binDir, name))).toBe(read(path.join(FIXTURES, "pickforge-linux-x86_64")));
+    }
+  });
+
+  it("puts a legacy package back when @pickforge/brontes does not install", async () => {
+    const { root, deps, runs } = install("bun", [], true);
+    const failing: UpdateDeps["run"] = async (command, args, env) =>
+      args.at(-1)?.startsWith("@pickforge/brontes@") ? 1 : deps.run(command, args, env);
+
+    await expect(update({ ...deps, run: failing }, false)).rejects.toThrow(
+      "failed with exit code 1. pickforge@0.7.1 was put back",
+    );
+    expect(runs.map(({ args }) => args)).toEqual([
+      ["remove", "--global", "pickforge"],
+      ["add", "--global", "pickforge@0.7.1"],
+    ]);
+    expect(runs.every(({ bunInstall }) => bunInstall === root)).toBe(true);
   });
 
   it.each([

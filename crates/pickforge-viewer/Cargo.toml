@@ -1,5 +1,5 @@
 [package]
-name = "pickforge-viewer"
+name = "pickforge-brontes-viewer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,8 +7,13 @@ publish.workspace = true
 description = "Native picture-in-picture viewer for Pickforge lab sessions on Linux"
 
 [[bin]]
-name = "pickforge-viewer"
+name = "brontes-viewer"
 path = "src/main.rs"
+
+# The legacy command name, built from the same source.
+[[bin]]
+name = "pickforge-viewer"
+path = "src/bin/pickforge-viewer.rs"
 
 [lib]
 name = "pickforge_viewer"

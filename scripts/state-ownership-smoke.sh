@@ -28,7 +28,7 @@ RACES="${PICKFORGE_RACES:-10}"
 log() { printf '\n=== %s\n' "$*"; }
 fail() { printf 'state ownership smoke failed: %s\n' "$*" >&2; exit 1; }
 
-[ -x "${CLI}" ] || fail "no Rust CLI at ${CLI} (cargo build -p pickforge-cli)"
+[ -x "${CLI}" ] || fail "no Rust CLI at ${CLI} (cargo build -p pickforge-brontes)"
 command -v bun >/dev/null 2>&1 || fail "bun is required but not on PATH"
 
 mkdir -p "${EVIDENCE}"
