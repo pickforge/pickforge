@@ -447,7 +447,7 @@ export function serializedAccessibilityChars(
   return JSON.stringify({ accessibility: report }, null, 2).length;
 }
 
-function minimalBudgetReport(
+export function minimalBudgetReport(
   report: AndroidAccessibilityReport,
   maxChars: number,
 ): AndroidAccessibilityReport {
@@ -458,6 +458,20 @@ function minimalBudgetReport(
     truncatedFindings: report.totalFindings > 0,
     truncatedChecks: true,
     notice: findingsTruncationNotice(0, report.totalFindings, maxChars, true),
+  };
+}
+
+export function emptyFindingsWithChecks(
+  report: AndroidAccessibilityReport,
+  maxChars: number,
+): AndroidAccessibilityReport {
+  return {
+    ...report,
+    findings: [],
+    truncatedFindings: report.totalFindings > 0,
+    ...(report.totalFindings > 0
+      ? { notice: findingsTruncationNotice(0, report.totalFindings, maxChars) }
+      : {}),
   };
 }
 
@@ -474,14 +488,7 @@ export function fitAccessibilityReportToBudget(
   if (serializedAccessibilityChars(report) + treeChars <= maxChars) {
     return report;
   }
-  const emptyWithChecks: AndroidAccessibilityReport = {
-    ...report,
-    findings: [],
-    truncatedFindings: report.totalFindings > 0,
-    ...(report.totalFindings > 0
-      ? { notice: findingsTruncationNotice(0, report.totalFindings, maxChars) }
-      : {}),
-  };
+  const emptyWithChecks = emptyFindingsWithChecks(report, maxChars);
   if (serializedAccessibilityChars(emptyWithChecks) + treeChars > maxChars) {
     return minimalBudgetReport(report, maxChars);
   }

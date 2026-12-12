@@ -10,7 +10,9 @@
 
 import {
   analyzeUiHierarchyAccessibility,
+  emptyFindingsWithChecks,
   fitAccessibilityReportToBudget,
+  minimalBudgetReport,
   serializedAccessibilityChars,
   type AndroidAccessibilityReport,
 } from "./a11y-heuristics.js";
@@ -204,22 +206,14 @@ function chooseTreeShare(
   rawAccessibility: AndroidAccessibilityReport,
   maxChars: number,
 ): number {
-  const emptyWithChecks = fitAccessibilityReportToBudget(
-    { ...rawAccessibility, findings: [] },
-    maxChars,
-    0,
-  );
-  const baseWithChecks = serializedAccessibilityChars(emptyWithChecks);
-  const remaining = Math.max(0, maxChars - baseWithChecks);
-  if (emptyWithChecks.truncatedChecks === true) {
-    return remaining;
-  }
-  if (remaining >= 200) {
+  const withChecks = emptyFindingsWithChecks(rawAccessibility, maxChars);
+  const remainingWithChecks = maxChars - serializedAccessibilityChars(withChecks);
+  if (remainingWithChecks >= 200) {
     return rawAccessibility.findings.length > 0
-      ? Math.max(200, Math.floor(remaining * 0.6))
-      : remaining;
+      ? Math.max(200, Math.floor(remainingWithChecks * 0.6))
+      : remainingWithChecks;
   }
-  const minimal = fitAccessibilityReportToBudget(rawAccessibility, maxChars, maxChars);
+  const minimal = minimalBudgetReport(rawAccessibility, maxChars);
   return Math.max(0, maxChars - serializedAccessibilityChars(minimal));
 }
 

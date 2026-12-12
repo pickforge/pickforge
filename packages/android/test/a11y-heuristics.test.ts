@@ -213,6 +213,32 @@ describe("Android UI tree accessibility heuristics (#358)", () => {
     expect(privateBounds.tree).not.toContain("PRIVATE_BOUND_VALUE");
     expect(JSON.stringify(privateBounds.accessibility)).not.toContain("PRIVATE_BOUND_VALUE");
 
+    // Budget reservation uses the final notice so raising maxChars around the checks threshold
+    // never drops checks while simultaneously shrinking the tree.
+    const manyButtons = hierarchy(
+      Array.from(
+        { length: 100 },
+        (_, i) =>
+          `<node class="android.widget.ImageButton" resource-id="a.b:id/b_${i}" package="a.b" clickable="true" bounds="[0,${i * 20}][20,${i * 20 + 20}]" />`,
+      ).join(""),
+    );
+    let prevOmittedChecksNodes = 0;
+    for (const maxChars of [1_000, 1_487, 1_488, 1_550, 1_650, 2_500]) {
+      const res = compactUiTree(manyButtons, {
+        density: 160,
+        accessibility: true,
+        maxChars,
+      });
+      const a11yChars = JSON.stringify({ accessibility: res.accessibility }, null, 2).length;
+      expect(a11yChars + res.tree.length).toBeLessThanOrEqual(maxChars);
+      if (res.accessibility!.truncatedChecks === true) {
+        expect(res.nodes).toBeGreaterThanOrEqual(prevOmittedChecksNodes);
+        prevOmittedChecksNodes = res.nodes;
+      } else {
+        expect(res.accessibility!.checks).toHaveLength(5);
+      }
+    }
+
     const capped = compactUiTree(
       hierarchy(
         `<node class="android.widget.Button" text="token=${token}" clickable="true" bounds="[0,0][20,20]" />` +
