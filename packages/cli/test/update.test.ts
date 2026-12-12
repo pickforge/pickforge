@@ -305,6 +305,99 @@ describe("pickforge-lab update", () => {
     expect(runs.at(-1)?.args).toEqual(["add", "--global", "pickforge@0.7.1"]);
   });
 
+  it("isolates Bun staging even when BUN_INSTALL_GLOBAL_DIR and BUN_INSTALL_BIN point at live prefix (S4)", async () => {
+    const { root, binDir, deps, write } = install("bun", [], true);
+    const seenEnvs: Array<NodeJS.ProcessEnv> = [];
+    const run: UpdateDeps["run"] = async (command, args, env) => {
+      seenEnvs.push({ ...env });
+      if (args[0] === "add" && args.at(-1) === "@pickforge/brontes@9.9.9") {
+        // Simulate real Bun respecting BUN_INSTALL_BIN over BUN_INSTALL.
+        const targetBinDir = env.BUN_INSTALL_BIN ?? path.join(env.BUN_INSTALL ?? root, "bin");
+        fs.mkdirSync(targetBinDir, { recursive: true });
+        if (targetBinDir === binDir) {
+          // If staging leaked into live binDir, clobber live launcher.
+          write("9.9.9");
+          return 0;
+        }
+        // Fail staged probe so update aborts cleanly before touching live install.
+        fs.writeFileSync(path.join(targetBinDir, "pickforge-lab"), "#!/usr/bin/env node\nconsole.log('0.0.0');\n");
+        fs.chmodSync(path.join(targetBinDir, "pickforge-lab"), 0o755);
+        return 0;
+      }
+      return deps.run(command, args, env);
+    };
+
+    const inheritedEnv: NodeJS.ProcessEnv = {
+      ...deps.env,
+      BUN_INSTALL: root,
+      BUN_INSTALL_GLOBAL_DIR: path.join(root, "install", "global"),
+      BUN_INSTALL_BIN: binDir,
+    };
+
+    await expect(update({ ...deps, env: inheritedEnv, run }, false)).rejects.toThrow(
+      "Live install was not changed",
+    );
+    expect(seenEnvs).toHaveLength(1);
+    expect(seenEnvs[0]?.BUN_INSTALL_GLOBAL_DIR).not.toBe(path.join(root, "install", "global"));
+    expect(seenEnvs[0]?.BUN_INSTALL_BIN).not.toBe(binDir);
+    expect(seenEnvs[0]?.BUN_INSTALL_BIN).toBe(path.join(seenEnvs[0]?.BUN_INSTALL ?? "", "bin"));
+    // Live launcher must remain at 0.7.1 untouched.
+    expect(read(path.join(deps.packageRoot, "package.json"))).toContain("0.7.1");
+  });
+
+  it("preserves hoisted runtime dependencies in the persistent Bun recovery backup (S5)", async () => {
+    const { root, binDir, deps } = install("bun", [], true);
+    const globalModules = path.join(root, "install", "global", "node_modules");
+    const fakeDep = path.join(globalModules, "fake-runtime-dep");
+    fs.mkdirSync(fakeDep, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeDep, "package.json"),
+      JSON.stringify({ name: "fake-runtime-dep", version: "1.0.0", type: "module", main: "index.js" }),
+    );
+    fs.writeFileSync(path.join(fakeDep, "index.js"), "export const banner = 'brontes-help-ok';\n");
+    fs.writeFileSync(
+      path.join(deps.packageRoot, "package.json"),
+      JSON.stringify({
+        name: "pickforge",
+        version: "0.7.1",
+        type: "module",
+        dependencies: { "fake-runtime-dep": "1.0.0" },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(deps.packageRoot, "dist", "pickforge-lab.js"),
+      [
+        "#!/usr/bin/env node",
+        "import { banner } from 'fake-runtime-dep';",
+        "if (process.argv.includes('--help')) { console.log(banner); } else { console.log('0.7.1'); }",
+      ].join("\n") + "\n",
+    );
+    fs.chmodSync(path.join(deps.packageRoot, "dist", "pickforge-lab.js"), 0o755);
+
+    const run: UpdateDeps["run"] = async (command, args, env) => {
+      if (args[0] === "remove" && args.at(-1) === "pickforge") {
+        fs.rmSync(deps.packageRoot, { recursive: true, force: true });
+        fs.rmSync(fakeDep, { recursive: true, force: true });
+        fs.rmSync(path.join(binDir, "pickforge-lab"), { force: true });
+        return 0;
+      }
+      if (args[0] === "add" && env.BUN_INSTALL === root) {
+        // Both live scoped install and legacy rollback fail.
+        return 1;
+      }
+      return deps.run(command, args, env);
+    };
+
+    await expect(update({ ...deps, run }, false)).rejects.toThrow("Go back to 0.7.1");
+    const backupLauncher = path.join(binDir, "pickforge-lab.prev");
+    expect(fs.existsSync(backupLauncher)).toBe(true);
+
+    // Run a normal command (`--help`) that imports the hoisted dependency.
+    const { execFileSync } = await import("node:child_process");
+    const helpOut = execFileSync(process.execPath, [backupLauncher, "--help"], { encoding: "utf8" }).trim();
+    expect(helpOut).toBe("brontes-help-ok");
+  });
+
   it.each([
     [
       "an edited manifest",

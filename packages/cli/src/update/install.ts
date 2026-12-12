@@ -339,10 +339,19 @@ const PACKAGE_BINS = ["brontes-lab", "brontes-mcp", "pickforge-lab", "pickforge-
 
 type RunCommand = (cmd: Command, envOverride?: NodeJS.ProcessEnv) => Promise<void>;
 
+function bunEnv(base: NodeJS.ProcessEnv, root: string): NodeJS.ProcessEnv {
+  return {
+    ...base,
+    BUN_INSTALL: root,
+    BUN_INSTALL_GLOBAL_DIR: path.join(root, "install", "global"),
+    BUN_INSTALL_BIN: path.join(root, "bin"),
+  };
+}
+
 function makeRunner(deps: UpdateDeps, install: Install): RunCommand {
   const command = install.manager;
   return async ({ args, text }, envOverride) => {
-    const baseEnv = command === "bun" ? { ...deps.env, BUN_INSTALL: install.root } : deps.env;
+    const baseEnv = command === "bun" ? bunEnv(deps.env, install.root) : deps.env;
     const env = envOverride === undefined ? baseEnv : { ...baseEnv, ...envOverride };
     let code: number;
     try {
@@ -356,13 +365,85 @@ function makeRunner(deps: UpdateDeps, install: Install): RunCommand {
   };
 }
 
+function packageDepNames(pkgDir: string): string[] {
+  try {
+    const raw = fs.readFileSync(path.join(pkgDir, "package.json"), "utf8");
+    const parsed = JSON.parse(raw) as {
+      dependencies?: Record<string, string>;
+      optionalDependencies?: Record<string, string>;
+      peerDependencies?: Record<string, string>;
+    };
+    return [
+      ...Object.keys(parsed.dependencies ?? {}),
+      ...Object.keys(parsed.optionalDependencies ?? {}),
+      ...Object.keys(parsed.peerDependencies ?? {}),
+    ];
+  } catch {
+    return [];
+  }
+}
+
+function copyDereferenced(src: string, dst: string): void {
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  fs.cpSync(src, dst, {
+    recursive: true,
+    dereference: true,
+    filter: (entry) => {
+      try {
+        fs.statSync(entry);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  });
+}
+
+function localNodeModulesOf(pkgDir: string): string {
+  const parent = path.dirname(pkgDir);
+  return path.basename(parent).startsWith("@") ? path.dirname(parent) : parent;
+}
+
+function resolveDependencyDir(
+  depName: string,
+  fromRealDir: string,
+  parentNodeModules: string,
+): string | undefined {
+  const candidates = [
+    path.join(fromRealDir, "node_modules", depName),
+    path.join(localNodeModulesOf(fromRealDir), depName),
+    path.join(parentNodeModules, depName),
+  ];
+  return candidates.find((candidate) => fs.existsSync(candidate));
+}
+
 function saveLegacyBackup(install: Install): { backupDir: string; launcher: string } {
   const backupDir = path.join(install.binDir, LEGACY_BACKUP_DIR);
   const launcher = path.join(install.binDir, LEGACY_BACKUP_LAUNCHER);
   fs.rmSync(backupDir, { recursive: true, force: true });
   fs.rmSync(launcher, { force: true });
-  fs.cpSync(install.packageRoot, backupDir, { recursive: true });
-  fs.symlinkSync(path.join(backupDir, "dist", "pickforge-lab.js"), launcher);
+
+  const backupModules = path.join(backupDir, "node_modules");
+  const rootDest = path.join(backupModules, install.packageName);
+  const parentNodeModules = localNodeModulesOf(install.packageRoot);
+  copyDereferenced(install.packageRoot, rootDest);
+
+  const copied = new Set<string>([install.packageName]);
+  const queue: string[] = [install.packageRoot];
+  while (queue.length > 0) {
+    const currentSrc = queue.shift()!;
+    const realSrc = fs.realpathSync(currentSrc);
+    for (const depName of packageDepNames(realSrc)) {
+      if (copied.has(depName)) continue;
+      const depSrc = resolveDependencyDir(depName, realSrc, parentNodeModules);
+      if (depSrc === undefined) continue;
+      copied.add(depName);
+      copyDereferenced(depSrc, path.join(backupModules, depName));
+      queue.push(depSrc);
+    }
+  }
+
+  fs.symlinkSync(path.join(rootDest, "dist", "pickforge-lab.js"), launcher);
   return { backupDir, launcher };
 }
 
@@ -390,6 +471,7 @@ function removeConflictingBinLinks(binDir: string): void {
 
 async function stageLegacyReplacement(
   run: RunCommand,
+  deps: UpdateDeps,
   install: Install,
   version: string,
   staging: string,
@@ -397,7 +479,7 @@ async function stageLegacyReplacement(
   const stageRoot = path.join(staging, "pkg-stage");
   fs.mkdirSync(path.join(stageRoot, "bin"), { recursive: true });
   const stagedInstall: Install = { ...install, root: stageRoot, binDir: path.join(stageRoot, "bin") };
-  const envOverride = install.manager === "bun" ? { BUN_INSTALL: stageRoot } : undefined;
+  const envOverride = install.manager === "bun" ? bunEnv(deps.env, stageRoot) : undefined;
   await run(packageCommand(stagedInstall, `${PACKAGE}@${version}`), envOverride);
   const stagedLab = path.join(stageRoot, "bin", "pickforge-lab");
   const reported = await versionOf(process.execPath, [stagedLab]);
@@ -468,7 +550,7 @@ async function installPackage(
     return;
   }
 
-  await stageLegacyReplacement(run, install, version, staging);
+  await stageLegacyReplacement(run, deps, install, version, staging);
   const backup = saveLegacyBackup(install);
   try {
     await run(removeCommand(install, install.packageName));
