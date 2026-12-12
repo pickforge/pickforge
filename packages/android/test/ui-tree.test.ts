@@ -87,7 +87,7 @@ describe("compactUiTree on real fixtures", () => {
     const result = compactUiTree(fixture("compose"));
     expect(lineOf(result.tree, "id=invoice_list")).toContain("scrollable");
     const add = lineOf(result.tree, "id=add_invoice");
-    expect(add).toContain("clickable");
+    expect(add).toMatch(/^ {2}Button id=add_invoice \[248,568\]\[304,624\] clickable$/);
     expect(lineOf(result.tree, 'desc="Add invoice"')).toMatch(/^ {4}TextView "\+"/);
     const card = lineOf(result.tree, "[8,252][312,324]");
     expect(card).toContain("clickable");
@@ -179,6 +179,32 @@ describe("compactUiTree rules", () => {
     const result = compactUiTree(xml, { redact: redactSecrets });
     expect(result.tree).not.toContain("ghp_");
     expect(result.tree).not.toMatch(/alpha|beta|gamma/);
+  });
+
+  it("folds an unlabeled Compose role child into its clickable View container (#387)", () => {
+    const xml = hierarchy(
+      node(
+        'class="android.view.View" resource-id="save_btn" clickable="true" bounds="[10,20][110,60]"',
+        node('class="android.widget.TextView" text="Save" bounds="[20,30][80,50]"') +
+          node('class="android.widget.Button" bounds="[10,20][110,60]"'),
+      ) +
+        // Role child with different bounds (e.g. a small decorative icon) is NOT folded.
+        node(
+          'class="android.view.View" resource-id="card" clickable="true" bounds="[0,100][300,200]"',
+          node('class="android.widget.ImageView" bounds="[10,110][34,134]"') +
+            node('class="android.widget.TextView" text="Details" bounds="[48,110][200,140]"'),
+        ) +
+        // Ambiguous multiple distinct role children are NOT folded.
+        node(
+          'class="android.view.View" resource-id="mixed" clickable="true" bounds="[0,220][300,260]"',
+          node('class="android.widget.Button" bounds="[0,220][300,260]"') +
+            node('class="android.widget.Switch" bounds="[0,220][300,260]"'),
+        ),
+    );
+    const result = compactUiTree(xml);
+    expect(lineOf(result.tree, "id=save_btn")).toBe("Button id=save_btn [10,20][110,60] clickable");
+    expect(lineOf(result.tree, "id=card")).toBe("View id=card [0,100][300,200] clickable");
+    expect(lineOf(result.tree, "id=mixed")).toBe("View id=mixed [0,220][300,260] clickable");
   });
 });
 
