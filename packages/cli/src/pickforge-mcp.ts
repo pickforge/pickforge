@@ -22,7 +22,7 @@ Options:
   process.exit(0);
 }
 
-initTelemetry();
+await initTelemetry();
 
 try {
   const { runMcpServe } = await import("./commands/mcp.js");

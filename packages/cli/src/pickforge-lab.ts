@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { captureFatal, initTelemetry } from "./telemetry.js";
 
-initTelemetry();
+await initTelemetry();
 
 try {
   const { buildProgram } = await import("./program.js");

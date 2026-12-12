@@ -16,9 +16,9 @@ vi.mock("@sentry/node", async (importOriginal) => ({
   flush: vi.fn().mockResolvedValue(true),
 }));
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.clearAllMocks();
-  initTelemetry({});
+  await initTelemetry({});
 });
 
 describe("telemetry opt-in", () => {
@@ -26,7 +26,7 @@ describe("telemetry opt-in", () => {
     "does not initialize or report for %s", async (value) => {
       const env = { PICKFORGE_TELEMETRY: value };
       expect(telemetryEnabled(env)).toBe(false);
-      initTelemetry(env);
+      await initTelemetry(env);
       await captureFatal(new Error("boom"));
       expect(Sentry.init).not.toHaveBeenCalled();
       expect(Sentry.isInitialized()).toBe(false);
@@ -39,7 +39,7 @@ describe("telemetry opt-in", () => {
     "initializes redacted fatal reporting for %s", async (value) => {
       const env = { PICKFORGE_TELEMETRY: value };
       expect(telemetryEnabled(env)).toBe(true);
-      initTelemetry(env);
+      await initTelemetry(env);
       expect(Sentry.init).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
         tracesSampleRate: 0,
         defaultIntegrations: false,
@@ -62,11 +62,11 @@ describe("telemetry opt-in", () => {
     },
   );
 
-  it("honors the legacy name with one warning per process", () => {
+  it("honors the legacy name with one warning per process", async () => {
     const warning = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       for (const value of ["1", "true", "on"]) {
-        initTelemetry({ PICKLAB_TELEMETRY: value });
+        await initTelemetry({ PICKLAB_TELEMETRY: value });
       }
       expect(Sentry.init).toHaveBeenCalledTimes(3);
       for (const value of ["0", "false", "off", "yes", ""]) {
@@ -81,10 +81,10 @@ describe("telemetry opt-in", () => {
   });
 
   it.each(["0"])(
-    "prefers the current name %s over legacy opt-in", (value) => {
+    "prefers the current name %s over legacy opt-in", async (value) => {
       const warning = vi.spyOn(console, "error").mockImplementation(() => {});
       try {
-        initTelemetry({ PICKFORGE_TELEMETRY: value, PICKLAB_TELEMETRY: "1" });
+        await initTelemetry({ PICKFORGE_TELEMETRY: value, PICKLAB_TELEMETRY: "1" });
         expect(Sentry.init).not.toHaveBeenCalled();
         expect(warning).not.toHaveBeenCalled();
       } finally {
@@ -92,6 +92,24 @@ describe("telemetry opt-in", () => {
       }
     },
   );
+
+  it("does not load @sentry/node when telemetry is disabled", async () => {
+    let loaded = false;
+    vi.resetModules();
+    vi.doMock("@sentry/node", () => {
+      loaded = true;
+      return { init: vi.fn(), captureException: vi.fn(), flush: vi.fn() };
+    });
+    try {
+      const mod = await import("../src/telemetry.js");
+      await mod.initTelemetry({});
+      await mod.captureFatal(new Error("boom"));
+      expect(loaded).toBe(false);
+    } finally {
+      vi.doUnmock("@sentry/node");
+      vi.resetModules();
+    }
+  });
 });
 
 describe("scrubEvent", () => {
