@@ -324,19 +324,126 @@ function redactCookieHeaders(text: string): string {
   return out + text.slice(cursor);
 }
 
-export function redactSecrets(text: string): string {
+export interface RedactSecretsOptions {
+  /**
+   * Preserve top-level Android uiautomator `<node ... password="true"|"false">`
+   * flags while still redacting non-boolean values and embedded credentials (#385).
+   * Off by default so generic XML, comments, and CDATA keep redacting `password="false"`.
+   */
+  preserveXmlPasswordFlags?: boolean;
+}
+
+function isBooleanFlag(value: string): boolean {
+  const lower = value.toLowerCase();
+  return lower === "true" || lower === "false";
+}
+
+function skipSpaces(source: string, from: number): number {
+  let i = from;
+  while (i < source.length && /\s/.test(source[i]!)) i++;
+  return i;
+}
+
+function readAttrNameEnd(source: string, from: number): number {
+  let i = from;
+  while (i < source.length && /[A-Za-z0-9_.:-]/.test(source[i]!)) i++;
+  return i;
+}
+
+function scanOneNodeAttr(
+  source: string,
+  nameStart: number,
+  offsets: Set<number>,
+): number {
+  const nameEnd = readAttrNameEnd(source, nameStart);
+  if (nameEnd === nameStart || source[nameEnd] !== "=") {
+    return Math.max(nameEnd, nameStart + 1);
+  }
+  const quote = source[nameEnd + 1];
+  if (quote !== '"' && quote !== "'") return nameEnd + 1;
+  const valEnd = source.indexOf(quote, nameEnd + 2);
+  if (valEnd < 0) return source.length;
+  if (
+    source.slice(nameStart, nameEnd).toLowerCase() === "password" &&
+    isBooleanFlag(source.slice(nameEnd + 2, valEnd))
+  ) {
+    offsets.add(nameStart);
+  }
+  return valEnd + 1;
+}
+
+function scanNodeAttributes(
+  source: string,
+  from: number,
+  offsets: Set<number>,
+): number {
+  let i = from;
+  while (i < source.length) {
+    i = skipSpaces(source, i);
+    if (i >= source.length) return i;
+    if (source[i] === ">") return i + 1;
+    if (source[i] === "/" && source[i + 1] === ">") return i + 2;
+    i = scanOneNodeAttr(source, i, offsets);
+  }
+  return i;
+}
+
+/**
+ * Single O(N) forward pass that collects the start offsets of top-level
+ * `password="true"|"false"` attributes inside `<node ...>` elements while
+ * skipping XML comments and CDATA sections.
+ */
+function collectXmlNodePasswordFlagOffsets(source: string): Set<number> {
+  const offsets = new Set<number>();
+  let i = 0;
+  while (i < source.length) {
+    const next = source.indexOf("<", i);
+    if (next < 0) break;
+    if (source.startsWith("<!--", next)) {
+      const end = source.indexOf("-->", next + 4);
+      i = end < 0 ? source.length : end + 3;
+    } else if (source.startsWith("<![CDATA[", next)) {
+      const end = source.indexOf("]]>", next + 9);
+      i = end < 0 ? source.length : end + 3;
+    } else if (
+      source.slice(next, next + 5).toLowerCase() === "<node" &&
+      next + 5 < source.length &&
+      /\s/.test(source[next + 5]!)
+    ) {
+      i = scanNodeAttributes(source, next + 6, offsets);
+    } else {
+      i = next + 1;
+    }
+  }
+  return offsets;
+}
+
+export function redactSecrets(
+  text: string,
+  options: RedactSecretsOptions = {},
+): string {
   let result = redactCookieHeaders(text);
   // JSON fields first so `"authorization": "..."` keeps its quoting; the
   // header rule then only sees unquoted `Authorization:` lines.
   result = result.replace(JSON_FIELD_RE, `$1"${REPLACEMENT}"`);
   result = result.replace(AUTHORIZATION_HEADER_RE, `$1${REPLACEMENT}`);
-  result = result.replace(ASSIGNMENT_RE, (_match, prefix, value) => {
-    const quote = value[0];
-    if (quote === '"' || quote === "'") {
-      return `${prefix}${quote}${REPLACEMENT}${quote}`;
-    }
-    return `${prefix}${REPLACEMENT}`;
-  });
+  const preservedOffsets =
+    options.preserveXmlPasswordFlags === true
+      ? collectXmlNodePasswordFlagOffsets(result)
+      : undefined;
+  result = result.replace(
+    ASSIGNMENT_RE,
+    (match, prefix: string, value: string, offset: number) => {
+      const quote = value[0];
+      if (quote === '"' || quote === "'") {
+        if (preservedOffsets?.has(offset) === true) {
+          return match;
+        }
+        return `${prefix}${quote}${REPLACEMENT}${quote}`;
+      }
+      return `${prefix}${REPLACEMENT}`;
+    },
+  );
   result = result.replace(BEARER_VALUE_RE, `$1${REPLACEMENT}`);
   result = result.replace(JWT_RE, REPLACEMENT);
   result = result.replace(QUERY_VALUE_RE, `$1${REPLACEMENT}`);

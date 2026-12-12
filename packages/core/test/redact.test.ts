@@ -65,11 +65,44 @@ describe("redactSecrets", () => {
     );
   });
 
-  it("preserves quote delimiters for quoted XML attributes", () => {
+  it("preserves quote delimiters for quoted XML attributes and redacts generic XML password flags by default", () => {
     expect(redactSecrets('<node password="false" text="ok" />')).toBe(
       '<node password="[REDACTED]" text="ok" />',
     );
+    expect(redactSecrets('<![CDATA[<node password="false" />]]>')).toBe(
+      '<![CDATA[<node password="[REDACTED]" />]]>',
+    );
     expect(redactSecrets("token='abc'")).toBe("token='[REDACTED]'");
+    expect(redactSecrets("DB_PASSWORD=false")).toBe("DB_PASSWORD=[REDACTED]");
+    expect(redactSecrets('export password="false"')).toBe('export password="[REDACTED]"');
+    expect(redactSecrets('{"sessionId":"false"}')).toBe('{"sessionId":"[REDACTED]"}');
+  });
+
+  it("keeps password flags intact in raw uiautomator XML when opted in while still redacting secrets and CDATA (#385)", () => {
+    const rawUiTree = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<hierarchy rotation="0">',
+      '  <node index="0" text="Sign in" resource-id="com.example:id/title" class="android.widget.TextView" password="false" enabled="true" bounds="[0,0][1080,120]" />',
+      '  <node index="1" text="Authorization: Bearer super-secret-jwt" resource-id="com.example:id/input" class="android.widget.EditText" password="true" enabled="true" bounds="[0,120][1080,240]" />',
+      '  <node index="2" text="export password=\'false\'" password="false" />',
+      '  <!-- <node password="false" /> -->',
+      '  <![CDATA[<node password="false" />]]>',
+      "</hierarchy>",
+    ].join("\n");
+    const redacted = redactSecrets(rawUiTree, { preserveXmlPasswordFlags: true });
+    expect(redacted).toContain('class="android.widget.TextView" password="false"');
+    expect(redacted).toContain('class="android.widget.EditText" password="true"');
+    expect(redacted).not.toContain("super-secret-jwt");
+    expect(redacted).toContain('text="Authorization: [REDACTED]"');
+    expect(redacted).toContain('text="export password=\'[REDACTED]\'" password="false"');
+    expect(redacted).toContain('<!-- <node password="[REDACTED]" /> -->');
+    expect(redacted).toContain('<![CDATA[<node password="[REDACTED]" />]]>');
+    expect(
+      redactSecrets('<node password="hunter2" />', { preserveXmlPasswordFlags: true }),
+    ).toBe('<node password="[REDACTED]" />');
+    expect(
+      redactSecrets('export password="false"', { preserveXmlPasswordFlags: true }),
+    ).toBe('export password="[REDACTED]"');
   });
 
   it("redacts every pair in Cookie headers", () => {
