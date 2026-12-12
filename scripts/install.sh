@@ -8,8 +8,8 @@
 # npm package with that package manager instead.
 #
 # The signed update.json names the release and the SHA-256 of each file.
-# Its signature is checked when minisign is installed;
-# BRONTES_INSTALL_REQUIRE_SIGNATURE=1 makes that check required.
+# When minisign is installed, update.json must have a valid signature;
+# BRONTES_INSTALL_REQUIRE_SIGNATURE=1 also makes minisign required.
 # Never uses sudo.
 set -eu
 
@@ -20,6 +20,8 @@ RELEASES_URL="https://github.com/pickforge/pickforge/releases"
 BUNDLE_COMMANDS="brontes brontes-viewer brontes-lab brontes-mcp pickforge pickforge-viewer pickforge-lab pickforge-mcp"
 
 warned_legacy_envs=""
+manifest_file=""
+manifest_dir=""
 warn_legacy_env() {
   legacy_name="$1"
   current_name="$2"
@@ -260,12 +262,13 @@ install_rust_binary() {
   install_env RELEASE_BASE_URL
   release_base_url="${env_value:-${RELEASES_URL}/download/v${version}}"
   temp_dir="$(mktemp -d "${bin_dir}/.brontes-install.XXXXXX")"
-  trap 'rm -rf "${temp_dir}"' EXIT HUP INT TERM
+  trap 'rm -rf "${temp_dir}" ${manifest_dir:+"${manifest_dir}"}' EXIT HUP INT TERM
 
   echo "Installing Rust brontes ${version} for ${target}..."
   download_file "${release_base_url}/${asset}" "${temp_dir}/${asset}"
   download_file "${release_base_url}/${asset}.sha256" "${temp_dir}/${asset}.sha256"
   verify_checksum "${temp_dir}/${asset}" "${temp_dir}/${asset}.sha256"
+  [ "${manifest_file}" = "" ] || check_manifest_asset "${asset}" "${temp_dir}/${asset}" || exit 1
   chmod 0755 "${temp_dir}/${asset}"
   probe_version "${temp_dir}/${asset}" "Rust binary" "brontes ${version}" "pickforge ${version}"
   # Two files, not links: `brontes-lab update` replaces each one in place.
@@ -281,11 +284,12 @@ install_viewer_binary() {
   [ "${target}" = "linux-x86_64" ] || return 0
   asset="brontes-viewer-linux-x86_64"
   temp_dir="$(mktemp -d "${bin_dir}/.brontes-viewer-install.XXXXXX")"
-  trap 'rm -rf "${temp_dir}"' EXIT HUP INT TERM
+  trap 'rm -rf "${temp_dir}" ${manifest_dir:+"${manifest_dir}"}' EXIT HUP INT TERM
   echo "Installing brontes-viewer ${version} for ${target}..."
   download_file "${release_base_url}/${asset}" "${temp_dir}/${asset}"
   download_file "${release_base_url}/${asset}.sha256" "${temp_dir}/${asset}.sha256"
   verify_checksum "${temp_dir}/${asset}" "${temp_dir}/${asset}.sha256"
+  [ "${manifest_file}" = "" ] || check_manifest_asset "${asset}" "${temp_dir}/${asset}" || exit 1
   chmod 0755 "${temp_dir}/${asset}"
   probe_version "${temp_dir}/${asset}" viewer "brontes-viewer ${version}" "pickforge-viewer ${version}"
   cp "${temp_dir}/${asset}" "${temp_dir}/pickforge-viewer"
@@ -296,10 +300,37 @@ install_viewer_binary() {
   echo "brontes-viewer ${version} installed at ${bin_dir}/brontes-viewer and ${bin_dir}/pickforge-viewer."
 }
 
+# Prints the version in package.json of the npm tarball $1.
+tarball_version() {
+  tar -xzOf "$1" package/package.json 2>/dev/null \
+    | sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*$/\1/p' | head -n 1
+}
+
 install_package() {
   resolve_package_spec
   check_node_version
   resolve_runtime
+  case "${runtime}" in
+    bun|npm) ;;
+    *)
+      fail "unsupported BRONTES_INSTALL_RUNTIME \"${runtime}\" (expected bun or npm)"
+      ;;
+  esac
+  # A signature that applies is checked before the package manager runs.
+  signature_policy
+  manifest_version=""
+  if [ "${verify_signature}" = 1 ]; then
+    manifest_dir="$(mktemp -d)"
+    temp_dir="${manifest_dir}"
+    trap 'rm -rf "${manifest_dir}"' EXIT HUP INT TERM
+    if [ "${tarball}" != "" ]; then
+      manifest_version="$(tarball_version "${tarball}")"
+      [ "${manifest_version}" != "" ] || fail "could not read the version of ${tarball}"
+    fi
+    fetch_manifest "${manifest_version}"
+    manifest_version="${version}"
+    [ "${tarball}" != "" ] || package_spec="@pickforge/brontes@${version}"
+  fi
   case "${runtime}" in
     bun)
       install_with_bun
@@ -307,13 +338,17 @@ install_package() {
     npm)
       install_with_npm
       ;;
-    *)
-      fail "unsupported BRONTES_INSTALL_RUNTIME \"${runtime}\" (expected bun or npm)"
-      ;;
   esac
   verify_typescript_install
+  if [ "${manifest_version}" != "" ] && [ "${version}" != "${manifest_version}" ]; then
+    fail "installed brontes-lab ${version} is not ${manifest_version}, the release that update.json names"
+  fi
   install_rust_binary
   install_viewer_binary
+  if [ "${manifest_dir}" != "" ]; then
+    rm -rf "${manifest_dir}"
+    trap - EXIT HUP INT TERM
+  fi
 }
 
 # --- standalone installs ----------------------------------------------------
@@ -331,58 +366,89 @@ manifest_field() {
       exit
     }
     inside && index($0, "}") { exit }
-  ' "${temp_dir}/update.json"
+  ' "${manifest_file}"
 }
 
-# Downloads update.json and checks its signature. Sets version.
+# Sets verify_signature to 1 when the signature of update.json is checked:
+# when minisign is installed, or when BRONTES_INSTALL_REQUIRE_SIGNATURE=1.
+signature_policy() {
+  install_env REQUIRE_SIGNATURE
+  verify_signature=0
+  if command -v minisign >/dev/null 2>&1; then
+    verify_signature=1
+  elif [ "${env_value}" = 1 ]; then
+    fail "minisign is not installed, and a signature is required"
+  fi
+}
+
+# Downloads update.json into temp_dir and checks its signature when that
+# applies. Sets version and manifest_file. With $1, update.json must name that
+# release, and without BRONTES_INSTALL_RELEASE_BASE_URL it comes from its tag.
 fetch_manifest() {
+  expected_version="${1:-}"
+  signature_policy
   install_env RELEASE_BASE_URL
   release_base_url="${env_value}"
-  manifest_url="${release_base_url:-${RELEASES_URL}/latest/download}/update.json"
-  download_file "${manifest_url}" "${temp_dir}/update.json" \
+  if [ "${release_base_url}" != "" ]; then
+    manifest_url="${release_base_url}/update.json"
+  elif [ "${expected_version}" != "" ]; then
+    manifest_url="${RELEASES_URL}/download/v${expected_version}/update.json"
+  else
+    manifest_url="${RELEASES_URL}/latest/download/update.json"
+  fi
+  manifest_file="${temp_dir}/update.json"
+  download_file "${manifest_url}" "${manifest_file}" \
     || fail "could not download ${manifest_url}"
-  version="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*$/\1/p' "${temp_dir}/update.json" | head -n 1)"
+  version="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*$/\1/p' "${manifest_file}" | head -n 1)"
   case "${version}" in
     ""|*[!0-9.]*|.*|*.|*..*)
       fail "update.json does not name a release version"
       ;;
   esac
+  if [ "${expected_version}" != "" ] && [ "${version}" != "${expected_version}" ]; then
+    fail "update.json names ${version}, not ${expected_version}"
+  fi
   # The files of a release come from its tag, so a newer release cannot mix in.
   release_base_url="${release_base_url:-${RELEASES_URL}/download/v${version}}"
 
-  install_env REQUIRE_SIGNATURE
-  require_signature="${env_value}"
-  if ! download_file "${release_base_url}/update.json.minisig" "${temp_dir}/update.json.minisig" 2>/dev/null; then
-    [ "${require_signature}" != 1 ] || fail "update.json.minisig is missing, and a signature is required"
-    echo "warning: update.json.minisig is missing; only the SHA-256 values are checked" >&2
+  if [ "${verify_signature}" != 1 ]; then
+    echo "note: install minisign to check the signature of update.json; only the SHA-256 values are checked" >&2
     return 0
   fi
-  if ! command -v minisign >/dev/null 2>&1; then
-    [ "${require_signature}" != 1 ] || fail "minisign is not installed, and a signature is required"
-    echo "note: install minisign to check the signature of update.json; only the SHA-256 values are checked"
-    return 0
-  fi
-  if ! minisign -V -q -P "${UPDATE_PUBLIC_KEY}" -m "${temp_dir}/update.json" -x "${temp_dir}/update.json.minisig"; then
+  download_file "${release_base_url}/update.json.minisig" "${manifest_file}.minisig" 2>/dev/null \
+    || fail "update.json.minisig is missing, and a signature is required"
+  if ! minisign -V -q -P "${UPDATE_PUBLIC_KEY}" -m "${manifest_file}" -x "${manifest_file}.minisig"; then
     fail "the signature of update.json does not match the Brontes release key"
   fi
   echo "update.json of ${version} has a valid signature."
 }
 
+# Checks a downloaded asset against the size and SHA-256 that update.json names.
+check_manifest_asset() {
+  asset="$1"
+  file="$2"
+  expected_sha256="$(manifest_field "${asset}" sha256)"
+  expected_size="$(manifest_field "${asset}" size)"
+  if [ "${#expected_sha256}" -ne 64 ]; then
+    echo "error: update.json of ${version} has no ${asset}" >&2
+    return 1
+  fi
+  actual_size="$(wc -c < "${file}" | tr -d ' ')"
+  if [ "$(sha256_file "${file}")" != "${expected_sha256}" ] || [ "${actual_size}" != "${expected_size}" ]; then
+    echo "error: ${asset} does not match update.json" >&2
+    return 1
+  fi
+}
+
 # Downloads one asset of the release and checks it against update.json and its .sha256.
 fetch_asset() {
   asset="$1"
-  expected_sha256="$(manifest_field "${asset}" sha256)"
-  expected_size="$(manifest_field "${asset}" size)"
-  [ "${#expected_sha256}" -eq 64 ] || fail "update.json of ${version} has no ${asset}"
   download_file "${release_base_url}/${asset}" "${temp_dir}/${asset}" \
     || fail "could not download ${release_base_url}/${asset}"
   download_file "${release_base_url}/${asset}.sha256" "${temp_dir}/${asset}.sha256" \
     || fail "could not download ${release_base_url}/${asset}.sha256"
   verify_checksum "${temp_dir}/${asset}" "${temp_dir}/${asset}.sha256" || exit 1
-  actual_size="$(wc -c < "${temp_dir}/${asset}" | tr -d ' ')"
-  if [ "$(sha256_file "${temp_dir}/${asset}")" != "${expected_sha256}" ] || [ "${actual_size}" != "${expected_size}" ]; then
-    fail "${asset} does not match update.json"
-  fi
+  check_manifest_asset "${asset}" "${temp_dir}/${asset}" || exit 1
 }
 
 # Replaces one command in bin with a link, in one rename.
@@ -391,10 +457,36 @@ link_command() {
   link_target="$2"
   # mv would move the link into a directory, or a link to one.
   if [ -d "${bin_dir}/${name}" ]; then
-    fail "${bin_dir}/${name} is a directory"
+    echo "error: ${bin_dir}/${name} is a directory" >&2
+    return 1
   fi
-  ln -s "${link_target}" "${temp_dir}/link-${name}"
-  mv -f "${temp_dir}/link-${name}" "${bin_dir}/${name}"
+  ln -s "${link_target}" "${temp_dir}/link-${name}" || return 1
+  mv -f "${temp_dir}/link-${name}" "${bin_dir}/${name}" || return 1
+}
+
+# Moves the staged bundle into place, links its commands and runs brontes-lab
+# from bin. It returns 1 at the first step that fails.
+activate_bundle() {
+  mv "${staged}" "${bundle_dir}" || return 1
+  for name in ${BUNDLE_COMMANDS}; do
+    link_command "${name}" "../lib/brontes/bin/${name}" || return 1
+  done
+  probe_version "${bin_dir}/brontes-lab" "brontes-lab in ${bin_dir}" "${version}" || return 1
+}
+
+# Puts back the commands kept in temp_dir/prev-bin and the previous bundle.
+restore_bundle() {
+  for name in ${BUNDLE_COMMANDS}; do
+    if [ -e "${temp_dir}/prev-bin/${name}" ] || [ -L "${temp_dir}/prev-bin/${name}" ]; then
+      mv -f "${temp_dir}/prev-bin/${name}" "${bin_dir}/${name}"
+    else
+      rm -f "${bin_dir}/${name}"
+    fi
+  done
+  rm -rf "${bundle_dir}"
+  if [ -e "${bundle_dir}.prev" ] || [ -L "${bundle_dir}.prev" ]; then
+    mv "${bundle_dir}.prev" "${bundle_dir}"
+  fi
 }
 
 install_bundle() {
@@ -419,17 +511,27 @@ install_bundle() {
   probe_version "${staged}/bin/brontes-viewer" "brontes-viewer" "brontes-viewer ${version}" "pickforge-viewer ${version}" || exit 1
   probe_version "${staged}/bin/brontes-lab" "brontes-lab" "${version}" || exit 1
 
+  # Every command must be able to become a link, and the old ones are kept,
+  # before the install changes.
+  [ -w "${bin_dir}" ] || fail "cannot write to ${bin_dir}"
+  mkdir "${temp_dir}/prev-bin"
+  for name in ${BUNDLE_COMMANDS}; do
+    [ ! -d "${bin_dir}/${name}" ] || fail "${bin_dir}/${name} is a directory"
+    if [ -e "${bin_dir}/${name}" ] || [ -L "${bin_dir}/${name}" ]; then
+      cp -RPp "${bin_dir}/${name}" "${temp_dir}/prev-bin/${name}" \
+        || fail "could not keep a copy of ${bin_dir}/${name}"
+    fi
+  done
+
+  # The swap, the links and the live check succeed together, or all go back.
   rm -rf "${bundle_dir}.prev"
   if [ -e "${bundle_dir}" ] || [ -L "${bundle_dir}" ]; then
     mv "${bundle_dir}" "${bundle_dir}.prev"
   fi
-  if ! mv "${staged}" "${bundle_dir}"; then
-    [ ! -e "${bundle_dir}.prev" ] || mv "${bundle_dir}.prev" "${bundle_dir}"
-    fail "could not move the bundle to ${bundle_dir}"
+  if ! activate_bundle; then
+    restore_bundle
+    fail "Brontes ${version} could not be installed; the previous install was put back"
   fi
-  for name in ${BUNDLE_COMMANDS}; do
-    link_command "${name}" "../lib/brontes/bin/${name}"
-  done
   rm -rf "${bundle_dir}.prev" "${temp_dir}"
   trap - EXIT HUP INT TERM
   lab_bin="${bin_dir}/brontes-lab"

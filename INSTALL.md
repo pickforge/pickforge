@@ -18,8 +18,8 @@ curl -fsSL https://pickforge.dev/install.sh | sh
 
 The installer needs no Node.js, npm or bun. It reads the signed `update.json`
 of the latest GitHub release and checks each download against its SHA-256
-value. When `minisign` is installed, it also checks the signature;
-`BRONTES_INSTALL_REQUIRE_SIGNATURE=1` makes that check required.
+value. When `minisign` is installed, `update.json` must have a valid
+signature. `BRONTES_INSTALL_REQUIRE_SIGNATURE=1` also makes `minisign` required.
 
 - Linux x86_64: it installs the standalone bundle into `~/.local/lib/brontes`
   and links `brontes`, `brontes-lab`, `brontes-mcp`, `brontes-viewer` and

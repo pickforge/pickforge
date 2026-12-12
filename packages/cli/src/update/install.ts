@@ -822,24 +822,33 @@ async function installBundle(
     }
     await probeBundle(next, release.version);
 
+    const links = missingCommandLinks(install, marker.commands ?? BUNDLE_COMMANDS);
+
     // The new bundle runs. Only now does anything of the install change.
+    // The swap, the new links and the live check succeed together, or all go back.
     const previous = `${install.bundleRoot}.prev`;
     fs.rmSync(previous, { recursive: true, force: true });
     fs.renameSync(install.bundleRoot, previous);
+    const linked: string[] = [];
     try {
       fs.renameSync(next, install.bundleRoot);
+      for (const { link, target } of links) {
+        fs.symlinkSync(target, link);
+        linked.push(link);
+      }
+      const live = await versionOf(path.join(install.binDir, "brontes-lab"));
+      if (live !== release.version) {
+        throw new Error(`after the update, brontes-lab reported "${live}"; expected "${release.version}"`);
+      }
     } catch (error) {
+      for (const link of linked) {
+        fs.rmSync(link, { force: true });
+      }
+      if (fs.lstatSync(install.bundleRoot, { throwIfNoEntry: false }) !== undefined) {
+        fs.renameSync(install.bundleRoot, path.join(staging, "failed"));
+      }
       fs.renameSync(previous, install.bundleRoot);
-      throw new Error(`the new bundle could not take the place of ${install.bundleRoot}: ${message(error)}`);
-    }
-    linkBundleCommands(install, marker.commands ?? BUNDLE_COMMANDS);
-    const live = await versionOf(path.join(install.binDir, "brontes-lab"));
-    if (live !== release.version) {
-      fs.renameSync(install.bundleRoot, path.join(staging, "failed"));
-      fs.renameSync(previous, install.bundleRoot);
-      throw new Error(
-        `after the update, brontes-lab reported "${live}"; expected "${release.version}". ${from} was put back`,
-      );
+      throw new Error(`${message(error)}. ${from} was put back`);
     }
     return { status: "updated", from, to: release.version, kept: [previous], skipped: [] };
   } finally {
@@ -863,12 +872,21 @@ async function probeBundle(bundleRoot: string, version: string): Promise<void> {
   }
 }
 
-/** Links each command of the bundle from `<root>/bin` that is not there yet. */
-function linkBundleCommands(install: BundleInstall, commands: string[]): void {
+/**
+ * The links to add in `<root>/bin` for the commands of the bundle that are not
+ * there yet. It throws, before anything changes, when a command is a folder.
+ */
+function missingCommandLinks(install: BundleInstall, commands: string[]): Array<{ link: string; target: string }> {
+  const links: Array<{ link: string; target: string }> = [];
   for (const name of commands) {
     const link = path.join(install.binDir, name);
-    if (fs.lstatSync(link, { throwIfNoEntry: false }) === undefined) {
-      fs.symlinkSync(path.join("..", "lib", "brontes", "bin", name), link);
+    const stat = fs.lstatSync(link, { throwIfNoEntry: false });
+    if (stat?.isDirectory() === true) {
+      throw new Error(`${link} is a directory, so the ${name} command cannot go there`);
+    }
+    if (stat === undefined) {
+      links.push({ link, target: path.join("..", "lib", "brontes", "bin", name) });
     }
   }
+  return links;
 }

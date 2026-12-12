@@ -90,6 +90,8 @@ let suiteDir: string;
 let tarball: string;
 let npmCache: string;
 let releaseBaseUrl: string;
+// A minisign that accepts every signature, first on the PATH of npm and bun installs.
+let signerBin: string;
 
 function makeCase(name: string): { home: string; dir: string } {
   const dir = path.join(suiteDir, name);
@@ -109,7 +111,7 @@ function writeExecutable(file: string, contents: string): void {
 }
 
 function baseEnv(home: string, extra: Record<string, string> = {}): Record<string, string> {
-  return {
+  const env: Record<string, string> = {
     HOME: home,
     PICKFORGE_HOME: path.join(home, ".pickforge", "lab"),
     PICKFORGE_INSTALL_RELEASE_BASE_URL: releaseBaseUrl,
@@ -118,6 +120,21 @@ function baseEnv(home: string, extra: Record<string, string> = {}): Record<strin
     npm_config_prefer_offline: "true",
     ...extra,
   };
+  env.PATH = [signerBin, env.PATH].join(path.delimiter);
+  return env;
+}
+
+/** Writes update.json of `version` for the assets in `releaseDir`, and a signature unless `signed` is false. */
+function writeManifest(releaseDir: string, version: string, signed = true): void {
+  const manifest = spawnSync(
+    process.execPath,
+    [path.join(repoRoot, "scripts", "update-manifest.mjs"), releaseDir, version],
+    { encoding: "utf8" },
+  );
+  expect(manifest.status, manifest.stderr).toBe(0);
+  if (signed) {
+    fs.writeFileSync(path.join(releaseDir, "update.json.minisig"), "signature\n");
+  }
 }
 
 function hasBun(): boolean {
@@ -141,7 +158,10 @@ beforeAll(async () => {
 
   const releaseDir = path.join(suiteDir, "release");
   writeRelease(releaseDir, cliVersion);
+  writeManifest(releaseDir, cliVersion);
   releaseBaseUrl = pathToFileURL(releaseDir).href;
+  signerBin = path.join(suiteDir, "signer-bin");
+  writeExecutable(path.join(signerBin, "minisign"), "#!/bin/sh\nexit 0\n");
 
   const packDir = path.join(suiteDir, "pack");
   fs.mkdirSync(packDir, { recursive: true });
@@ -177,6 +197,7 @@ describe("install.sh", () => {
       });
       const result = await run("sh", [installScript], { cwd: dir, env });
       expect(result.code, describeFailure(result)).toBe(0);
+      expect(result.stdout).toContain(`update.json of ${cliVersion} has a valid signature.`);
       expect(result.stdout).toContain(
         `brontes-lab ${cliVersion} and brontes-mcp installed.`,
       );
@@ -221,6 +242,9 @@ describe("install.sh", () => {
         rustAsset,
       );
       fs.writeFileSync(`${rustAsset}.sha256`, `${"0".repeat(64)}  brontes-linux-x86_64\n`);
+      for (const name of ["update.json", "update.json.minisig"]) {
+        fs.copyFileSync(path.join(fileURLToPath(releaseBaseUrl), name), path.join(badReleaseDir, name));
+      }
 
       const result = await run("sh", [installScript], {
         cwd: dir,
@@ -250,6 +274,12 @@ describe("install.sh", () => {
     if (failure === "version") writeExecutable(viewer, "#!/bin/sh\nprintf '%s\\n' 'pickforge-viewer 0.0.0'\n");
     const hash = failure === "checksum" ? "0".repeat(64) : createHash("sha256").update(fs.readFileSync(viewer)).digest("hex");
     fs.writeFileSync(`${viewer}.sha256`, `${hash}  brontes-viewer-linux-x86_64\n`);
+    if (failure === "version") {
+      // update.json names these bytes, so the version check is what fails.
+      fs.copyFileSync(viewer, path.join(assets, "pickforge-viewer-linux-x86_64"));
+      fs.copyFileSync(`${viewer}.sha256`, path.join(assets, "pickforge-viewer-linux-x86_64.sha256"));
+      writeManifest(assets, cliVersion);
+    }
     const result = await run("sh", [installScript], { cwd: dir, env: baseEnv(home, {
       PICKFORGE_INSTALL_FROM_TARBALL: tarball, PICKFORGE_INSTALL_RUNTIME: "npm",
       PICKFORGE_INSTALL_RELEASE_BASE_URL: pathToFileURL(assets).href, npm_config_prefix: prefix,
@@ -474,6 +504,28 @@ describe("install.sh", () => {
     NETWORK_TIMEOUT,
   );
 
+  it("fails closed before npm runs when a required signature is missing", async () => {
+    const { home, dir } = makeCase("sh-npm-unsigned");
+    const prefix = path.join(dir, "prefix");
+    const release = path.join(dir, "release");
+    writeRelease(release, cliVersion);
+    writeManifest(release, cliVersion, false);
+    const result = await run("sh", [installScript], {
+      cwd: dir,
+      env: baseEnv(home, {
+        BRONTES_INSTALL_FROM_TARBALL: tarball,
+        BRONTES_INSTALL_RUNTIME: "npm",
+        BRONTES_INSTALL_REQUIRE_SIGNATURE: "1",
+        BRONTES_INSTALL_RELEASE_BASE_URL: pathToFileURL(release).href,
+        npm_config_prefix: prefix,
+      }),
+    });
+    expect(result.code, describeFailure(result)).toBe(1);
+    expect(result.stderr).toContain("update.json.minisig is missing, and a signature is required");
+    expect(result.stdout).not.toContain("Installing");
+    expect(fs.existsSync(prefix)).toBe(false);
+  });
+
   it("fails closed when the tarball override points nowhere", async () => {
     const { home, dir } = makeCase("sh-missing-tarball");
     const result = await run("sh", [installScript], {
@@ -572,7 +624,7 @@ describe("install.sh standalone install", () => {
 
     const first = await install();
     expect(first.code, describeFailure(first)).toBe(0);
-    expect(first.stderr).toContain("update.json.minisig is missing; only the SHA-256 values are checked");
+    expect(first.stderr).toContain("note: install minisign to check the signature of update.json");
     expect(first.stdout).toContain("Brontes 1.2.3 installed");
     expect(first.stdout).toContain(`note: ${path.join(prefix, "bin")} is not on your PATH`);
     expect(marker()).toBe("1.2.3");
@@ -605,7 +657,7 @@ describe("install.sh standalone install", () => {
   it.each([
     ["the bundle does not match update.json", "does not match update.json"],
     ["the new brontes-lab does not start", 'downloaded brontes-lab reported "broken"; expected "1.3.0"'],
-    ["the signature is required but missing", "update.json.minisig is missing, and a signature is required"],
+    ["the signature is required but minisign is missing", "minisign is not installed, and a signature is required"],
   ])("leaves the installed bundle as it was when %s", async (failure, error) => {
     const { release, prefix, install, marker, reported, leftovers } = standalone(`bundle-keep-${failure.replace(/\W+/g, "-")}`);
     expect((await install()).code).toBe(0);
@@ -629,14 +681,67 @@ describe("install.sh standalone install", () => {
     expect(leftovers()).toEqual([]);
   });
 
+  it("puts the previous bundle and commands back when a command cannot be linked", async () => {
+    const { dir, release, prefix, tools, install, marker, reported, leftovers } = standalone("bundle-rollback");
+    expect((await install()).code).toBe(0);
+    const bin = path.join(prefix, "bin");
+    fs.rmSync(path.join(bin, "pickforge-viewer"));
+    fs.rmSync(path.join(bin, "brontes"));
+    writeExecutable(path.join(bin, "brontes"), versionScript("pickforge 1.2.3"));
+    fs.rmSync(release, { recursive: true });
+    writeBundleRelease(release, "1.3.0");
+    const expectPrevious = async (): Promise<void> => {
+      expect(marker()).toBe("1.2.3");
+      expect(await reported("brontes-lab")).toBe("1.2.3");
+      expect(fs.lstatSync(path.join(bin, "brontes")).isFile()).toBe(true);
+      expect(fs.existsSync(path.join(bin, "pickforge-viewer"))).toBe(false);
+      expect(leftovers()).toEqual([]);
+    };
+
+    // A directory where a command goes stops the install before the swap.
+    fs.rmSync(path.join(bin, "pickforge-mcp"));
+    fs.mkdirSync(path.join(bin, "pickforge-mcp"));
+    const blocked = await install();
+    expect(blocked.code, describeFailure(blocked)).toBe(1);
+    expect(blocked.stderr).toContain(`${path.join(bin, "pickforge-mcp")} is a directory`);
+    await expectPrevious();
+    fs.rmdirSync(path.join(bin, "pickforge-mcp"));
+
+    // A link that fails after the swap puts the bundle and every command back.
+    const fakeBin = path.join(dir, "fake-bin");
+    writeExecutable(
+      path.join(fakeBin, "ln"),
+      `#!/bin/sh\ncase "$*" in *link-pickforge-mcp) echo "ln: No space left on device" >&2; exit 1 ;; esac\nexec ${path.join(tools, "ln")} "$@"\n`,
+    );
+    const failed = await install({ PATH: `${fakeBin}:${tools}` });
+    expect(failed.code, describeFailure(failed)).toBe(1);
+    expect(failed.stderr).toContain("Brontes 1.3.0 could not be installed; the previous install was put back");
+    await expectPrevious();
+    expect(fs.existsSync(path.join(bin, "pickforge-mcp"))).toBe(false);
+
+    // The install is still 1.2.3, so a retry installs 1.3.0.
+    const retry = await install();
+    expect(retry.code, describeFailure(retry)).toBe(0);
+    expect(marker()).toBe("1.3.0");
+    expect(await reported("pickforge-viewer")).toBe("pickforge-viewer 1.3.0");
+  });
+
   it("checks update.json with minisign against the release key, and fails closed", async () => {
     const { dir, release, prefix, tools, install } = standalone("bundle-signature");
-    fs.writeFileSync(path.join(release, "update.json.minisig"), "signature\n");
     const fakeBin = path.join(dir, "fake-bin");
     const log = path.join(dir, "minisign.log");
     const releaseKey = /export const UPDATE_PUBLIC_KEY = "([^"]+)"/.exec(
       fs.readFileSync(path.join(cliPackageDir, "src", "update", "release.ts"), "utf8"),
     )?.[1];
+
+    // With minisign installed, a missing signature stops the install.
+    recorder(path.join(fakeBin, "minisign"), log, 0);
+    const unsigned = await install({ PATH: `${fakeBin}:${tools}` });
+    expect(unsigned.code, describeFailure(unsigned)).toBe(1);
+    expect(unsigned.stderr).toContain("update.json.minisig is missing, and a signature is required");
+    expect(fs.existsSync(path.join(prefix, "lib", "brontes"))).toBe(false);
+    expect(fs.existsSync(log)).toBe(false);
+    fs.writeFileSync(path.join(release, "update.json.minisig"), "signature\n");
 
     const unchecked = await install({ BRONTES_INSTALL_REQUIRE_SIGNATURE: "1" });
     expect(unchecked.code, describeFailure(unchecked)).toBe(1);

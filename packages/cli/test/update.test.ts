@@ -758,6 +758,50 @@ describe("standalone bundle update", () => {
     expect(marker(bundleRoot)).toBe("0.7.1");
   });
 
+  it("puts the old bundle and commands back when a link cannot be added", async () => {
+    const { root, binDir, bundleRoot, packageRoot } = bundleInstall();
+    const before = fs.readdirSync(binDir).sort();
+    const { fetch, publicKey } = bundleRelease(bundleArchive());
+    const deps = bundleDeps(fetch, publicKey, packageRoot);
+    const symlink = fs.symlinkSync.bind(fs);
+    const failing = path.join(binDir, "pickforge-viewer");
+    let failed = false;
+    const spy = vi.spyOn(fs, "symlinkSync").mockImplementation((target, link) => {
+      if (link === failing) {
+        failed = true;
+        throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+      }
+      symlink(target, link);
+    });
+    try {
+      await expect(update(deps, false)).rejects.toThrow("ENOSPC: no space left on device. 0.7.1 was put back");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(failed).toBe(true);
+    expect(marker(bundleRoot)).toBe("0.7.1");
+    expect(fs.existsSync(`${bundleRoot}.prev`)).toBe(false);
+    expect(fs.readdirSync(binDir).sort()).toEqual(before);
+    expect(leftovers(root)).toEqual([]);
+
+    // The install is still 0.7.1, so a retry updates it.
+    expect(await update(deps, false)).toMatchObject({ status: "updated", from: "0.7.1", to: "9.9.9" });
+    expect(fs.readlinkSync(path.join(binDir, "pickforge-mcp"))).toBe(path.join("..", "lib", "brontes", "bin", "pickforge-mcp"));
+  });
+
+  it("stops before the swap when a command in bin is a directory", async () => {
+    const { binDir, bundleRoot, packageRoot } = bundleInstall();
+    fs.mkdirSync(path.join(binDir, "pickforge-mcp"));
+    const { fetch, publicKey } = bundleRelease(bundleArchive());
+
+    await expect(update(bundleDeps(fetch, publicKey, packageRoot), false)).rejects.toThrow(
+      `${path.join(binDir, "pickforge-mcp")} is a directory`,
+    );
+    expect(marker(bundleRoot)).toBe("0.7.1");
+    expect(fs.existsSync(`${bundleRoot}.prev`)).toBe(false);
+    expect(fs.existsSync(path.join(binDir, "pickforge"))).toBe(false);
+  });
+
   it("refuses a bundle release whose signature is from another key", async () => {
     const { bundleRoot, packageRoot } = bundleInstall();
     const { fetch } = bundleRelease(bundleArchive());
