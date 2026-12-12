@@ -657,6 +657,8 @@ describe("DevTools evidence recorder", () => {
       'Arg #0: "{\\"\\\\u006ftp\\":730995,\\"message\\":\\"[truncated]';
     const truncatedEscapedWsText =
       'Arg #0: "{\\"otp\\"\\t:\\n730996\\r,\\"message\\":\\"[truncated]';
+    const truncatedTwiceEncodedText =
+      `Arg #0: ${JSON.stringify(JSON.stringify('{"otp"\t:\n730997\r,"message":"ok"}')).slice(0, -3)}`;
 
     await evidence.beforeForward(call(1, "get_console_message", { msgid: 3 }));
     await evidence.afterResponse(
@@ -725,12 +727,16 @@ describe("DevTools evidence recorder", () => {
     await evidence.afterResponse(
       response(16, { content: [{ type: "text", text: truncatedEscapedWsText }] }),
     );
+    await evidence.beforeForward(call(17, "get_console_message", { msgid: 19 }));
+    await evidence.afterResponse(
+      response(17, { content: [{ type: "text", text: truncatedTwiceEncodedText }] }),
+    );
 
     const records = await actions();
     const [manifest] = await listRuns(projectDir);
     const runDir = path.join(projectDir, ".picklab", "runs", manifest!.runId);
     const detailed = records.filter((r) => r.tool === "chrome_devtools/get_console_message");
-    expect(detailed).toHaveLength(16);
+    expect(detailed).toHaveLength(17);
     const bodies = detailed.map((r) =>
       fs.readFileSync(path.join(runDir, r.textArtifacts![0]!.path!), "utf8"),
     );
@@ -738,7 +744,7 @@ describe("DevTools evidence recorder", () => {
       "112233", "445566", "223344", "556677", "334455", "667788", "778899",
       "998877", "665544", "887766", "554433", "776655", "443322",
       "665511", "332211", "554411", "221100", "119988", "889911", "123123", "456456",
-      "730991", "730992", "730993", "730995", "730996",
+      "730991", "730992", "730993", "730995", "730996", "730997",
     ]) {
       for (const body of bodies) {
         expect(body).not.toContain(leaked);

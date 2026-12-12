@@ -412,12 +412,13 @@ function skipJsonString(
   while (i < text.length) {
     budget.remaining -= 1;
     if (budget.remaining < 0) return -1;
-    const ch = text[i];
+    const ch = text[i]!;
     if (ch === "\\") {
       i += 2;
       continue;
     }
     if (ch === '"') return i;
+    if (ch.charCodeAt(0) < 0x20) return -1;
     i += 1;
   }
   return -1;
@@ -512,6 +513,86 @@ function tryRedactQuotedCandidate(
   return replaced === undefined || replaced === slice ? undefined : replaced;
 }
 
+const INCOMPLETE_UNICODE_TAIL_RE = /\\u[0-9a-f]{0,3}$/i;
+
+function findControlCharOrEnd(
+  text: string,
+  start: number,
+  budget: ScanBudget,
+): number {
+  for (let i = start; i < text.length; i += 1) {
+    if (--budget.remaining < 0) return -1;
+    if (text.charCodeAt(i) < 0x20) return i;
+  }
+  return text.length;
+}
+
+function trimIncompleteJsonEscape(raw: string): string {
+  let end = raw.length;
+  let slashes = 0;
+  while (end - 1 - slashes > 0 && raw[end - 1 - slashes] === "\\") {
+    slashes += 1;
+  }
+  if (slashes % 2 === 1) end -= 1;
+  const candidate = raw.slice(0, end);
+  const uni = INCOMPLETE_UNICODE_TAIL_RE.exec(candidate);
+  if (uni === null) return candidate;
+  let uniSlashes = 0;
+  while (
+    uni.index - 1 - uniSlashes > 0 &&
+    candidate[uni.index - 1 - uniSlashes] === "\\"
+  ) {
+    uniSlashes += 1;
+  }
+  return uniSlashes % 2 === 0 ? candidate.slice(0, uni.index) : candidate;
+}
+
+function tryRedactTruncatedQuotedString(
+  value: string,
+  start: number,
+  depth: number,
+  budget: ScanBudget,
+): { replaced: string; limit: number } | undefined {
+  const limit = findControlCharOrEnd(value, start + 1, budget);
+  if (limit < 0) return undefined;
+  const raw = value.slice(start, limit);
+  if (!ESCAPED_QUOTE_RE.test(raw)) return undefined;
+  const repaired = trimIncompleteJsonEscape(raw);
+  const decoded = decodeJsonKey(`${repaired}"`);
+  if (decoded === undefined) return undefined;
+  const redacted = redactStructuredString(decoded, depth + 1);
+  if (redacted === decoded) return undefined;
+  return { replaced: JSON.stringify(redacted).slice(0, -1), limit };
+}
+
+interface QuotedReplacement {
+  replaced: string;
+  nextCursor: number;
+}
+
+function matchQuotedReplacement(
+  value: string,
+  pos: number,
+  depth: number,
+  budget: ScanBudget,
+): QuotedReplacement | undefined {
+  if (value[pos] !== '"') return undefined;
+  const end = skipJsonString(value, pos, budget);
+  if (budget.remaining < 0) return undefined;
+  if (end < 0) {
+    const truncated = tryRedactTruncatedQuotedString(value, pos, depth, budget);
+    return truncated === undefined
+      ? undefined
+      : { replaced: truncated.replaced, nextCursor: truncated.limit };
+  }
+  const replaced = tryRedactQuotedCandidate(value, pos, end, depth);
+  // Leave the closing quote at `end` for the next iteration so a prose quote
+  // cannot consume the opening quote of a following argument (even with space).
+  return replaced === undefined
+    ? undefined
+    : { replaced: replaced.slice(0, -1), nextCursor: end };
+}
+
 function redactQuotedJsonStrings(
   value: string,
   depth: number,
@@ -521,17 +602,12 @@ function redactQuotedJsonStrings(
   let out = "";
   let cursor = 0;
   for (let i = 0; i < value.length; i += 1) {
-    if (value[i] !== '"') continue;
-    const end = skipJsonString(value, i, budget);
+    const match = matchQuotedReplacement(value, i, depth, budget);
     if (budget.remaining < 0) return `${out}${value.slice(cursor, i)}[REDACTED]`;
-    if (end < 0) continue;
-    const replaced = tryRedactQuotedCandidate(value, i, end, depth);
-    if (replaced === undefined) continue;
-    // Leave the closing quote at `end` for the next iteration so a prose quote
-    // cannot consume the opening quote of a following argument (even with space).
-    out += value.slice(cursor, i) + replaced.slice(0, -1);
-    cursor = end;
-    i = end - 1;
+    if (match === undefined) continue;
+    out += value.slice(cursor, i) + match.replaced;
+    cursor = match.nextCursor;
+    i = match.nextCursor - 1;
   }
   return cursor === 0 ? value : out + value.slice(cursor);
 }
