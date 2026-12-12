@@ -500,7 +500,7 @@ function redactRawJsonContainers(
   return cursor === 0 ? value : out + value.slice(cursor);
 }
 
-const ESCAPED_QUOTE_RE = /\\["u]/i;
+const ESCAPED_QUOTE_RE = /\\(?:"|u0022)/i;
 
 const SIMPLE_JSON_ESCAPES: Readonly<Record<string, string>> = {
   '"': '"',
@@ -936,10 +936,10 @@ function redactStructuredString(value: string, depth = 0): string {
   }
   const budget: ScanBudget = { remaining: MAX_EMBEDDED_JSON_SCAN_STEPS };
   const afterRaw = redactRawJsonContainers(value, depth, budget);
-  const afterQuoted = redactQuotedJsonStrings(afterRaw, depth, budget);
-  const afterTruncatedRaw = redactTruncatedRawJsonSecrets(afterQuoted, budget);
+  const afterTruncatedRaw = redactTruncatedRawJsonSecrets(afterRaw, budget);
+  const afterQuoted = redactQuotedJsonStrings(afterTruncatedRaw, depth, budget);
   const afterTruncatedEscaped = redactTruncatedEscapedJsonSecrets(
-    afterTruncatedRaw,
+    afterQuoted,
     budget,
   );
   return redactSecrets(afterTruncatedEscaped);
