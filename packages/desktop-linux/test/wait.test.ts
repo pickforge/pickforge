@@ -3,8 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { listWindows } from "../src/apps.js";
+import { startXvfb, stopXvfb } from "../src/display.js";
+import { pngPixelDigest } from "../src/png.js";
+import { screenshot } from "../src/screenshot.js";
+import { findOnPath } from "../src/util.js";
 import { acquireHumanLease, checkHumanLeaseBusy, createSession, HumanControlActiveError, ObservationTimeoutError } from "@pickforge/lab-core";
 import { desktopWait } from "../src/wait.js";
+import { captureX11RgbDigest, parseSetupScreen } from "../src/x11-capture.js";
 import { encodePng } from "./png-fixture.js";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pickforge-wait-"));
@@ -54,17 +59,23 @@ it("treats a hung capture as timeout instead of a subprocess error", async () =>
 
 it("times out when comparison itself overruns the remaining budget", async () => {
   const baseline = path.join(tmp, "base.png");
-  fs.writeFileSync(baseline, encodePng(1, 1, rgb(4, 4, 4)));
+  const called = path.join(tmp, "converter-called");
+  // Include a tRNS chunk so pngPixelDigest takes the ImageMagick fallback path
+  // and exercises subprocess timeout handling.
+  fs.writeFileSync(
+    baseline,
+    encodePng(1, 1, rgb(4, 4, 4), [{ type: "tRNS", data: Buffer.alloc(6) }]),
+  );
   const binDir = writeCapture(
     `for a in "$@"; do out="$a"; done\n/bin/cp "${baseline}" "$out"`,
   );
   writeBin(
     "bin/convert",
-    "/bin/sleep 20\nexit 1",
+    `: > "${called}"\n/bin/sleep 20\nexit 1`,
   );
   writeBin(
     "bin/magick",
-    "/bin/sleep 20\nexit 1",
+    `: > "${called}"\n/bin/sleep 20\nexit 1`,
   );
   const result = await desktopWait({
     display: ":219",
@@ -73,6 +84,7 @@ it("times out when comparison itself overruns the remaining budget", async () =>
     env: { PATH: binDir },
   });
   expect(result.reason).toBe("timeout");
+  expect(fs.existsSync(called)).toBe(true);
 });
 
 it("redacts secrets in the returned window name", async () => {
@@ -181,3 +193,95 @@ it("keeps a slow capture that ends within the wait", async () => {
   const result = await desktopWait({ display: ":219", mode: { type: "changed", baselinePath: baseline }, timeoutMs: 10_000, env, sessionId: id });
   expect(result).toMatchObject({ reason: "changed", samples: 1 });
 }, 20_000);
+
+it.skipIf(findOnPath("Xvfb") === null)("digests a live Xvfb framebuffer directly over X11 without screenshot or ImageMagick tools", async () => {
+  const logDir = path.join(tmp, "xvfb-logs");
+  fs.mkdirSync(logDir, { recursive: true });
+  const disp = await startXvfb({ width: 320, height: 240, logDir });
+  try {
+    const x11Digest = await captureX11RgbDigest(disp.display, { timeoutMs: 5_000 });
+    expect(x11Digest).toMatch(/^[0-9a-f]{64}$/);
+    const stable = await desktopWait({
+      display: disp.display,
+      mode: { type: "stable", stableMs: 150 },
+      timeoutMs: 5_000,
+      env: { PATH: "" },
+    });
+    expect(stable.reason).toBe("stable");
+    expect(stable.samples).toBeGreaterThanOrEqual(2);
+    if (findOnPath("import") !== null) {
+      const shotPath = path.join(tmp, "live-shot.png");
+      await screenshot({ display: disp.display, outPath: shotPath, tool: "import", countWindows: false });
+      expect(await pngPixelDigest(shotPath)).toBe(x11Digest);
+    }
+    const rgbPng = path.join(tmp, "rgb8.png");
+    fs.writeFileSync(rgbPng, encodePng(2, 1, Buffer.from([1, 2, 3, 4, 5, 6])));
+    expect(await pngPixelDigest(rgbPng, { env: { PATH: "" } })).toMatch(/^[0-9a-f]{64}$/);
+
+    // Regression: if X11 sees a transient changed frame (A) while confirmation
+    // screenshot sees baseline (B), never cache A as baseline-equivalent.
+    const frameB = path.join(tmp, "frame-b.png");
+    const frameA = path.join(tmp, "frame-a.png");
+    const countFile = path.join(tmp, "confirm-count");
+    fs.writeFileSync(frameB, encodePng(1, 1, rgb(9, 9, 9)));
+    fs.writeFileSync(frameA, encodePng(1, 1, rgb(1, 1, 1)));
+    const bin = writeCapture([
+      `for a in "$@"; do out="$a"; done`,
+      `n=$(cat "${countFile}" 2>/dev/null || echo 0)`,
+      `n=$((n + 1)); echo "$n" > "${countFile}"`,
+      `if [ "$n" -eq 1 ]; then /bin/cp "${frameB}" "$out"; else /bin/cp "${frameA}" "$out"; fi`,
+    ].join("\n"));
+    const changed = await desktopWait({
+      display: disp.display,
+      mode: { type: "changed", baselinePath: frameB },
+      timeoutMs: 3_000,
+      env: toolEnv(bin),
+    });
+    expect(changed).toMatchObject({ reason: "changed", samples: 2 });
+  } finally {
+    await stopXvfb(disp.pid);
+  }
+}, 20_000);
+
+it("accepts TrueColor (class 4) X11 visuals and falls back on DirectColor (class 5)", () => {
+  const makeSetupReply = (visualClass: number): Buffer => {
+    // 40-byte header + 8-byte pixmap format + 40-byte screen + 8-byte depth + 24-byte visual = 120 bytes
+    const buf = Buffer.alloc(120);
+    buf[0] = 1; // success
+    buf.writeUInt16LE(0, 24); // vendorLen = 0
+    buf[28] = 1; // screenCount = 1
+    buf[29] = 1; // formatCount = 1
+    buf[30] = 0; // imageByteOrder = LSBFirst
+    // Format entry at offset 40: depth=24, bpp=32
+    buf[40] = 24;
+    buf[41] = 32;
+    // Screen at offset 48: root=1, width=320, height=240, rootVisual=0x21, rootDepth=24, depthCount=1
+    buf.writeUInt32LE(1, 48);
+    buf.writeUInt16LE(320, 48 + 20);
+    buf.writeUInt16LE(240, 48 + 22);
+    buf.writeUInt32LE(0x21, 48 + 32);
+    buf[48 + 38] = 24;
+    buf[48 + 39] = 1;
+    // Depth at offset 88: depth=24, visualCount=1
+    buf[88] = 24;
+    buf.writeUInt16LE(1, 88 + 2);
+    // Visual at offset 96: visualId=0x21, class, bitsPerRgb=8, R/G/B masks
+    buf.writeUInt32LE(0x21, 96);
+    buf[96 + 4] = visualClass;
+    buf[96 + 5] = 8;
+    buf.writeUInt32LE(0x00ff_0000, 96 + 8);
+    buf.writeUInt32LE(0x0000_ff00, 96 + 12);
+    buf.writeUInt32LE(0x0000_00ff, 96 + 16);
+    return buf;
+  };
+  expect(parseSetupScreen(makeSetupReply(4))).toEqual({
+    root: 1,
+    width: 320,
+    height: 240,
+    msbFirst: false,
+    rShift: 16,
+    gShift: 8,
+    bShift: 0,
+  });
+  expect(parseSetupScreen(makeSetupReply(5))).toBeUndefined();
+});
