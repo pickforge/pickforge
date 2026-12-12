@@ -61,6 +61,10 @@ const state = {
   token: "",
   status: "connecting",
   mode: "thumbnail",
+  hidden: false,
+  connGen: 0,
+  windowInFlight: false,
+  windowDesiredMode: undefined,
   rfb: null,
   socket: null,
   attempts: 0,
@@ -134,7 +138,8 @@ function showLabel() {
   document.title = [title, label, TITLE].filter((part) => part !== "").join(" \u00b7 ");
   element("label-title").textContent = title === "" ? label : title;
   element("label-id").textContent = title === "" ? "" : sessionId;
-  element("label").hidden = title === "" && label === "";
+  element("label").hidden = false;
+  element("restore-title").textContent = title === "" ? (label === "" ? TITLE : label) : title;
   element("caption-title").textContent = title === "" ? label : title;
   element("caption-id").textContent = title === "" || sessionId === "" ? "" : ` \u00b7 ${sessionId}`;
   element("caption").hidden = title === "" && label === "";
@@ -189,6 +194,7 @@ function setStatus(status) {
 }
 
 function stopConnection() {
+  state.connGen += 1;
   clearTimeout(state.retryTimer);
   state.retryTimer = undefined;
   const rfb = state.rfb;
@@ -211,6 +217,7 @@ function finish(status) {
 }
 
 function scheduleRetry(delayMs, status) {
+  if (state.hidden || FINAL_STATES.has(state.status)) return;
   setStatus(status);
   clearTimeout(state.retryTimer);
   state.retryTimer = setTimeout(connect, delayMs);
@@ -226,7 +233,7 @@ function onSocketClose(socket, code) {
   if (state.socket !== socket) return;
   state.rfb = null;
   state.socket = null;
-  if (FINAL_STATES.has(state.status)) return;
+  if (state.hidden || FINAL_STATES.has(state.status)) return;
   if (code === CLOSE_CODES.sessionEnded) {
     finish("ended");
   } else if (code === CLOSE_CODES.shuttingDown) {
@@ -249,6 +256,8 @@ function retryWithBackoff() {
  * restarted bridge has a new token and a new port, so ask before retrying.
  */
 async function probeThenRetry() {
+  if (state.hidden || FINAL_STATES.has(state.status)) return;
+  const gen = state.connGen;
   setStatus(state.connectedOnce ? "reconnecting" : "connecting");
   let response;
   try {
@@ -260,7 +269,7 @@ async function probeThenRetry() {
   } catch {
     response = null;
   }
-  if (FINAL_STATES.has(state.status)) return;
+  if (gen !== state.connGen || state.hidden || FINAL_STATES.has(state.status)) return;
   if (response === null) {
     state.probeFailures += 1;
     if (state.probeFailures >= MAX_PROBE_FAILURES) {
@@ -311,7 +320,9 @@ function configure(rfb) {
 
 function connect() {
   state.retryTimer = undefined;
-  if (FINAL_STATES.has(state.status)) return;
+  if (state.hidden || FINAL_STATES.has(state.status)) return;
+  if (state.socket !== null || state.rfb !== null) stopConnection();
+  state.connGen += 1;
   const url = `ws://${location.host}/websockify?token=${encodeURIComponent(state.token)}`;
   // Our own socket, handed to noVNC, so the page sees the close code.
   const socket = new WebSocket(url);
@@ -336,8 +347,7 @@ function validSize(size) {
   return validDimension(size.width) && validDimension(size.height);
 }
 
-/** Ask the bridge to resize the window; fall back to resizeTo elsewhere. */
-async function requestWindow(mode) {
+async function sendWindowRequest(mode) {
   let response;
   try {
     response = await fetch(`/api/launches/${state.launchId}/window`, {
@@ -356,7 +366,7 @@ async function requestWindow(mode) {
     finish("expired");
     return;
   }
-  if (!response.ok) return;
+  if (!response.ok || state.windowDesiredMode !== undefined) return;
   const body = await response.json().catch(() => null);
   if (body === null || body.applied === true || !validSize(body.size)) return;
   window.resizeTo(
@@ -365,9 +375,49 @@ async function requestWindow(mode) {
   );
 }
 
+/** Serialize window resize requests so an older Hide never overrides a newer Show. */
+async function requestWindow(mode) {
+  state.windowDesiredMode = mode;
+  if (state.windowInFlight) return;
+  state.windowInFlight = true;
+  try {
+    while (state.windowDesiredMode !== undefined) {
+      const next = state.windowDesiredMode;
+      state.windowDesiredMode = undefined;
+      await sendWindowRequest(next);
+    }
+  } finally {
+    state.windowInFlight = false;
+  }
+}
+
+function setHidden(hidden) {
+  if (hidden && state.mode !== "thumbnail") return;
+  if (state.hidden === hidden) return;
+  state.hidden = hidden;
+  writeStored("hidden", hidden ? "1" : "");
+  if (hidden) {
+    document.body.dataset.hidden = "true";
+    element("restore").hidden = false;
+    // Stop VNC streaming immediately, but keep the lightweight session-title poll
+    // alive so the bridge does not idle-shut-down while the restore pill is open.
+    stopConnection();
+    void requestWindow("hidden");
+    return;
+  }
+  delete document.body.dataset.hidden;
+  element("restore").hidden = true;
+  void requestWindow("thumbnail");
+  if (!FINAL_STATES.has(state.status) && state.token !== "") {
+    setStatus("connecting");
+    connect();
+  }
+}
+
 function setMode(mode, resize) {
   state.mode = mode;
   document.body.dataset.mode = mode;
+  if (mode !== "thumbnail" && state.hidden) setHidden(false);
   element("toolbar").hidden = mode !== "expanded";
   element("shield").title = mode === "expanded" ? "" : "Expand";
   writeStored("mode", mode);
@@ -381,10 +431,19 @@ function onShieldEvent(event) {
   if (event.type === "click" && state.mode === "thumbnail") setMode("expanded", true);
 }
 
+function isHideShortcut(event) {
+  if (state.mode !== "thumbnail" || event.repeat) return false;
+  if (event.ctrlKey || event.altKey || event.metaKey) return false;
+  return event.key.toLowerCase() === "h";
+}
+
 function onKeyDown(event) {
   if (event.key === "Escape" && state.mode === "expanded") {
     event.preventDefault();
     setMode("thumbnail", true);
+  } else if (isHideShortcut(event)) {
+    event.preventDefault();
+    setHidden(!state.hidden);
   }
 }
 
@@ -402,14 +461,23 @@ function start() {
   }
   document.addEventListener("keydown", onKeyDown);
   element("collapse").addEventListener("click", () => setMode("thumbnail", true));
+  element("hide").addEventListener("click", (event) => {
+    event.stopPropagation();
+    setHidden(true);
+  });
+  element("restore").addEventListener("click", () => setHidden(false));
   if (state.token === "") {
     setStatus("expired");
     return;
   }
   const restored = readStored("mode") === "expanded" ? "expanded" : "thumbnail";
   setMode(restored, restored === "expanded");
-  setStatus("connecting");
-  connect();
+  if (restored === "thumbnail" && readStored("hidden") === "1") {
+    setHidden(true);
+  } else {
+    setStatus("connecting");
+    connect();
+  }
   scheduleTitlePoll();
 }
 

@@ -11,7 +11,7 @@ pub const MAX_LINE: usize = 64 * 1024;
 /// Host/viewer protocol version checked by `detectNativeViewer` alongside `--version`.
 /// Bump whenever CLI flags, events, or commands change so a source CLI build never
 /// accepts an older release binary that reports the same package version (#491).
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -71,6 +71,14 @@ pub enum Event {
     /// The pointer moved into or left the thumbnail.
     Hover {
         inside: bool,
+    },
+    /// The thumbnail was hidden to its restore pill or shown again (#534).
+    Hidden {
+        hidden: bool,
+    },
+    /// The user requested hiding or showing the entire PiP stack (#534).
+    StackHiddenRequested {
+        hidden: bool,
     },
 }
 
@@ -159,6 +167,10 @@ pub enum Command {
     SetTitle {
         title: Option<String>,
     },
+    /// Hide or show the thumbnail, pausing capture while hidden (#534).
+    SetHidden {
+        hidden: bool,
+    },
     /// An agent click completed at this session pixel.
     Pulse {
         x: u32,
@@ -245,6 +257,12 @@ pub fn parse_command(line: &[u8]) -> Result<Command, ParseError> {
         "clearAttention" => Command::ClearAttention,
         "setTitle" => Command::SetTitle {
             title: title(object.get("title"))?,
+        },
+        "setHidden" => Command::SetHidden {
+            hidden: object
+                .get("hidden")
+                .and_then(Value::as_bool)
+                .ok_or(ParseError::BadField("hidden"))?,
         },
         "control" => control(object)?,
         "pulse" => Command::Pulse {
@@ -817,6 +835,37 @@ mod tests {
         assert_eq!(
             parse_command(long_id.as_bytes()),
             Err(ParseError::BadField("leaseId"))
+        );
+    }
+
+    #[test]
+    fn parses_set_hidden_and_encodes_hidden_event() {
+        assert_eq!(
+            parse_command(br#"{"cmd":"setHidden","hidden":true}"#),
+            Ok(Command::SetHidden { hidden: true })
+        );
+        assert_eq!(
+            parse_command(br#"{"cmd":"setHidden","hidden":false}"#),
+            Ok(Command::SetHidden { hidden: false })
+        );
+        for bad in [
+            r#"{"cmd":"setHidden"}"#,
+            r#"{"cmd":"setHidden","hidden":"true"}"#,
+            r#"{"cmd":"setHidden","hidden":1}"#,
+        ] {
+            assert_eq!(
+                parse_command(bad.as_bytes()),
+                Err(ParseError::BadField("hidden")),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            encode_event(&Event::Hidden { hidden: true }),
+            "{\"event\":\"hidden\",\"hidden\":true}\n"
+        );
+        assert_eq!(
+            encode_event(&Event::Hidden { hidden: false }),
+            "{\"event\":\"hidden\",\"hidden\":false}\n"
         );
     }
 

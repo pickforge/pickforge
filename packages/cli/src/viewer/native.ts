@@ -16,7 +16,7 @@ export const nativeViewerVersion = (() => {
  * same package version (#491). Must match `PROTOCOL_VERSION` in
  * `crates/pickforge-viewer/src/protocol.rs`.
  */
-export const nativeViewerProtocolVersion = 2;
+export const nativeViewerProtocolVersion = 3;
 
 /** Run one bounded probe against a candidate `pickforge-viewer` binary. */
 async function probeMatches(

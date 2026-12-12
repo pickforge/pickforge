@@ -61,6 +61,7 @@ export interface ViewerFakes {
   stateFile: string;
   calls(): Array<Record<string, unknown>>;
   setState(state: FakeHyprlandState): void;
+  setClientsSequence(snapshots: unknown[][]): void;
   setBrowser(behavior: FakeBrowserBehavior): void;
   installViewer(behavior?: FakeViewerBehavior): string;
   cueViewer(event: Record<string, unknown>): void;
@@ -70,20 +71,33 @@ export interface ViewerFakes {
 
 const HYPRCTL_SOURCE = `
 const fs = require("node:fs");
-const [callsLog, stateFile, clientsFile] = __PATHS__;
+const [callsLog, stateFile, clientsFile, , , , clientsQueueFile] = __PATHS__;
 const args = process.argv.slice(2);
-fs.appendFileSync(callsLog, JSON.stringify({ tool: "hyprctl", args, xdg: process.env.XDG_RUNTIME_DIR, sig: process.env.HYPRLAND_INSTANCE_SIGNATURE }) + "\\n");
 const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
 const rest = args[0] === "--instance" ? args.slice(2) : args;
 if (rest[0] === "-j") {
   const what = rest[1];
   if (what === "clients") {
-    process.stdout.write(fs.existsSync(clientsFile) ? fs.readFileSync(clientsFile, "utf8") : "[]");
+    let payload = fs.existsSync(clientsFile) ? fs.readFileSync(clientsFile, "utf8") : "[]";
+    if (fs.existsSync(clientsQueueFile)) {
+      const queue = JSON.parse(fs.readFileSync(clientsQueueFile, "utf8"));
+      if (Array.isArray(queue) && queue.length > 0) {
+        payload = JSON.stringify(queue.shift());
+        fs.writeFileSync(clientsFile, payload);
+        if (queue.length > 0) fs.writeFileSync(clientsQueueFile, JSON.stringify(queue));
+        else fs.rmSync(clientsQueueFile, { force: true });
+      }
+    }
+    fs.appendFileSync(callsLog, JSON.stringify({ tool: "hyprctl", args, xdg: process.env.XDG_RUNTIME_DIR, sig: process.env.HYPRLAND_INSTANCE_SIGNATURE, emptyClients: payload.trim() === "[]" }) + "\\n");
+    process.stdout.write(payload);
+    process.exit(0);
   } else {
+    fs.appendFileSync(callsLog, JSON.stringify({ tool: "hyprctl", args, xdg: process.env.XDG_RUNTIME_DIR, sig: process.env.HYPRLAND_INSTANCE_SIGNATURE }) + "\\n");
     process.stdout.write(JSON.stringify(state[what] ?? {}));
+    process.exit(0);
   }
-  process.exit(0);
 }
+fs.appendFileSync(callsLog, JSON.stringify({ tool: "hyprctl", args, xdg: process.env.XDG_RUNTIME_DIR, sig: process.env.HYPRLAND_INSTANCE_SIGNATURE }) + "\\n");
 if (rest[0] === "eval") {
   if (state.evalDelayMs !== undefined) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, state.evalDelayMs);
   if (state.evalFailOn !== undefined && rest[1].includes(state.evalFailOn)) {
@@ -167,7 +181,11 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
 let seen = 0;
 setInterval(() => {
   const cues = fs.readFileSync(cuesFile, "utf8").split("\\n").filter(Boolean);
-  while (seen < cues.length) emit(JSON.parse(cues[seen++]));
+  while (seen < cues.length) {
+    const cue = JSON.parse(cues[seen++]);
+    if (cue.targetClass !== undefined && cue.targetClass !== cls) continue;
+    emit(cue);
+  }
 }, 25);
 if (behavior.exitAfterMs !== undefined) setTimeout(() => process.exit(0), behavior.exitAfterMs);
 `;
@@ -183,7 +201,8 @@ export function createViewerFakes(root: string): ViewerFakes {
   const cuesFile = path.join(root, "viewer-cues.jsonl");
   fs.writeFileSync(viewerFile, "{}");
   fs.writeFileSync(cuesFile, "");
-  const paths = JSON.stringify([callsLog, stateFile, clientsFile, behaviorFile, viewerFile, cuesFile]);
+  const clientsQueueFile = path.join(root, "clients-queue.json");
+  const paths = JSON.stringify([callsLog, stateFile, clientsFile, behaviorFile, viewerFile, cuesFile, clientsQueueFile]);
   fs.writeFileSync(callsLog, "");
   fs.writeFileSync(stateFile, "{}");
   fs.writeFileSync(behaviorFile, "{}");
@@ -206,6 +225,7 @@ export function createViewerFakes(root: string): ViewerFakes {
         .filter((line) => line !== "")
         .map((line) => JSON.parse(line) as Record<string, unknown>),
     setState: (state) => fs.writeFileSync(stateFile, JSON.stringify(state)),
+    setClientsSequence: (snapshots) => fs.writeFileSync(clientsQueueFile, JSON.stringify(snapshots)),
     setBrowser: (behavior) => fs.writeFileSync(behaviorFile, JSON.stringify(behavior)),
     installViewer: (behavior = {}) => {
       fs.writeFileSync(viewerFile, JSON.stringify(behavior));

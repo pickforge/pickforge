@@ -89,6 +89,11 @@ impl<S: Sink> Controller<S> {
         self.grant.is_some()
     }
 
+    /// True while waiting for the host to answer a Take control request.
+    pub fn taking(&self) -> bool {
+        self.take_sent.is_some()
+    }
+
     /// True while input may reach the session from this window mode.
     pub fn forwarding(&self, mode: Mode) -> bool {
         self.controlling() && mode != Mode::Thumbnail

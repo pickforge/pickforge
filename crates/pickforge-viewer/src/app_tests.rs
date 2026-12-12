@@ -513,3 +513,66 @@ fn redraw_without_damage_repaints_the_whole_window() {
     app.draw();
     assert_eq!(app.canvas, painted);
 }
+
+#[test]
+fn hiding_thumbnail_immediately_pauses_capture_and_restores_on_show() {
+    let mut app = app_with(Some("desk-1a2b3c \u{b7} my-app"), Some("Checkout flow"));
+    app.size = PhysicalSize::new(384, 240);
+    app.relayout();
+    assert!(!app.user_hidden);
+    assert!(!app.control.is_paused());
+
+    app.on_command(Command::SetHidden { hidden: true });
+    assert!(app.user_hidden);
+    assert!(
+        app.control.is_paused(),
+        "hiding immediately pauses X11 capture"
+    );
+    assert_eq!(
+        app.hover_change(true),
+        None,
+        "hidden card ignores hover notifications"
+    );
+
+    app.on_command(Command::SetHidden { hidden: false });
+    assert!(!app.user_hidden);
+    assert!(
+        !app.control.is_paused(),
+        "showing immediately resumes X11 capture"
+    );
+}
+
+#[test]
+fn attention_update_while_hidden_keeps_capture_paused_until_shown() {
+    let mut app = app_with(Some("desk-1a2b3c \u{b7} my-app"), Some("Checkout flow"));
+    app.size = PhysicalSize::new(384, 240);
+    app.relayout();
+
+    app.on_command(Command::SetHidden { hidden: true });
+    assert!(app.user_hidden);
+    assert!(app.control.is_paused());
+
+    // Cancelling one of two pending takeover requests re-emits Attention for the
+    // remaining request without expanding or unhiding the host-managed card (#534).
+    app.on_command(Command::Attention {
+        message: "Still waiting on MFA".into(),
+    });
+    assert!(
+        app.user_hidden,
+        "attention update must not clear host-owned hidden state"
+    );
+    assert!(
+        app.control.is_paused(),
+        "attention update while hidden must keep capture paused"
+    );
+    assert_eq!(app.controller.attention(), Some("Still waiting on MFA"));
+    assert!(
+        app.banner.is_none(),
+        "hidden strip does not lay out a banner"
+    );
+
+    app.on_command(Command::SetHidden { hidden: false });
+    assert!(!app.user_hidden);
+    assert!(!app.control.is_paused());
+    assert!(app.banner.is_some());
+}

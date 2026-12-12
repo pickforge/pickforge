@@ -4,7 +4,8 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { readProcessIdentity } from "@pickforge/lab-core";
 import {
-  StackMembership, readStack, stackDir, stackLayout, STACK_PEEK, type StackContext, type StackMember,
+  StackMembership, readStack, readStackGroup, stackDir, stackLayout, STACK_PEEK,
+  type StackContext, type StackMember,
 } from "../src/viewer/stack.js";
 import type { BrowserViewerLaunchRecord } from "@pickforge/lab-desktop-linux";
 import {
@@ -178,6 +179,32 @@ describe("StackMembership", () => {
       await expect.poll(() => changes, { timeout: 2_000 }).toBeGreaterThan(before);
       expect((await own.read()).map((entry) => entry.launchId).sort()).toEqual([id(1), id(2)]);
     } finally { stop(); }
+  });
+  it("serializes concurrent monitor-scoped group toggles and keeps Show after its publisher closes (#534)", async () => {
+    const a = new StackMembership(ctx);
+    const b = new StackMembership(ctx);
+    await a.join(member(1));
+    await b.join(member(2));
+    // Concurrent Hide and Show on the same monitor receive strictly distinct monotonic epochs.
+    const [first, second] = await Promise.all([a.publishGroup(0, true), b.publishGroup(0, false)]);
+    expect(first).toBeDefined();
+    expect(second).toBeDefined();
+    expect(first!.epoch).not.toBe(second!.epoch);
+    const show = await b.publishGroup(0, false);
+    expect(show!.epoch).toBe(3);
+    await b.leave();
+
+    // Another monitor remains completely isolated.
+    expect(await readStackGroup(ctx, 1)).toBeUndefined();
+
+    const c = new StackMembership(ctx);
+    await c.join(member(3));
+    expect(await c.readGroup(0)).toMatchObject({ epoch: 3, hidden: false });
+
+    // Leaving as the last member on the monitor clears the persisted group state.
+    await a.leave();
+    await c.leave();
+    expect(await readStackGroup(ctx, 0)).toBeUndefined();
   });
 });
 

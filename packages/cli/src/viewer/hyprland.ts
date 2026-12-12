@@ -38,6 +38,8 @@ export interface HyprlandClient {
   pid: number;
   floating: boolean;
   monitor: number;
+  at?: [number, number];
+  size?: [number, number];
 }
 
 interface HyprlandMonitor {
@@ -207,13 +209,30 @@ function isNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+function parsePair(value: unknown): [number, number] | undefined {
+  if (Array.isArray(value) && value.length === 2 && isNumber(value[0]) && isNumber(value[1])) {
+    return [value[0], value[1]];
+  }
+  return undefined;
+}
+
 function parseClient(value: unknown): HyprlandClient | undefined {
   if (!isRecord(value)) return undefined;
   const { address, pid, floating, monitor } = value;
   const windowClass = value.class;
   if (typeof address !== "string" || !ADDRESS_PATTERN.test(address)) return undefined;
   if (typeof windowClass !== "string" || !isNumber(pid) || !isNumber(monitor)) return undefined;
-  return { address, class: windowClass, pid, floating: floating === true, monitor };
+  const at = parsePair(value.at);
+  const size = parsePair(value.size);
+  return {
+    address,
+    class: windowClass,
+    pid,
+    floating: floating === true,
+    monitor,
+    ...(at === undefined ? {} : { at }),
+    ...(size === undefined ? {} : { size }),
+  };
 }
 
 function parseReserved(value: unknown): [number, number, number, number] {
@@ -621,6 +640,26 @@ async function verifiedViewerWindow(
   return monitor === undefined ? undefined : { client, area: monitorWorkArea(monitor) };
 }
 
+/** Compact height of a hidden PiP restore pill (#534), matching `STACK_PEEK`. */
+export const HIDDEN_STRIP_HEIGHT = 32;
+
+/**
+ * Query the Hyprland monitor id currently hosting this verified floating viewer
+ * window, or `undefined` when unavailable. Never throws (#534).
+ */
+export async function queryHyprlandViewerMonitor(
+  launch: ViewerLaunchRecord,
+): Promise<number | undefined> {
+  const ctx = launch.hyprland;
+  if (ctx === undefined) return undefined;
+  try {
+    const found = await verifiedViewerWindow(ctx, launch.pid);
+    return found?.client.monitor;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Resize and place this launch's window for `mode` through the compositor.
  * Resolves true when applied, false when the launch has no Hyprland context
@@ -632,6 +671,13 @@ export async function applyHyprlandWindowMode(
   mode: ViewerWindowMode,
   onPlaced?: (rect: Rect, monitor: number) => void,
 ): Promise<boolean> {
+  if (mode === "hidden") {
+    return resizeHyprlandViewerWindow(
+      launch,
+      { width: launch.thumbnail.width, height: HIDDEN_STRIP_HEIGHT },
+      onPlaced,
+    );
+  }
   const ctx = launch.hyprland;
   if (ctx === undefined) return false;
   try {
@@ -656,6 +702,52 @@ function raiseClient(ctx: HyprlandContext, address: string): Promise<boolean> {
   return isHyprlang(ctx)
     ? dispatchAll(ctx, [buildRaiseDispatch(address)])
     : hyprctlEval(ctx, buildRaiseLua(address));
+}
+
+async function applyHyprlangPlacementWithRollback(
+  ctx: HyprlandContext,
+  client: HyprlandClient,
+  rect: Rect,
+  fallbackPrior: Rect,
+): Promise<boolean> {
+  const dispatches = buildPlacementDispatches(client.address, rect);
+  if (!await hyprctlOk(ctx, ["dispatch", ...dispatches[0]!])) return false;
+  if (await hyprctlOk(ctx, ["dispatch", ...dispatches[1]!])) return true;
+  // Resize succeeded but move failed: restore the window's prior size & position.
+  const prior: Rect =
+    client.at !== undefined && client.size !== undefined && client.size[0] > 0 && client.size[1] > 0
+      ? { x: client.at[0], y: client.at[1], width: client.size[0], height: client.size[1] }
+      : fallbackPrior;
+  await dispatchAll(ctx, buildPlacementDispatches(client.address, prior)).catch(() => {});
+  return false;
+}
+
+/**
+ * Resize and place this launch's thumbnail window to a custom size (e.g. the
+ * compact 32 px restore pill when hidden, or back to full thumbnail height when
+ * shown, #534). Verified like {@link applyHyprlandWindowMode}. Never throws.
+ */
+export async function resizeHyprlandViewerWindow(
+  launch: ViewerLaunchRecord,
+  size: ViewerWindowSize,
+  onPlaced?: (rect: Rect, monitor: number) => void,
+): Promise<boolean> {
+  const ctx = launch.hyprland;
+  if (ctx === undefined) return false;
+  try {
+    const found = await verifiedViewerWindow(ctx, launch.pid);
+    if (found === undefined) return false;
+    const rect = placeViewerWindow({ thumbnail: size, expanded: launch.expanded }, "thumbnail", found.area);
+    const fallbackPrior = placeViewerWindow(launch, "thumbnail", found.area);
+    const applied = isHyprlang(ctx)
+      ? await applyHyprlangPlacementWithRollback(ctx, found.client, rect, fallbackPrior)
+      : await hyprctlEval(ctx, buildPlacementLua(found.client.address, rect));
+    if (!applied) return false;
+    onPlaced?.(rect, found.client.monitor);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

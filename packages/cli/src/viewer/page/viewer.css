@@ -75,10 +75,11 @@ body[data-mode="expanded"] #shield {
   right: 0;
   z-index: 20;
   display: flex;
+  align-items: center;
   gap: 8px;
   box-sizing: border-box;
   margin: 0;
-  padding: 7px 10px;
+  padding: 5px 10px;
   border-bottom: 1px solid var(--color-hairline-strong);
   background: rgba(15, 15, 17, 0.88);
   font-size: 11px;
@@ -86,6 +87,93 @@ body[data-mode="expanded"] #shield {
   line-height: 1.2;
   white-space: nowrap;
   pointer-events: none;
+}
+
+#hide {
+  flex: none;
+  margin-left: auto;
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-muted);
+  font: 500 10px/1.2 var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+#hide:hover {
+  color: var(--color-text);
+  background: rgba(255, 255, 255, 0.08);
+  border-color: var(--color-hairline-strong);
+}
+
+#restore {
+  position: fixed;
+  inset: 0 0 auto 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 6px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--color-hairline-strong);
+  background: var(--color-surface-1);
+  color: var(--color-text);
+  font: 500 11px/1.2 var(--font-mono);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+/* Fallback surface when a browser (such as Firefox) refuses window.resizeTo(). */
+body[data-hidden="true"]::after {
+  content: "Capture paused \2014 click Show to resume";
+  position: fixed;
+  inset: 32px 0 0 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  background: var(--color-surface);
+  color: var(--color-muted);
+  font: 400 11px/1.4 var(--font-mono);
+  text-align: center;
+  pointer-events: none;
+}
+
+#restore[hidden] {
+  display: none;
+}
+
+#restore .dot {
+  background: var(--color-ember);
+}
+
+.restore-action {
+  flex: none;
+  margin-left: auto;
+  padding: 2px 7px;
+  border: 1px solid var(--color-hairline-strong);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+body[data-hidden="true"] #screen,
+body[data-hidden="true"] #shield,
+body[data-hidden="true"] #label,
+body[data-hidden="true"] #status,
+body[data-hidden="true"] #toolbar {
+  display: none;
 }
 
 #label[hidden],

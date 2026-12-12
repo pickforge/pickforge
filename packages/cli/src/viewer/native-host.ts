@@ -20,11 +20,13 @@ import { viewerWindowSizes, viewerWindowClass } from "./launch.js";
 import { viewerLabel } from "./contract.js";
 import {
   detectHyprland, hyprlandRuleName, viewerClassPattern, installViewerRule,
-  disableViewerRule, disableViewerOpacityRule, waitForViewerWindow, applyHyprlandWindowMode, moveHyprlandViewerWindow,
+  disableViewerRule, disableViewerOpacityRule, waitForViewerWindow, applyHyprlandWindowMode,
+  moveHyprlandViewerWindow, queryHyprlandViewerMonitor, resizeHyprlandViewerWindow,
   type HyprlandClient, type Rect,
 } from "./hyprland.js";
 import {
-  StackMembership, stackFanned, stackLayout, FOLD_COOLDOWN_MS, LEAVE_DEBOUNCE_MS, type StackUpdate,
+  StackMembership, groupSupersedes, stackFanned, stackLayout, FOLD_COOLDOWN_MS, LEAVE_DEBOUNCE_MS, STACK_PEEK,
+  type StackMember, type StackUpdate,
 } from "./stack.js";
 
 /** The session title as the viewer shows it: cleaned and at most 80 characters. */
@@ -110,6 +112,15 @@ class NativeHost {
   private mode: NativeViewerMode | "fullscreen" = "thumbnail";
   /** The mode of the host's last placement; the launch rule places a thumbnail. */
   private placedMode: NativeViewerMode = "thumbnail";
+  private userHidden = false;
+  private windowHidden = false;
+  private stackGroupMonitor?: number;
+  private pendingGroupShow?: { monitor: number; epoch: number; key: string };
+  private pendingGroupShowTimer?: NodeJS.Timeout;
+  private appliedGroupMonitor?: number;
+  private appliedGroupEpoch = 0;
+  private appliedGroupKey = "";
+  private pendingGroupBaseline = false;
   private receivedReady = false;
   private timer?: NodeJS.Timeout;
   private sessionWatchDebounce?: NodeJS.Timeout;
@@ -128,7 +139,6 @@ class NativeHost {
   // Stack of collapsed viewers; set only under Hyprland after the window mapped.
   private stack?: StackMembership;
   private unwatchStack?: () => void;
-  private stackArea?: Rect;
   private ownRect?: Rect;
   private restackQueued = false;
   private stackFailed = false;
@@ -184,6 +194,36 @@ class NativeHost {
     this.queued(operation).catch(() => {});
   }
 
+  private clearPendingGroupShow(): void {
+    this.pendingGroupShow = undefined;
+    if (this.pendingGroupShowTimer !== undefined) {
+      clearTimeout(this.pendingGroupShowTimer);
+      this.pendingGroupShowTimer = undefined;
+    }
+  }
+
+  private schedulePendingGroupShowRetry(pending: { monitor: number; epoch: number; key: string }): void {
+    this.pendingGroupShow = pending;
+    if (this.pendingGroupShowTimer !== undefined || this.stopped) return;
+    this.pendingGroupShowTimer = setTimeout(() => {
+      this.pendingGroupShowTimer = undefined;
+      this.scheduleRestack();
+    }, 100);
+    this.pendingGroupShowTimer.unref();
+  }
+
+  private resetGroupMonitor(monitor: number | undefined): void {
+    if (monitor === undefined || monitor === this.appliedGroupMonitor) return;
+    if (this.appliedGroupMonitor !== undefined) this.pendingGroupBaseline = true;
+    this.appliedGroupMonitor = monitor;
+    this.appliedGroupEpoch = 0;
+    this.appliedGroupKey = "";
+    // A card that moved to another monitor must not inherit group-hide ownership
+    // from its old monitor (or restore other cards on the destination monitor) (#534).
+    this.stackGroupMonitor = undefined;
+    this.clearPendingGroupShow();
+  }
+
   /** The single choke point for host placement, and for the card's place in the stack. */
   private async setMode(next: NativeViewerMode): Promise<void> {
     let size: Rect | undefined;
@@ -201,13 +241,185 @@ class NativeHost {
     this.send({ cmd: "setMode", mode: next, ...(size === undefined ? {} : { width: size.width, height: size.height }) });
     this.mode = next;
     this.placedMode = next;
+    if (next === "expanded") {
+      this.userHidden = false;
+      this.windowHidden = false;
+      this.stackGroupMonitor = undefined;
+      this.clearPendingGroupShow();
+    }
     if (next === "thumbnail" && size !== undefined) {
       // The compositor raised the placed window, so it becomes the front card.
       const placed: Rect = size;
       this.ownRect = placed;
+      this.userHidden = false;
+      this.windowHidden = false;
+      this.stackGroupMonitor = undefined;
+      this.clearPendingGroupShow();
+      this.resetGroupMonitor(monitor);
       await this.stackWrite({ mode: "thumbnail", stackedAt: new Date().toISOString(), hover: false,
         width: placed.width, height: placed.height, ...(monitor === undefined ? {} : { monitor }) });
     }
+  }
+
+  private hiddenStateSynced(hidden: boolean): boolean {
+    return this.userHidden === hidden && (this.record.hyprland === undefined || this.windowHidden === hidden);
+  }
+
+  private async syncLiveMonitor(
+    self: StackMember,
+  ): Promise<{ member: StackMember; liveMonitor: number | undefined }> {
+    if (this.record.hyprland === undefined) return { member: self, liveMonitor: self.monitor };
+    const liveMonitor = await queryHyprlandViewerMonitor(this.record);
+    if (liveMonitor === undefined || liveMonitor === self.monitor) {
+      return { member: self, liveMonitor };
+    }
+    // Card moved to another monitor: switch membership and reset group baseline
+    // before applying or publishing any stack toggle (#534).
+    this.resetGroupMonitor(liveMonitor);
+    this.ownRect = undefined;
+    await this.stackWrite({ monitor: liveMonitor });
+    return { member: this.stack?.current ?? { ...self, monitor: liveMonitor }, liveMonitor };
+  }
+
+  /** Hide or show the thumbnail card without closing the viewer (#534). Never grants control. */
+  private async setHidden(hidden: boolean): Promise<void> {
+    if (hidden && this.control.busy) throw new Error("Cannot hide viewer during active control");
+    if (hidden && this.mode !== "thumbnail") await this.setMode("thumbnail");
+    if (hidden && this.control.busy) throw new Error("Cannot hide viewer during active control");
+    if (this.hiddenStateSynced(hidden)) return;
+    // Pause or resume capture immediately before compositor placement so a failed
+    // resize never leaves a hidden card streaming or disables its restore button (#534).
+    this.userHidden = hidden;
+    if (!hidden) this.stackGroupMonitor = undefined;
+    this.send({ cmd: "setHidden", hidden });
+    if (hidden) {
+      this.clearPendingGroupShow();
+      this.clearHover();
+      // Always clear hover in the stack file so a failed resize cannot leave the stack fanned (#534).
+      await this.stackWrite({ hover: false });
+    }
+    if (this.record.hyprland !== undefined) {
+      await this.syncHiddenWindow(hidden).catch(() => {});
+    }
+    if (hidden && this.control.busy) {
+      this.userHidden = false;
+      this.send({ cmd: "setHidden", hidden: false });
+      if (this.record.hyprland !== undefined) await this.syncHiddenWindow(false).catch(() => {});
+      throw new Error("Cannot hide viewer during active control");
+    }
+  }
+
+  private async publishStackGroup(
+    stack: StackMembership,
+    monitor: number,
+    hidden: boolean,
+    expected?: { epoch: number; key: string },
+  ): Promise<boolean> {
+    const group = await stack.publishGroup(monitor, hidden, expected).catch(() => {
+      this.stackFailure();
+      return undefined;
+    });
+    if (group === undefined) return false;
+    this.stackGroupMonitor = hidden ? monitor : undefined;
+    this.appliedGroupMonitor = monitor;
+    this.appliedGroupEpoch = group.epoch;
+    this.appliedGroupKey = group.key;
+    this.pendingGroupBaseline = false;
+    return true;
+  }
+
+  private deferGroupShow(monitor: number, expected?: { epoch: number; key: string }): void {
+    this.stackGroupMonitor = undefined;
+    // Keep one-click Show pending until monitor verification recovers (#534).
+    this.schedulePendingGroupShowRetry({
+      monitor,
+      epoch: expected?.epoch ?? this.appliedGroupEpoch,
+      key: expected?.key ?? this.appliedGroupKey,
+    });
+  }
+
+  /** Hide or show all thumbnail cards in this monitor's stack (#534). Never grants control. */
+  private async setStackHidden(hidden: boolean, expectedMonitor?: number): Promise<void> {
+    const expected = !hidden && expectedMonitor !== undefined
+      ? { epoch: this.appliedGroupEpoch, key: this.appliedGroupKey }
+      : undefined;
+    await this.setHidden(hidden);
+    const stack = this.stack;
+    const current = stack?.current;
+    if (stack === undefined || current === undefined) return;
+    // Verify the window's live monitor independently of resize success so a
+    // failed resize after moving monitors cannot publish Hide/Show to the wrong stack (#534).
+    const { member: self, liveMonitor } = await this.syncLiveMonitor(current);
+    if (liveMonitor === undefined) {
+      if (!hidden) this.deferGroupShow(expectedMonitor ?? current.monitor, expected);
+      return;
+    }
+    if (!hidden && expectedMonitor !== undefined && liveMonitor !== expectedMonitor) {
+      this.stackGroupMonitor = undefined;
+      this.clearPendingGroupShow();
+      return;
+    }
+    this.clearPendingGroupShow();
+    const published = await this.publishStackGroup(stack, self.monitor, hidden, expected);
+    if (!published && expected !== undefined) this.scheduleRestack();
+  }
+
+  private async applyViewerHidden(hidden: boolean): Promise<void> {
+    if (this.stopped) return;
+    // One-click Show after a group hide restores the entire hidden stack on that monitor (#534).
+    if (!hidden && this.stackGroupMonitor !== undefined) {
+      const originMonitor = this.stackGroupMonitor;
+      await this.setStackHidden(false, originMonitor).catch(() => {
+        this.send({ cmd: "setHidden", hidden: this.userHidden });
+      });
+      return;
+    }
+    if (hidden && (this.control.busy || this.mode !== "thumbnail")) {
+      this.send({ cmd: "setHidden", hidden: false });
+      return;
+    }
+    if (this.hiddenStateSynced(hidden)) {
+      this.send({ cmd: "setHidden", hidden });
+      return;
+    }
+    this.userHidden = hidden;
+    if (!hidden) this.stackGroupMonitor = undefined;
+    // Reconcile the accepted local toggle back to the viewer so an earlier
+    // queued host Hide/Show cannot leave Rust capture out of sync (#534).
+    this.send({ cmd: "setHidden", hidden });
+    if (hidden) {
+      this.clearPendingGroupShow();
+      this.clearHover();
+      await this.stackWrite({ hover: false });
+    }
+    if (this.record.hyprland !== undefined) {
+      await this.syncHiddenWindow(hidden).catch(() => {});
+    }
+    if (hidden && this.control.busy) {
+      this.userHidden = false;
+      this.send({ cmd: "setHidden", hidden: false });
+      if (this.record.hyprland !== undefined) await this.syncHiddenWindow(false).catch(() => {});
+    }
+  }
+
+  private async syncHiddenWindow(hidden: boolean): Promise<boolean> {
+    if (this.record.hyprland === undefined || this.mode !== "thumbnail") return true;
+    const size = hidden ? { width: this.record.thumbnail.width, height: STACK_PEEK } : this.record.thumbnail;
+    let placed: Rect | undefined;
+    let monitor: number | undefined;
+    if (!await resizeHyprlandViewerWindow(this.record, size, (rect, on) => { placed = rect; monitor = on; }) || placed === undefined) {
+      return false;
+    }
+    this.windowHidden = hidden;
+    this.ownRect = placed;
+    this.resetGroupMonitor(monitor);
+    await this.stackWrite({
+      width: placed.width,
+      height: placed.height,
+      ...(hidden ? { hover: false } : {}),
+      ...(monitor === undefined ? {} : { monitor }),
+    });
+    return true;
   }
 
   private clearHover(): void {
@@ -258,6 +470,92 @@ class NativeHost {
     });
   }
 
+  private prepareGroupMonitor(monitor: number): boolean {
+    if (this.appliedGroupMonitor === undefined) {
+      this.appliedGroupMonitor = monitor;
+    } else if (this.appliedGroupMonitor !== monitor) {
+      this.resetGroupMonitor(monitor);
+    }
+    const adoptBaselineOnly = this.pendingGroupBaseline;
+    this.pendingGroupBaseline = false;
+    return adoptBaselineOnly;
+  }
+
+  private async syncStackGroup(self: StackMember): Promise<StackMember> {
+    const adoptBaselineOnly = this.prepareGroupMonitor(self.monitor);
+    const group = await this.stack?.readGroup(self.monitor).catch(() => undefined);
+    if (group === undefined || group.epoch < this.appliedGroupEpoch || group.key === this.appliedGroupKey) {
+      return self;
+    }
+    if (adoptBaselineOnly || this.mode !== "thumbnail" || this.control.busy) {
+      // Adopt the destination monitor's current group epoch as baseline so a
+      // moved card only follows future toggles on the destination monitor and
+      // restoring it never shows unrelated cards there (#534).
+      this.appliedGroupEpoch = group.epoch;
+      this.appliedGroupKey = group.key;
+      return self;
+    }
+    if (!this.hiddenStateSynced(group.hidden)) {
+      await this.setHidden(group.hidden).catch(() => {});
+    }
+    const updated = this.stack?.current ?? self;
+    if (updated.monitor !== self.monitor || this.appliedGroupMonitor !== self.monitor) {
+      // Resizing discovered a monitor move; preserve the destination baseline reset (#534).
+      return updated;
+    }
+    this.stackGroupMonitor = group.hidden ? self.monitor : undefined;
+    this.appliedGroupEpoch = group.epoch;
+    this.appliedGroupKey = group.key;
+    return updated;
+  }
+
+  private async flushPendingGroupShow(stack: StackMembership, liveMonitor: number): Promise<void> {
+    const pending = this.pendingGroupShow;
+    if (pending === undefined) return;
+    this.clearPendingGroupShow();
+    if (liveMonitor !== pending.monitor || this.userHidden) return;
+    const latest = await stack.readGroup(pending.monitor).catch(() => undefined);
+    if (groupSupersedes(latest, pending)) {
+      return;
+    }
+    if (!this.hiddenStateSynced(false)) {
+      await this.setHidden(false).catch(() => {});
+    }
+    const current = this.stack?.current;
+    if (
+      current === undefined ||
+      current.monitor !== pending.monitor ||
+      this.appliedGroupMonitor !== pending.monitor
+    ) {
+      return;
+    }
+    await this.publishStackGroup(stack, pending.monitor, false, {
+      epoch: pending.epoch,
+      key: pending.key,
+    });
+  }
+
+  private async syncRestackGroup(stack: StackMembership, self: StackMember): Promise<StackMember> {
+    const synced = await this.syncLiveMonitor(self);
+    let current = synced.member;
+    if (synced.liveMonitor === undefined) {
+      if (this.pendingGroupShow !== undefined) {
+        this.schedulePendingGroupShowRetry(this.pendingGroupShow);
+      }
+      return current;
+    }
+    await this.flushPendingGroupShow(stack, synced.liveMonitor);
+    current = this.stack?.current ?? current;
+    current = await this.syncStackGroup(current);
+    if (this.mode === "thumbnail" && !this.control.busy && !this.hiddenStateSynced(this.userHidden)) {
+      // Reconcile local Hide/Show window geometry without rewriting stack files
+      // on failure so a persistent resize error cannot spin the stack watcher (#534).
+      await this.syncHiddenWindow(this.userHidden).catch(() => {});
+      current = this.stack?.current ?? current;
+    }
+    return current;
+  }
+
   /**
    * Read the stack and move only this host's own window to its card. Runs in
    * the host's action queue, so it never interleaves with setMode.
@@ -272,20 +570,33 @@ class NativeHost {
       await stack.update({});
       members.push(self);
     } else self = recorded;
-    const fanned = stackFanned(members, self);
+    self = await this.syncRestackGroup(stack, self);
+    const nextMembers = members.map((member) => (member.launchId === self.launchId ? self : member));
+    const fanned = stackFanned(nextMembers, self);
     if (this.fanned && !fanned) this.foldedAt = Date.now();
     this.fanned = fanned;
     if (this.mode !== "thumbnail" || self.mode !== "thumbnail") return;
-    const cached = this.stackArea === undefined ? undefined : stackLayout(members, self.launchId, this.stackArea);
-    if (cached !== undefined && sameRect(cached, this.ownRect)) return;
+    await this.moveThumbnailCard(nextMembers, self);
+  }
+
+  private async moveThumbnailCard(members: StackMember[], self: StackMember): Promise<void> {
     const monitor = self.monitor;
     let target: Rect | undefined;
+    let observedMonitor: number | undefined;
     const moved = await moveHyprlandViewerWindow(this.record, (area, on) => {
-      this.stackArea = area;
+      observedMonitor = on;
       if (on !== monitor) return undefined;
-      target = stackLayout(members, self!.launchId, area);
+      target = stackLayout(members, self.launchId, area);
       return target === undefined || sameRect(target, this.ownRect) ? undefined : target;
     });
+    if (observedMonitor !== undefined && observedMonitor !== monitor) {
+      // Card moved to another monitor: switch membership and group tracking to the new monitor (#534).
+      this.resetGroupMonitor(observedMonitor);
+      this.ownRect = undefined;
+      await this.stackWrite({ monitor: observedMonitor });
+      this.scheduleRestack();
+      return;
+    }
     if (moved) this.ownRect = target;
   }
 
@@ -337,8 +648,27 @@ class NativeHost {
     return true;
   }
 
+  private hideEvent(message: Record<string, unknown>): boolean {
+    if (message.event === "hidden") {
+      if (typeof message.hidden === "boolean") this.enqueue(() => this.applyViewerHidden(message.hidden as boolean));
+      return true;
+    }
+    if (message.event === "stackHiddenRequested") {
+      if (typeof message.hidden === "boolean") {
+        const hidden = message.hidden;
+        this.enqueue(() => {
+          if (hidden) return this.setStackHidden(true);
+          if (this.stackGroupMonitor !== undefined) return this.setStackHidden(false, this.stackGroupMonitor);
+          return this.setHidden(false);
+        });
+      }
+      return true;
+    }
+    return false;
+  }
+
   private event(message: Record<string, unknown>): void {
-    if (this.controlEvent(message)) return;
+    if (this.controlEvent(message) || this.hideEvent(message)) return;
     switch (message.event) {
       case "ready":
         if (!validReady(message, this.record, this.version)) this.readyReject(new Error("Native viewer readiness identity or version differs"));
@@ -348,7 +678,13 @@ class NativeHost {
       case "collapseRequested": this.requestMode("thumbnail"); break;
       case "mode":
         if (["thumbnail", "expanded", "fullscreen"].includes(String(message.mode))) this.mode = message.mode as typeof this.mode;
-        if (message.mode === "fullscreen") this.enqueue(() => this.markAway());
+        if (message.mode === "fullscreen") {
+          this.userHidden = false;
+          this.windowHidden = false;
+          this.stackGroupMonitor = undefined;
+          this.clearPendingGroupShow();
+          this.enqueue(() => this.markAway());
+        }
         break;
       case "hover": this.hoverEvent(message.inside); break;
       case "sessionEnded": this.endSession(); break;
@@ -375,6 +711,10 @@ class NativeHost {
       status: watchOperation(async () => {}),
       expand: watchOperation(() => this.setMode("expanded"), true),
       collapse: watchOperation(() => this.setMode("thumbnail"), true),
+      hide: watchOperation(() => this.setHidden(true), true),
+      show: watchOperation(() => this.setHidden(false), true),
+      hideStack: watchOperation(() => this.setStackHidden(true), true),
+      showStack: watchOperation(() => this.setStackHidden(false), true),
       shutdown: watchOperation(async () => {}),
       requestTakeover: {
         valid: (r: Record<string, unknown>) => Object.keys(r).every((key) => ["op", "message", "timeoutMs"].includes(key)) &&
@@ -412,7 +752,7 @@ class NativeHost {
       const run = async (): Promise<void> => {
         try {
           await operation.run(request);
-          const response: ViewerHostResponse = { ok: true, host: this.host!, mode: this.mode, sessionEnded: this.ended,
+          const response: ViewerHostResponse = { ok: true, host: this.host!, mode: this.mode, hidden: this.userHidden, sessionEnded: this.ended,
             ...(requestId === undefined ? {} : { requestId }) };
           if (op === "subscribe") {
             socket.setTimeout(0);
@@ -519,6 +859,7 @@ class NativeHost {
       if (this.sessionWatchDebounce !== undefined) clearTimeout(this.sessionWatchDebounce);
       if (this.timer !== undefined) clearInterval(this.timer);
       this.unwatchStack?.();
+      this.clearPendingGroupShow();
       if (this.hoverTimer !== undefined) clearTimeout(this.hoverTimer);
       await this.stack?.leave().catch(() => {});
       await this.control.end("stopping", true).catch(() => { if (!this.exited) this.child.kill("SIGKILL"); });

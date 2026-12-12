@@ -16,7 +16,7 @@ import { runNativeViewerHost, type NativeHostOptions } from "../src/viewer/nativ
 import { createViewerFakes, monitor, type ViewerFakes, type FakeViewerBehavior } from "./viewer-fakes.js";
 import { unusedTestDisplay } from "../../desktop-linux/test/test-resources.js";
 import { nativeViewerVersion } from "../src/viewer/native.js";
-import { stackDir, STACK_PEEK, type StackMember } from "../src/viewer/stack.js";
+import { publishStackGroup, readStackGroup, stackDir, STACK_PEEK, type StackMember } from "../src/viewer/stack.js";
 import { buildMoveLua, THUMBNAIL_MARGIN } from "../src/viewer/hyprland.js";
 
 const available = findOnPath("Xvfb") !== null;
@@ -174,6 +174,307 @@ describe.skipIf(!available)("native host viewer stack", () => {
     await running;
     expect(readMember(host.launchId)).toBeUndefined();
   }, 20_000);
+
+  it("hides and restores a PiP card via host ops and viewer events without granting control (#534)", async () => {
+    const host = await start();
+    await until(() => readMember(host.launchId) !== undefined);
+    const fullHeight = readMember(host.launchId)!.height;
+    expect(fullHeight).toBeGreaterThan(STACK_PEEK);
+
+    // Hide via host socket op: sends setHidden(true), resizes to 32 px strip, never grants control.
+    const hiddenResp = await requestNativeViewerHost(host, { op: "hide" });
+    expect(hiddenResp).toMatchObject({ ok: true, mode: "thumbnail", hidden: true });
+    await until(() => fakes.calls().some((entry) => entry.cmd === "setHidden" && entry.hidden === true));
+    await until(() => readMember(host.launchId)?.height === STACK_PEEK);
+    expect(controlCommands()).toEqual([]);
+    expect(await readHumanLease(sessionId)).toBeUndefined();
+
+    // Restore via viewer event: resizes back to full thumbnail height.
+    fakes.cueViewer({ event: "hidden", hidden: false });
+    await until(() => readMember(host.launchId)?.height === fullHeight);
+    expect(await requestNativeViewerHost(host, { op: "status" })).toMatchObject({ ok: true, hidden: false });
+
+    // Hide via viewer event, then show via host op.
+    fakes.cueViewer({ event: "hidden", hidden: true });
+    await until(() => readMember(host.launchId)?.height === STACK_PEEK);
+    const shownResp = await requestNativeViewerHost(host, { op: "show" });
+    expect(shownResp).toMatchObject({ ok: true, mode: "thumbnail", hidden: false });
+    await until(() => fakes.calls().some((entry) => entry.cmd === "setHidden" && entry.hidden === false));
+    await until(() => readMember(host.launchId)?.height === fullHeight);
+    expect(controlCommands()).toEqual([]);
+
+    // Failed Hyprland resize still pauses capture immediately, reconciles collapsed
+    // height on restack once resize recovers, and keeps Show usable (#534).
+    fakes.setState({ status: { configProvider: "lua" }, monitors: [monitor()], evalFailOn: "window.resize" });
+    expect(await requestNativeViewerHost(host, { op: "hide" })).toMatchObject({ ok: true, hidden: true });
+    expect(await requestNativeViewerHost(host, { op: "status" })).toMatchObject({ ok: true, hidden: true });
+    expect(readMember(host.launchId)?.height).toBe(fullHeight);
+    fakes.setState({ status: { configProvider: "lua" }, monitors: [monitor()] });
+    // Trigger a stack restack without a new user click: hidden geometry reconciles to STACK_PEEK.
+    const triggerFile = path.join(stackDir({ xdgRuntimeDir: runtime, instance }), "restack-trigger.tmp");
+    fs.writeFileSync(triggerFile, "");
+    fs.rmSync(triggerFile, { force: true });
+    await until(() => readMember(host.launchId)?.height === STACK_PEEK);
+    expect(await requestNativeViewerHost(host, { op: "show" })).toMatchObject({ ok: true, hidden: false });
+    await until(() => readMember(host.launchId)?.height === fullHeight);
+
+    // Group stack hide/show publishes monitor-scoped group state so peers in the stack follow.
+    expect(await requestNativeViewerHost(host, { op: "hideStack" })).toMatchObject({ ok: true, hidden: true });
+    await until(() => readMember(host.launchId)?.height === STACK_PEEK);
+    expect(await requestNativeViewerHost(host, { op: "showStack" })).toMatchObject({ ok: true, hidden: false });
+    await until(() => readMember(host.launchId)?.height === fullHeight);
+
+    // Active human control refuses hide.
+    await take();
+    await expect(requestNativeViewerHost(host, { op: "hide" })).rejects.toThrow("Viewer host refused");
+    fakes.cueViewer({ event: "returnRequested", reason: "button" });
+    await until(() => fakes.calls().some((entry) => entry.cmd === "control" && entry.state === "revoked"));
+
+    await requestNativeViewerHost(host, { op: "shutdown" });
+    await running;
+  }, 20_000);
+
+  it("keeps a group Show pending across a temporary monitor lookup failure and restores peer cards once lookup recovers (#534)", async () => {
+    const host1 = await start();
+    await until(() => readMember(host1.launchId) !== undefined);
+    const fullHeight = readMember(host1.launchId)!.height;
+
+    // Register a second session and start a second stacked card on the same monitor.
+    const session2 = (await createSession({
+      type: "desktop",
+      projectDir: root,
+      desktop: { display: display.display, xvfbPid: display.pid, xvfbStartTimeTicks: display.startTimeTicks },
+    })).id;
+    await updateSession(session2, { status: "running" });
+    const binary2 = fakes.installViewer({ version: nativeViewerVersion });
+    const running2 = runNativeViewerHost({
+      session: session2,
+      binary: binary2,
+      viewerVersion: nativeViewerVersion,
+      _spawnWatchdog: () => ({ kill() {} }),
+      _takeoverOptions: { heartbeatMs: 100, ttlMs: 5_000 },
+    });
+    let host2: NativeViewerHostIdentity | undefined;
+    for (let count = 0; count < 200; count++) {
+      host2 = await findNativeViewerHost(session2);
+      if (host2 !== undefined) break;
+      await sleep(25);
+    }
+    expect(host2).toBeDefined();
+    // Register both viewer windows in Hyprland's client list on monitor 0.
+    const dualClients = [
+      { address: "0xabc001", class: `pickforge-viewer-${host1.launchId}`, pid: host1.viewerPid, floating: true, monitor: 0 },
+      { address: "0xabc002", class: `pickforge-viewer-${host2!.launchId}`, pid: host2!.viewerPid, floating: true, monitor: 0 },
+    ];
+    fs.writeFileSync(fakes.clientsFile, JSON.stringify(dualClients));
+    await until(() => readMember(host2!.launchId) !== undefined);
+    const fullHeight2 = readMember(host2!.launchId)!.height;
+    expect(fullHeight2).toBeGreaterThan(STACK_PEEK);
+
+    // Group-hide the stack from card 1: both cards hide to 32 px strips.
+    expect(await requestNativeViewerHost(host1, { op: "hideStack" })).toMatchObject({ ok: true, hidden: true });
+    await until(() => readMember(host1.launchId)?.height === STACK_PEEK);
+    await until(() => readMember(host2!.launchId)?.height === STACK_PEEK);
+
+    // Simulate a temporary Hyprland monitor lookup failure during one-click Show on card 1.
+    fs.writeFileSync(fakes.clientsFile, "[]");
+    fakes.cueViewer({ event: "hidden", hidden: false, targetClass: `pickforge-viewer-${host1.launchId}` });
+    await expect.poll(async () => {
+      const status = await requestNativeViewerHost(host1, { op: "status" });
+      return status.ok ? status.hidden : undefined;
+    }).toBe(false);
+    // Card 2 must stay hidden while card 1 cannot verify its monitor.
+    await sleep(150);
+    expect(await requestNativeViewerHost(host2!, { op: "status" })).toMatchObject({ ok: true, hidden: true });
+
+    // Restore monitor lookup: card 1 retries, verifies monitor 0, publishes Show, and card 2 restores.
+    fs.writeFileSync(fakes.clientsFile, JSON.stringify(dualClients));
+    await expect.poll(() => readMember(host1.launchId)?.height, { timeout: 3_000 }).toBe(fullHeight);
+    await expect.poll(() => readMember(host2!.launchId)?.height, { timeout: 3_000 }).toBe(fullHeight2);
+    expect(await requestNativeViewerHost(host2!, { op: "status" })).toMatchObject({ ok: true, hidden: false });
+
+    // Repeat with card 1 moving to monitor 1 before monitor lookup recovers:
+    // the pending Show must be cancelled so card 2 on monitor 0 stays hidden (#534).
+    fakes.setState({
+      status: { configProvider: "lua" },
+      monitors: [monitor({ id: 0 }), monitor({ id: 1, x: 1920, focused: false })],
+    });
+    expect(await requestNativeViewerHost(host1, { op: "hideStack" })).toMatchObject({ ok: true, hidden: true });
+    await until(() => readMember(host1.launchId)?.height === STACK_PEEK);
+    await until(() => readMember(host2!.launchId)?.height === STACK_PEEK);
+
+    fs.writeFileSync(fakes.clientsFile, "[]");
+    fakes.cueViewer({ event: "hidden", hidden: false, targetClass: `pickforge-viewer-${host1.launchId}` });
+    await expect.poll(async () => {
+      const status = await requestNativeViewerHost(host1, { op: "status" });
+      return status.ok ? status.hidden : undefined;
+    }).toBe(false);
+
+    // Card 1 moved to monitor 1 when lookup recovers: card 1 must regain its full
+    // height locally while card 2 on monitor 0 stays hidden (#534).
+    fs.writeFileSync(fakes.clientsFile, JSON.stringify([
+      { address: "0xabc001", class: `pickforge-viewer-${host1.launchId}`, pid: host1.viewerPid, floating: true, monitor: 1 },
+      { address: "0xabc002", class: `pickforge-viewer-${host2!.launchId}`, pid: host2!.viewerPid, floating: true, monitor: 0 },
+    ]));
+    await expect.poll(() => readMember(host1.launchId)?.monitor, { timeout: 3_000 }).toBe(1);
+    await expect.poll(() => readMember(host1.launchId)?.height, { timeout: 3_000 }).toBe(fullHeight);
+    await sleep(200);
+    expect(await requestNativeViewerHost(host2!, { op: "status" })).toMatchObject({ ok: true, hidden: true });
+
+    // Move card 1 back to monitor 0, re-hide both cards, then simulate monitor 0 on the
+    // retry lookup followed by monitor 1 during the retry resize: card 1 must move to
+    // monitor 1 at full height without restoring card 2 or adopting monitor 0's group (#534).
+    fs.writeFileSync(fakes.clientsFile, JSON.stringify(dualClients));
+    const trigger1 = path.join(stackDir({ xdgRuntimeDir: runtime, instance }), "restack-move-back-1.tmp");
+    fs.writeFileSync(trigger1, "");
+    fs.rmSync(trigger1, { force: true });
+    await expect.poll(() => readMember(host1.launchId)?.monitor, { timeout: 3_000 }).toBe(0);
+    expect(await requestNativeViewerHost(host1, { op: "hideStack" })).toMatchObject({ ok: true, hidden: true });
+    await until(() => readMember(host1.launchId)?.height === STACK_PEEK);
+    await until(() => readMember(host2!.launchId)?.height === STACK_PEEK);
+    // Let post-hide restacks settle before clearing clients so only host1 queries during Show.
+    await sleep(150);
+
+    const emptyClientQueries = (): number =>
+      fakes.calls().filter((entry) => entry.tool === "hyprctl" && entry.emptyClients === true).length;
+
+    fs.writeFileSync(fakes.clientsFile, "[]");
+    const queriesBeforeShow = emptyClientQueries();
+    fakes.cueViewer({ event: "hidden", hidden: false, targetClass: `pickforge-viewer-${host1.launchId}` });
+    await expect.poll(async () => {
+      const status = await requestNativeViewerHost(host1, { op: "status" });
+      return status.ok ? status.hidden : undefined;
+    }).toBe(false);
+    // Wait until setStackHidden finishes its failed lookup and the first retry ticks while clients is empty.
+    await expect.poll(emptyClientQueries, { timeout: 3_000 }).toBeGreaterThanOrEqual(queriesBeforeShow + 3);
+    await sleep(50);
+    const movedClients = [
+      { address: "0xabc001", class: `pickforge-viewer-${host1.launchId}`, pid: host1.viewerPid, floating: true, monitor: 1 },
+      { address: "0xabc002", class: `pickforge-viewer-${host2!.launchId}`, pid: host2!.viewerPid, floating: true, monitor: 0 },
+    ];
+    fakes.setClientsSequence([dualClients, movedClients]);
+    await expect.poll(() => readMember(host1.launchId)?.monitor, { timeout: 3_000 }).toBe(1);
+    await expect.poll(() => readMember(host1.launchId)?.height, { timeout: 3_000 }).toBe(fullHeight);
+    await sleep(200);
+    expect(await requestNativeViewerHost(host2!, { op: "status" })).toMatchObject({ ok: true, hidden: true });
+    // Subsequent group toggles on monitor 0 must not affect card 1 on monitor 1.
+    expect(await requestNativeViewerHost(host2!, { op: "showStack" })).toMatchObject({ ok: true, hidden: false });
+    await until(() => readMember(host2!.launchId)?.height === fullHeight2);
+    expect(await requestNativeViewerHost(host2!, { op: "hideStack" })).toMatchObject({ ok: true, hidden: true });
+    await until(() => readMember(host2!.launchId)?.height === STACK_PEEK);
+    await sleep(150);
+    expect(await requestNativeViewerHost(host1, { op: "status" })).toMatchObject({ ok: true, hidden: false });
+    expect(readMember(host1.launchId)?.height).toBe(fullHeight);
+
+    // Delayed Show must not override a newer Hide from card 2 on the same monitor (#534).
+    fs.writeFileSync(fakes.clientsFile, JSON.stringify(dualClients));
+    const trigger2 = path.join(stackDir({ xdgRuntimeDir: runtime, instance }), "restack-move-back-2.tmp");
+    fs.writeFileSync(trigger2, "");
+    fs.rmSync(trigger2, { force: true });
+    await expect.poll(() => readMember(host1.launchId)?.monitor, { timeout: 3_000 }).toBe(0);
+    expect(await requestNativeViewerHost(host1, { op: "hideStack" })).toMatchObject({ ok: true, hidden: true });
+    await until(() => readMember(host1.launchId)?.height === STACK_PEEK);
+    await until(() => readMember(host2!.launchId)?.height === STACK_PEEK);
+    await sleep(150);
+
+    fs.writeFileSync(fakes.clientsFile, "[]");
+    const queriesBeforeDelayedShow = emptyClientQueries();
+    fakes.cueViewer({ event: "hidden", hidden: false, targetClass: `pickforge-viewer-${host1.launchId}` });
+    await expect.poll(async () => {
+      const status = await requestNativeViewerHost(host1, { op: "status" });
+      return status.ok ? status.hidden : undefined;
+    }).toBe(false);
+    await expect.poll(emptyClientQueries, { timeout: 3_000 }).toBeGreaterThanOrEqual(queriesBeforeDelayedShow + 3);
+    await sleep(50);
+    // While card 1's Show is still pending (clients lookup failing), card 2 publishes
+    // a newer Hide on monitor 0; once lookup recovers, card 1's delayed Show must yield.
+    await publishStackGroup({ xdgRuntimeDir: runtime, instance }, 0, host2!.launchId, true);
+    fs.writeFileSync(fakes.clientsFile, JSON.stringify(dualClients));
+    // Card 1's delayed Show must yield to card 2's newer Hide instead of overriding it.
+    await expect.poll(async () => {
+      const status = await requestNativeViewerHost(host1, { op: "status" });
+      return status.ok ? status.hidden : undefined;
+    }, { timeout: 3_000 }).toBe(true);
+    await expect.poll(() => readMember(host1.launchId)?.height, { timeout: 3_000 }).toBe(STACK_PEEK);
+    expect(await requestNativeViewerHost(host2!, { op: "status" })).toMatchObject({ ok: true, hidden: true });
+
+    // Shift+H (`stackHiddenRequested`) uses the same monitor and epoch guard (#534).
+    await sleep(150);
+    fs.writeFileSync(fakes.clientsFile, "[]");
+    const queriesBeforeShiftH = emptyClientQueries();
+    fakes.cueViewer({ event: "stackHiddenRequested", hidden: false, targetClass: `pickforge-viewer-${host1.launchId}` });
+    await expect.poll(async () => {
+      const status = await requestNativeViewerHost(host1, { op: "status" });
+      return status.ok ? status.hidden : undefined;
+    }).toBe(false);
+    await expect.poll(emptyClientQueries, { timeout: 3_000 }).toBeGreaterThanOrEqual(queriesBeforeShiftH + 3);
+    await sleep(50);
+    await publishStackGroup({ xdgRuntimeDir: runtime, instance }, 0, host2!.launchId, true);
+    fs.writeFileSync(fakes.clientsFile, JSON.stringify(dualClients));
+    await expect.poll(async () => {
+      const status = await requestNativeViewerHost(host1, { op: "status" });
+      return status.ok ? status.hidden : undefined;
+    }, { timeout: 3_000 }).toBe(true);
+    await expect.poll(() => readMember(host1.launchId)?.height, { timeout: 3_000 }).toBe(STACK_PEEK);
+    expect(await requestNativeViewerHost(host2!, { op: "status" })).toMatchObject({ ok: true, hidden: true });
+
+    // Moving a group-hidden card onto another monitor with hidden peers clears group
+    // ownership: Shift+H must show only the moved card and leave destination peers hidden (#534).
+    const destPeerId = "d".repeat(32);
+    await publishStackGroup({ xdgRuntimeDir: runtime, instance }, 1, destPeerId, true);
+    fs.writeFileSync(fakes.clientsFile, JSON.stringify(movedClients));
+    const triggerDest = path.join(stackDir({ xdgRuntimeDir: runtime, instance }), "restack-move-dest.tmp");
+    fs.writeFileSync(triggerDest, "");
+    fs.rmSync(triggerDest, { force: true });
+    await expect.poll(() => readMember(host1.launchId)?.monitor, { timeout: 3_000 }).toBe(1);
+    await sleep(100);
+    const showCmdsBefore = fakes.calls().filter((entry) => entry.cmd === "setHidden" && entry.hidden === false).length;
+    fakes.cueViewer({ event: "stackHiddenRequested", hidden: false, targetClass: `pickforge-viewer-${host1.launchId}` });
+    await expect.poll(() => readMember(host1.launchId)?.height, { timeout: 3_000 }).toBe(fullHeight);
+    await expect.poll(
+      () => fakes.calls().filter((entry) => entry.cmd === "setHidden" && entry.hidden === false).length,
+      { timeout: 3_000 },
+    ).toBeGreaterThan(showCmdsBefore);
+    await sleep(150);
+    expect(await readStackGroup({ xdgRuntimeDir: runtime, instance }, 1)).toMatchObject({ hidden: true });
+    expect(await requestNativeViewerHost(host2!, { op: "status" })).toMatchObject({ ok: true, hidden: true });
+
+    await requestNativeViewerHost(host1, { op: "shutdown" });
+    await requestNativeViewerHost(host2!, { op: "shutdown" });
+    await running;
+    await running2;
+  }, 20_000);
+
+  it("reconciles local Show and Hide back to the viewer after a queued host Show (#534)", async () => {
+    const host = await start();
+    await until(() => readMember(host.launchId) !== undefined);
+    expect(await requestNativeViewerHost(host, { op: "hide" })).toMatchObject({ ok: true, hidden: true });
+    await until(() => readMember(host.launchId)?.height === STACK_PEEK);
+
+    // Slow down compositor work so a host Show queues behind an in-flight resize,
+    // and local Show + Hide viewer events arrive before the queue drains.
+    fakes.setState({ status: { configProvider: "lua" }, monitors: [monitor()], evalDelayMs: 250 });
+    const showPending = requestNativeViewerHost(host, { op: "show" });
+    await sleep(30);
+    fakes.cueViewer({ event: "hidden", hidden: false });
+    fakes.cueViewer({ event: "hidden", hidden: true });
+    await showPending;
+
+    await expect.poll(async () => {
+      const status = await requestNativeViewerHost(host, { op: "status" });
+      return status.ok ? status.hidden : undefined;
+    }, { timeout: 3_000 }).toBe(true);
+    await expect.poll(() => readMember(host.launchId)?.height, { timeout: 3_000 }).toBe(STACK_PEEK);
+    // Final command sent to the Rust viewer must reconcile back to hidden=true so capture stays paused.
+    await expect.poll(
+      () => fakes.calls().filter((entry) => entry.cmd === "setHidden").at(-1)?.hidden,
+      { timeout: 3_000 },
+    ).toBe(true);
+
+    fakes.setState({ status: { configProvider: "lua" }, monitors: [monitor()] });
+    await requestNativeViewerHost(host, { op: "shutdown" });
+    await running;
+  }, 15_000);
 
   it("keeps the viewer expanded when a newer request waits behind a timed-out one", async () => {
     const host = await start();

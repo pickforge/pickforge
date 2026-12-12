@@ -31,6 +31,9 @@ export class NativeControl {
 
   get active(): boolean { return this.handle !== undefined; }
 
+  /** True while holding a lease or acquiring one in flight. */
+  get busy(): boolean { return this.handle !== undefined || this.starting !== undefined; }
+
   take(reportFailure = false): Promise<void> {
     if (this.stopping || this.ending !== undefined) {
       this.options.send({ cmd: "control", state: "revoked", leaseId: "", reason: "unavailable" });

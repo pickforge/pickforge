@@ -1,5 +1,8 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { DirHandle, processIdentityMatches } from "@pickforge/lab-core";
 import { readViewerPrivateFile, writeViewerPrivateFile, VIEWER_LAUNCH_ID_PATTERN } from "@pickforge/lab-desktop-linux";
 import { THUMBNAIL_MARGIN, type HyprlandContext, type Rect } from "./hyprland.js";
@@ -73,12 +76,15 @@ function windowLength(value: unknown): boolean {
   return positive(value) && (value as number) <= 32_767;
 }
 
-/** Exactly the allowlisted keys, each valid, for the file's own launch id. */
+const REQUIRED_MEMBER_KEYS = ["launchId", "sessionId", "hostPid", "hostStartTicks", "monitor", "mode", "stackedAt", "hover", "width", "height"] as const;
+
+/** Only allowlisted keys, all required keys present, each valid, for the file's own launch id. */
 function validMember(value: unknown, launchId: string): value is StackMember {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const member = value as Record<string, unknown>;
   const keys = Object.keys(member);
-  if (keys.length !== MEMBER_KEYS.length || !MEMBER_KEYS.every((key) => keys.includes(key))) return false;
+  if (!keys.every((key) => (MEMBER_KEYS as readonly string[]).includes(key))) return false;
+  if (!REQUIRED_MEMBER_KEYS.every((key) => keys.includes(key))) return false;
   return member.launchId === launchId && MEMBER_KEYS.every((key) => MEMBER_FIELDS[key](member[key]));
 }
 
@@ -185,6 +191,150 @@ export function watchStack(ctx: StackContext, onChange: () => void): () => void 
   };
 }
 
+const GROUP_FILE = (monitor: number): string => `group-${monitor}.json`;
+const GROUP_LOCK_TIMEOUT_MS = 1_500;
+
+export interface StackGroupState {
+  epoch: number;
+  hidden: boolean;
+  key: string;
+}
+
+function validGroupState(value: unknown): value is StackGroupState {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const g = value as Record<string, unknown>;
+  if (!positive(g.epoch) || typeof g.hidden !== "boolean") return false;
+  return typeof g.key === "string" && g.key.length > 0 && g.key.length <= 96;
+}
+
+async function readGroupFromDir(directory: DirHandle, monitor: number): Promise<StackGroupState | undefined> {
+  const raw = await readViewerPrivateFile(directory, GROUP_FILE(monitor));
+  if (raw === undefined) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return validGroupState(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function groupLockAddress(directory: DirHandle, monitor: number): string {
+  const uid = process.getuid?.() ?? 0;
+  const key = crypto
+    .createHash("sha256")
+    .update(`${uid}\0${directory.stat.dev}\0${directory.stat.ino}\0${monitor}`)
+    .digest("hex")
+    .slice(0, 32);
+  return `\0pickforge-stack-group-${key}`;
+}
+
+async function tryBindGroupLock(address: string): Promise<net.Server | undefined> {
+  return new Promise<net.Server | undefined>((resolve, reject) => {
+    const server = net.createServer((socket) => socket.destroy());
+    server.unref();
+    server.once("error", (error: NodeJS.ErrnoException) => {
+      server.close();
+      if (error.code === "EADDRINUSE") resolve(undefined);
+      else reject(error);
+    });
+    server.listen({ path: address }, () => resolve(server));
+  });
+}
+
+/**
+ * Serialize per-monitor group state updates using a kernel-managed Linux
+ * abstract Unix domain socket bound to `(uid, dir.dev, dir.ino, monitor)`.
+ * Process exit or crash releases ownership immediately in the kernel with no
+ * stale lockfile or unlink race (#534).
+ */
+async function withMonitorGroupLock<T>(
+  directory: DirHandle,
+  monitor: number,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const address = groupLockAddress(directory, monitor);
+  const deadline = Date.now() + GROUP_LOCK_TIMEOUT_MS;
+  let server: net.Server | undefined;
+  while (Date.now() < deadline) {
+    server = await tryBindGroupLock(address);
+    if (server !== undefined) break;
+    await sleep(10);
+  }
+  if (server === undefined) {
+    throw new Error(`Timed out acquiring stack group lock for monitor ${monitor}`);
+  }
+  try {
+    return await operation();
+  } finally {
+    await new Promise<void>((resolve) => server!.close(() => resolve()));
+  }
+}
+
+/** Read the persisted monitor-scoped group toggle state, if present and valid (#534). */
+export async function readStackGroup(
+  ctx: StackContext,
+  monitor: number,
+): Promise<StackGroupState | undefined> {
+  if (!Number.isSafeInteger(monitor) || monitor < 0) return undefined;
+  return withStackDir(ctx, (directory) => readGroupFromDir(directory, monitor));
+}
+
+export interface ExpectedGroupEpoch {
+  epoch: number;
+  key: string;
+}
+
+export function groupSupersedes(
+  current: StackGroupState | undefined,
+  expected: ExpectedGroupEpoch,
+): boolean {
+  if (current === undefined) return false;
+  if (current.epoch !== expected.epoch) return current.epoch > expected.epoch;
+  return current.key !== expected.key;
+}
+
+/**
+ * Serialize and persist the next monitor-scoped group Hide/Show toggle (#534).
+ * Per-monitor locking guarantees strictly monotonic epochs under concurrent toggles
+ * and keeps each monitor's group state isolated from other monitors. When `expected`
+ * is provided, returns `undefined` instead of overwriting a newer group epoch.
+ */
+export function publishStackGroup(
+  ctx: StackContext,
+  monitor: number,
+  launchId: string,
+  hidden: boolean,
+): Promise<StackGroupState>;
+export function publishStackGroup(
+  ctx: StackContext,
+  monitor: number,
+  launchId: string,
+  hidden: boolean,
+  expected: ExpectedGroupEpoch,
+): Promise<StackGroupState | undefined>;
+export async function publishStackGroup(
+  ctx: StackContext,
+  monitor: number,
+  launchId: string,
+  hidden: boolean,
+  expected?: ExpectedGroupEpoch,
+): Promise<StackGroupState | undefined> {
+  if (!Number.isSafeInteger(monitor) || monitor < 0) throw new Error("Invalid monitor id");
+  if (!VIEWER_LAUNCH_ID_PATTERN.test(launchId)) throw new Error("Invalid launch id");
+  return withStackDir(ctx, (directory) =>
+    withMonitorGroupLock(directory, monitor, async () => {
+      const current = await readGroupFromDir(directory, monitor);
+      if (expected !== undefined && groupSupersedes(current, expected)) {
+        return undefined;
+      }
+      const epoch = (current?.epoch ?? 0) + 1;
+      const next: StackGroupState = { epoch, hidden, key: `${epoch}:${launchId}` };
+      await writeViewerPrivateFile(directory, GROUP_FILE(monitor), `${JSON.stringify(next)}\n`);
+      return next;
+    }),
+  );
+}
+
 /** One host's member file. Writes are serialized, and nothing is written after leave. */
 export class StackMembership {
   private member?: StackMember;
@@ -200,7 +350,17 @@ export class StackMembership {
   join(member: StackMember): Promise<void> {
     if (!VIEWER_LAUNCH_ID_PATTERN.test(member.launchId)) return Promise.reject(new Error("Invalid launch id"));
     this.member = { ...member };
-    return this.write();
+    return this.chain(async () => {
+      await withStackDir(this.ctx, (directory) =>
+        withMonitorGroupLock(directory, member.monitor, async () => {
+          const existing = await readStack(this.ctx).catch(() => []);
+          if (!existing.some((entry) => entry.monitor === member.monitor && entry.launchId !== member.launchId)) {
+            await directory.unlinkChild(GROUP_FILE(member.monitor)).catch(() => {});
+          }
+          await this.writeMemberFileInDir(directory);
+        }),
+      );
+    });
   }
 
   update(patch: StackUpdate): Promise<void> {
@@ -214,25 +374,55 @@ export class StackMembership {
     this.left = true;
     const member = this.member;
     if (member === undefined) return this.writes;
-    return this.chain(() => withStackDir(this.ctx, async (directory) => { await directory.unlinkChild(`${member.launchId}.json`); }));
+    return this.chain(() =>
+      withStackDir(this.ctx, (directory) =>
+        withMonitorGroupLock(directory, member.monitor, async () => {
+          await directory.unlinkChild(`${member.launchId}.json`);
+          const remaining = await readStack(this.ctx).catch(() => []);
+          if (!remaining.some((entry) => entry.monitor === member.monitor)) {
+            await directory.unlinkChild(GROUP_FILE(member.monitor)).catch(() => {});
+          }
+        }),
+      ),
+    );
   }
 
   read(): Promise<StackMember[]> {
     return readStack(this.ctx);
   }
 
+  readGroup(monitor: number): Promise<StackGroupState | undefined> {
+    return readStackGroup(this.ctx, monitor);
+  }
+
+  publishGroup(
+    monitor: number,
+    hidden: boolean,
+    expected?: ExpectedGroupEpoch,
+  ): Promise<StackGroupState | undefined> {
+    const member = this.member;
+    if (member === undefined || this.left) return Promise.resolve(undefined);
+    return expected === undefined
+      ? publishStackGroup(this.ctx, monitor, member.launchId, hidden)
+      : publishStackGroup(this.ctx, monitor, member.launchId, hidden, expected);
+  }
+
   watch(onChange: () => void): () => void {
     return watchStack(this.ctx, onChange);
   }
 
+  private async writeMemberFileInDir(directory: DirHandle): Promise<void> {
+    const member = this.member;
+    if (member === undefined || this.left) return;
+    // Only the allowlisted keys reach the file, in a fixed order.
+    const body = Object.fromEntries(
+      MEMBER_KEYS.filter((key) => member[key] !== undefined).map((key) => [key, member[key]]),
+    );
+    await writeViewerPrivateFile(directory, `${member.launchId}.json`, `${JSON.stringify(body)}\n`);
+  }
+
   private write(): Promise<void> {
-    return this.chain(async () => {
-      const member = this.member;
-      if (member === undefined || this.left) return;
-      // Only the allowlisted keys reach the file, in a fixed order.
-      const body = Object.fromEntries(MEMBER_KEYS.map((key) => [key, member[key]]));
-      await withStackDir(this.ctx, (directory) => writeViewerPrivateFile(directory, `${member.launchId}.json`, `${JSON.stringify(body)}\n`));
-    });
+    return this.chain(() => withStackDir(this.ctx, (directory) => this.writeMemberFileInDir(directory)));
   }
 
   private chain(operation: () => Promise<void>): Promise<void> {
