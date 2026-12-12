@@ -78,11 +78,8 @@ export function legacyMcpServerEntries(): Record<string, McpServerEntry> {
   };
 }
 
-export function renderJsonSnippet(
-  entry?: McpServerEntry,
-  opts: LinkOptions = {},
-): string {
-  const entries = snippetEntries(entry, opts);
+export function renderJsonSnippet(entry?: McpServerEntry): string {
+  const entries = { [MCP_SERVER_NAME]: entry ?? mcpServerEntry() };
   return `${JSON.stringify({ mcpServers: entries }, null, 2)}\n`;
 }
 

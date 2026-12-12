@@ -1,5 +1,3 @@
-export const packageName = "@pickforge/lab-core";
-
 export {
   DEFAULT_EXPORT_FRAME_MS,
   exportEvidenceRun,
