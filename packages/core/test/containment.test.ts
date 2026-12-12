@@ -1766,6 +1766,24 @@ describe("containment supervisor", () => {
     expect(fs.existsSync(started)).toBe(false);
     expect(fs.existsSync(missing)).toBe(false);
   }, 10_000);
+
+  it("scrubs inherited NODE_OPTIONS via containmentEnv so it cannot hijack the supervisor", () => {
+    // Control: the preload really hijacks a plain Node process when NODE_OPTIONS is inherited.
+    const die = path.join(root, "die.cjs");
+    fs.writeFileSync(die, "process.exit(99);\n");
+    const hostile = `--require ${die}`;
+    const hijacked = spawnSync(process.execPath, ["-e", "0"], {
+      env: { ...process.env, NODE_OPTIONS: hostile },
+    });
+    expect(hijacked.status).toBe(99);
+
+    const scope = createContainmentScope({ id: "desk-sup-node-opts", useCgroup: false });
+    const built = buildContainedCommand(process.execPath, scope, "/bin/true", []);
+    const clean = spawnSync(built.command, built.args, {
+      env: { ...process.env, NODE_OPTIONS: hostile, ...containmentEnv(scope) },
+    });
+    expect(clean.status).toBe(0);
+  }, 10_000);
 });
 
 describe("stale scope cgroups", () => {
