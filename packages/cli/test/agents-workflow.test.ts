@@ -31,9 +31,12 @@ it.each([
   expect(process.exitCode ?? 0).toBe(0);
   const workflowPath = path.join(home, "state", "agents", "device-pass.md");
   expect(output).toHaveBeenCalledWith(`Acceptance workflow: ${workflowPath}`);
-  expect(fs.readFileSync(workflowPath, "utf8")).toContain(
+  const workflow = fs.readFileSync(workflowPath, "utf8");
+  expect(workflow).toContain(
     "Pass is refused without a successful interaction and an inspected screenshot.",
   );
+  expect(workflow).toContain("Adaptive layout matrix");
+  expect(workflow).toContain("docs/adaptive-device-pass.md");
   await buildProgram().parseAsync([...args, "--json"]);
   expect(process.exitCode ?? 0).toBe(0);
   expect(JSON.parse(output.mock.calls.at(-1)![0]).snippets.devicePassPath).toBe(workflowPath);

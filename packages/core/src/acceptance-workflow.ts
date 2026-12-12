@@ -27,6 +27,32 @@ A pass is complete only when the scoped journeys succeeded on the stated viewpor
 Record failures, incomplete scope, or missing evidence honestly as fail, partial, or blocked; never infer acceptance from recording alone.
 Finish the session with session_destroy and use pickforge-lab artifacts report <runId> for the HTML report; verify its evidence links.
 A device pass does not itself approve a merge.
+
+## Adaptive layout matrix
+
+When verifying UI layout, run the journey across three default cases unless scoped narrower:
+1. Phone baseline (portrait phone, default 1.0 font scale, light theme, default locale).
+2. Unfolded foldable (use android_device_state / pickforge-lab android device-state --fold unfolded or --display-preset unfolded on Android, or a wide touch viewport on browser).
+3. Stress phone (200% font scale, dark mode, and an RTL locale such as ar-EG).
+
+Android state recipes pin an explicit Pickforge session (--session <id>) whose serial matches adb/maestro, save baselines before mutating, and restore only changed settings even after a failure:
+- Font scale: adb -s <serial> shell settings put system font_scale 2.0 (live config change; relaunch if text metrics are cached; restore saved baseline).
+- Dark mode: adb -s <serial> shell cmd uimode night yes (live uiMode config change; restore saved baseline).
+- RTL locale: adb -s <serial> shell cmd locale set-app-locales <pkg> --locales ar-EG on API 33+ only after reading the baseline with get-app-locales (restarts/recreates the app; restore saved locales or omit --locales to clear an empty baseline), or settings put global debug.force_rtl 1 with an app relaunch (restore saved value).
+- Fold/posture/display preset/rotation: use android_device_state / pickforge-lab android device-state --session <id> and call reset: true (--reset) on completion or failure only after a mutation succeeded and recorded its baseline.
+- Replay an existing Maestro flow across states with maestro --device <serial> test <flow.yaml> inside a reset-on-failure wrapper. Note: Android CLI Journeys are agent-interpreted tests, not deterministic replay.
+
+Browser sessions:
+- Set viewport, device pixel ratio, and color scheme with DevTools emulate (for example viewport "390x844x3,mobile,touch", colorScheme "dark") and resize_page for window sizing. Observe actual innerWidth, innerHeight, devicePixelRatio, prefers-color-scheme, dir, and lang from the page before capturing.
+- Reset on completion or failure with emulate({ colorScheme: "auto", viewport: "" }) and resize_page back to baseline, then session_destroy.
+- Lighthouse (lighthouse_audit) runs in its own navigation or snapshot mode with its own desktop or mobile device settings; never present a Lighthouse report as proof of the journey's interactive device state.
+
+Linux desktop sessions:
+- Apply scale (GDK_SCALE, GDK_DPI_SCALE, QT_SCALE_FACTOR, Xft.dpi, or Chromium --force-device-scale-factor), dark theme (GTK_THEME=Adwaita:dark, gsettings org.gnome.desktop.interface color-scheme 'prefer-dark', or --force-dark-mode), and locale (LANG/LC_ALL) inside the isolated session.
+- Most desktop scale, locale, and env-based theme overrides require restarting the app process; only portal-backed gsettings color-scheme updates live on supporting GTK 4/Qt 6 apps. LANG alone does not guarantee RTL (the locale must be installed and supported by the app and toolkit; verify RTL visually).
+- Revert any session-scoped gsettings or xrdb changes even after a failure and tear down with session_destroy.
+
+Record both requested and observed device state on every capture using the schema v4 capture record (#352), leaving unobserved values unknown. See docs/adaptive-device-pass.md for full runnable recipes.
 `;
 
 /** Short MCP server instructions; the device_pass prompt carries the full workflow. */
