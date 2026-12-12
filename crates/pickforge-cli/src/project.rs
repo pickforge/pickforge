@@ -369,7 +369,42 @@ enum GradleToken {
     Punct(char),
 }
 
+fn read_gradle_triple_string(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    quote: char,
+) -> String {
+    let mut value = String::new();
+    let mut run = 0usize;
+    for ch in chars.by_ref() {
+        if ch == quote {
+            run += 1;
+            if run == 3 {
+                while chars.peek() == Some(&quote) {
+                    chars.next();
+                    value.push(quote);
+                }
+                return value;
+            }
+            continue;
+        }
+        for _ in 0..run {
+            value.push(quote);
+        }
+        run = 0;
+        value.push(ch);
+    }
+    value
+}
+
 fn read_gradle_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, quote: char) -> String {
+    if chars.peek() == Some(&quote) {
+        chars.next();
+        if chars.peek() == Some(&quote) {
+            chars.next();
+            return read_gradle_triple_string(chars, quote);
+        }
+        return String::new();
+    }
     let mut value = String::new();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
@@ -385,6 +420,24 @@ fn read_gradle_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, quot
     value
 }
 
+fn skip_gradle_block_comment(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    let mut depth = 1usize;
+    while depth > 0 {
+        match chars.next() {
+            Some('/') if chars.peek() == Some(&'*') => {
+                chars.next();
+                depth += 1;
+            }
+            Some('*') if chars.peek() == Some(&'/') => {
+                chars.next();
+                depth -= 1;
+            }
+            None => break,
+            _ => {}
+        }
+    }
+}
+
 fn skip_gradle_comment(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
     if chars.peek() == Some(&'/') {
         for c in chars.by_ref() {
@@ -396,12 +449,7 @@ fn skip_gradle_comment(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> 
     }
     if chars.peek() == Some(&'*') {
         chars.next();
-        while let Some(c) = chars.next() {
-            if c == '*' && chars.peek() == Some(&'/') {
-                chars.next();
-                break;
-            }
-        }
+        skip_gradle_block_comment(chars);
         return true;
     }
     false
