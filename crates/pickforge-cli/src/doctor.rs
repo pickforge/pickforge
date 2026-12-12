@@ -156,7 +156,7 @@ fn auto_framework_check(canonical: &Path) -> (Option<String>, Check, &'static [&
             ),
             &ANDROID_TOOLS,
         ),
-        Ok(ProjectDetection::Ambiguous(found)) => {
+        Ok(ProjectDetection::AmbiguousRoot(found)) => {
             let names = found
                 .iter()
                 .map(ToString::to_string)
@@ -165,10 +165,24 @@ fn auto_framework_check(canonical: &Path) -> (Option<String>, Check, &'static [&
             let check = Check::new(
                 "project.framework",
                 CheckStatus::Fail,
-                format!("multiple frameworks detected ({names})"),
+                format!("multiple frameworks detected at project root ({names})"),
+            )
+            .with_remediation("pass --pack <flutter|android|base>");
+            (None, check, &[])
+        }
+        Ok(ProjectDetection::AmbiguousChildren(found)) => {
+            let names = found
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let check = Check::new(
+                "project.framework",
+                CheckStatus::Fail,
+                format!("multiple frameworks detected in child directories ({names})"),
             )
             .with_remediation(
-                "pass --pack <flutter|android|base> or point --project-dir at one app",
+                "point --project-dir at one app, or pass --pack base at the workspace root",
             );
             (None, check, &[])
         }

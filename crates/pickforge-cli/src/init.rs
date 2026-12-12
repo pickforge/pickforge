@@ -90,8 +90,12 @@ pub enum InitError {
     NotDirectory(String),
     #[error("Flutter project validation failed: {0}")]
     Framework(#[from] project::FrameworkError),
-    #[error("multiple frameworks detected ({0}); pass `--pack <flutter|android|base>` or point `--project-dir` at one app")]
+    #[error(
+        "multiple frameworks detected at project root ({0}); pass `--pack <flutter|android|base>`"
+    )]
     AmbiguousFramework(String),
+    #[error("multiple frameworks detected in child directories ({0}); point `--project-dir` at one app, or pass `--pack base` at the workspace root")]
+    AmbiguousChildFrameworks(String),
     #[error("project identity failed: {0}")]
     Identity(#[from] project::ProjectIdentityError),
     #[error("state directory resolution failed: {0}")]
@@ -370,13 +374,21 @@ pub fn resolve_init_pack(
         project::ProjectDetection::Single(project::Framework::Android) => {
             Ok(IntegrationPack::android())
         }
-        project::ProjectDetection::Ambiguous(found) => {
+        project::ProjectDetection::AmbiguousRoot(found) => {
             let names = found
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
             Err(InitError::AmbiguousFramework(names))
+        }
+        project::ProjectDetection::AmbiguousChildren(found) => {
+            let names = found
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(InitError::AmbiguousChildFrameworks(names))
         }
         project::ProjectDetection::None => Ok(IntegrationPack::base()),
     }

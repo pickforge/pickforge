@@ -339,7 +339,8 @@ impl fmt::Display for Framework {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectDetection {
     Single(Framework),
-    Ambiguous(Vec<Framework>),
+    AmbiguousRoot(Vec<Framework>),
+    AmbiguousChildren(Vec<Framework>),
     None,
 }
 
@@ -414,18 +415,13 @@ pub fn detect_android(project_dir: &Path) -> bool {
 
 fn root_frameworks(project_dir: &Path) -> Result<Vec<Framework>, FrameworkError> {
     let mut found = Vec::new();
-    let mut non_flutter_pubspec = false;
     match detect_flutter(project_dir) {
         Ok(()) => found.push(Framework::Flutter),
-        Err(FrameworkError::PubspecMissing) => {}
-        Err(FrameworkError::NotFlutter) => non_flutter_pubspec = true,
+        Err(FrameworkError::PubspecMissing | FrameworkError::NotFlutter) => {}
         Err(error) => return Err(error),
     }
     if detect_android(project_dir) {
         found.push(Framework::Android);
-    }
-    if found.is_empty() && non_flutter_pubspec {
-        return Err(FrameworkError::NotFlutter);
     }
     Ok(found)
 }
@@ -478,11 +474,11 @@ pub fn detect_project_framework(project_dir: &Path) -> Result<ProjectDetection, 
     let root = root_frameworks(project_dir)?;
     match root.len() {
         1 => Ok(ProjectDetection::Single(root[0])),
-        2.. => Ok(ProjectDetection::Ambiguous(root)),
+        2.. => Ok(ProjectDetection::AmbiguousRoot(root)),
         0 => {
             let nested = monorepo_child_frameworks(project_dir);
             if nested.len() > 1 {
-                Ok(ProjectDetection::Ambiguous(nested))
+                Ok(ProjectDetection::AmbiguousChildren(nested))
             } else {
                 Ok(ProjectDetection::None)
             }

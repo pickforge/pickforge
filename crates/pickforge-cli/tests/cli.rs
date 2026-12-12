@@ -683,9 +683,16 @@ fn monorepo_and_hybrid_projects_require_explicit_pack_while_flutter_android_subd
     let fl_json: serde_json::Value = serde_json::from_slice(&fl.get_output().stdout).unwrap();
     assert_eq!(fl_json["plan"]["pack"]["name"], "pickforge-flutter");
 
-    // 2. Monorepo root with both flutter-app/ and android-app/ asks for explicit --pack.
+    // 2. Monorepo root with both flutter-app/ and android-app/ (even with a
+    // plain Dart workspace pubspec.yaml) directs users to --project-dir or
+    // --pack base rather than offering --pack flutter at the workspace root.
     let mono = temp.path().join("monorepo");
     std::fs::create_dir_all(mono.join("flutter-app")).unwrap();
+    std::fs::write(
+        mono.join("pubspec.yaml"),
+        "name: workspace_root\nenvironment:\n  sdk: ^3.5.0\n",
+    )
+    .unwrap();
     std::fs::write(mono.join("flutter-app/pubspec.yaml"), FLUTTER_PUBSPEC).unwrap();
     android_project(&mono, "android-app");
 
@@ -696,19 +703,22 @@ fn monorepo_and_hybrid_projects_require_explicit_pack_while_flutter_android_subd
         .code(1);
     let amb_out = String::from_utf8_lossy(&amb.get_output().stdout);
     assert!(
-        amb_out.contains("multiple frameworks detected")
-            && amb_out.contains("--pack <flutter|android|base>"),
+        amb_out.contains("multiple frameworks detected in child directories")
+            && amb_out.contains("--project-dir")
+            && amb_out.contains("--pack base")
+            && !amb_out.contains("--pack <flutter|android|base>"),
         "{amb_out}"
     );
     assert!(!temp.path().join("state").exists());
 
-    // Explicit --pack resolves the monorepo cleanly.
-    let explicit = pickforge(temp.path(), &["android"])
+    // Explicit --pack base resolves the monorepo root cleanly, and pointing
+    // --project-dir at flutter-app/ resolves the Flutter pack cleanly.
+    let explicit = pickforge(temp.path(), &["claude"])
         .args([
             "init",
             "--dry-run",
             "--pack",
-            "android",
+            "base",
             "--json",
             "--project-dir",
         ])
@@ -717,9 +727,38 @@ fn monorepo_and_hybrid_projects_require_explicit_pack_while_flutter_android_subd
         .success();
     let explicit_json: serde_json::Value =
         serde_json::from_slice(&explicit.get_output().stdout).unwrap();
-    assert_eq!(explicit_json["plan"]["pack"]["name"], "pickforge-android");
+    assert_eq!(explicit_json["plan"]["pack"]["name"], "pickforge-base");
 
-    // 3. Hybrid root with both pubspec.yaml and root Gradle Android also asks for --pack.
+    let child_flutter = pickforge(temp.path(), &["dart"])
+        .args(["init", "--dry-run", "--json", "--project-dir"])
+        .arg(mono.join("flutter-app"))
+        .assert()
+        .success();
+    let child_flutter_json: serde_json::Value =
+        serde_json::from_slice(&child_flutter.get_output().stdout).unwrap();
+    assert_eq!(
+        child_flutter_json["plan"]["pack"]["name"],
+        "pickforge-flutter"
+    );
+
+    // 3. A standalone plain Dart pubspec.yaml without Flutter selects base.
+    let plain_dart = temp.path().join("plain-dart");
+    std::fs::create_dir_all(&plain_dart).unwrap();
+    std::fs::write(
+        plain_dart.join("pubspec.yaml"),
+        "name: plain_dart\ndependencies:\n  http: ^1.0.0\n",
+    )
+    .unwrap();
+    let dart_init = pickforge(temp.path(), &["claude"])
+        .args(["init", "--dry-run", "--json", "--project-dir"])
+        .arg(&plain_dart)
+        .assert()
+        .success();
+    let dart_init_json: serde_json::Value =
+        serde_json::from_slice(&dart_init.get_output().stdout).unwrap();
+    assert_eq!(dart_init_json["plan"]["pack"]["name"], "pickforge-base");
+
+    // 4. Hybrid root with both pubspec.yaml and root Gradle Android asks for --pack.
     let hybrid = android_project(temp.path(), "hybrid");
     std::fs::write(hybrid.join("pubspec.yaml"), FLUTTER_PUBSPEC).unwrap();
     let hybrid_amb = pickforge(temp.path(), &["dart", "android"])
@@ -733,7 +772,11 @@ fn monorepo_and_hybrid_projects_require_explicit_pack_while_flutter_android_subd
     assert!(hybrid_json["checks"][1]["summary"]
         .as_str()
         .unwrap()
-        .contains("multiple frameworks detected"));
+        .contains("multiple frameworks detected at project root"));
+    assert!(hybrid_json["checks"][1]["remediation"]
+        .as_str()
+        .unwrap()
+        .contains("--pack <flutter|android|base>"));
 }
 
 #[cfg(unix)]

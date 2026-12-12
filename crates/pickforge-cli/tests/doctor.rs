@@ -67,24 +67,33 @@ fn check<'a>(report: &'a DoctorReport, id: &str) -> &'a pickforge_cli::Check {
 }
 
 #[test]
-fn non_flutter_pubspec_fails_the_framework_check() {
+fn non_flutter_pubspec_uses_base_on_auto_and_fails_explicit_flutter_pack() {
     let temp = TempDir::new().unwrap();
     let project_dir = temp.path().join("app");
     write_project(
         &project_dir,
         Some("name: plain_dart\ndependencies:\n  http: ^1.0.0\n"),
     );
+    let env = env_with(temp.path(), &all_tools());
 
-    let report = diagnose(&project_dir, &env_with(temp.path(), &all_tools()));
+    let auto = diagnose(&project_dir, &env);
+    assert!(auto.ready, "{auto:?}");
+    assert_eq!(auto.project.framework.as_deref(), Some("base"));
+    assert_eq!(check(&auto, "project.framework").status, CheckStatus::Pass);
 
-    assert!(!report.ready);
-    assert_eq!(report.project.framework, None);
-    let framework = check(&report, "project.framework");
+    let explicit = pickforge_cli::doctor::diagnose_with_pack(
+        &project_dir,
+        &env,
+        Some(pickforge_cli::adapters::PackChoice::Flutter),
+    );
+    assert!(!explicit.ready);
+    assert_eq!(explicit.project.framework, None);
+    let framework = check(&explicit, "project.framework");
     assert_eq!(framework.status, CheckStatus::Fail);
     assert!(framework.remediation.is_some());
 }
 
-fn assert_not_flutter_process(project_dir: &Path, root: &Path) {
+fn assert_not_flutter_process(project_dir: &Path, root: &Path, extra_args: &[&str]) {
     let output = Command::cargo_bin("pickforge")
         .unwrap()
         .env_clear()
@@ -92,7 +101,9 @@ fn assert_not_flutter_process(project_dir: &Path, root: &Path) {
         .env("HOME", root.join("home"))
         .env("USERPROFILE", root.join("home"))
         .env("PICKFORGE_HOME", root.join("state"))
-        .args(["doctor", "--json", "--project-dir"])
+        .args(["doctor", "--json"])
+        .args(extra_args)
+        .arg("--project-dir")
         .arg(project_dir)
         .timeout(Duration::from_secs(5))
         .assert()
@@ -111,7 +122,7 @@ fn assert_hostile_pubspec(pubspec: &str, expected: &str) {
     let project_dir = temp.path().join("app");
     write_project(&project_dir, Some(pubspec));
 
-    assert_not_flutter_process(&project_dir, temp.path());
+    assert_not_flutter_process(&project_dir, temp.path(), &[]);
 
     let result = project::detect_flutter(&project_dir);
     assert!(
@@ -268,7 +279,7 @@ fn empty_and_non_mapping_pubspecs_are_not_flutter() {
             Err(project::FrameworkError::NotFlutter),
             "{pubspec}"
         );
-        assert_not_flutter_process(temp.path(), temp.path());
+        assert_not_flutter_process(temp.path(), temp.path(), &["--pack", "flutter"]);
     }
 }
 
