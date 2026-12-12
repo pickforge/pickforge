@@ -212,6 +212,23 @@ describe("planCreateAvd", () => {
     const result = planCreateAvd({ ...baseAvd, avdName: "-bad name" });
     expect(result.ok).toBe(false);
   });
+
+  it("passes --device when a foldable or resizable profile is requested (#355)", () => {
+    const result = planCreateAvd({ ...baseAvd, device: "pixel_fold" });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(commandOf(result.plan.steps[0]!).args).toEqual([
+      "create",
+      "avd",
+      "-n",
+      "pickforge-avd",
+      "-k",
+      "system-images;android-34;google_apis;x86_64",
+      "--device",
+      "pixel_fold",
+    ]);
+    expect(result.plan.steps[0]!.title).toContain("device pixel_fold");
+  });
 });
 
 describe("planPickforgeHome", () => {

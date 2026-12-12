@@ -27,6 +27,13 @@ import {
   type AndroidBackendSelection,
 } from "./backend.js";
 import { startFailureRecord, type EmulatorBootMode } from "./diagnostics.js";
+import {
+  hasDeviceStateDefaults,
+  isDeviceStateDefaults,
+  isEmulatorSerial,
+  resetDeviceState,
+  type DeviceStateDefaults,
+} from "./device-controls.js";
 import { startEmulator, stopEmulator, waitForBoot } from "./emulator.js";
 import {
   GenymotionStartError,
@@ -39,6 +46,8 @@ import {
 export const ANDROID_START_FAILURE_META_KEY = "androidStartFailure";
 /** Session record `meta` key for the Genymotion device UUID that the player names. */
 export const GENYMOTION_UUID_META_KEY = "genymotionUuid";
+/** Session record `meta` key storing pre-mutation device defaults for teardown reset. */
+export const ANDROID_DEVICE_DEFAULTS_META_KEY = "androidDeviceDefaults";
 
 export interface CreateAndroidSessionOptions {
   projectDir: string;
@@ -445,6 +454,77 @@ function hasRecordedDevice(record: SessionRecord): boolean {
   );
 }
 
+/** Read any recorded pre-mutation device state defaults for an Android session. */
+export async function getAndroidSessionDeviceDefaults(
+  id: string,
+  registryEnv: EnvLike = process.env,
+): Promise<DeviceStateDefaults | undefined> {
+  const record = await getSession(id, registryEnv);
+  const raw = record?.meta?.[ANDROID_DEVICE_DEFAULTS_META_KEY];
+  return isDeviceStateDefaults(raw) && hasDeviceStateDefaults(raw) ? raw : undefined;
+}
+
+/**
+ * Persist original pre-mutation device defaults on the session record so both
+ * explicit reset and session teardown restore the AVD before quickboot save.
+ */
+export async function recordAndroidSessionDeviceDefaults(
+  id: string,
+  defaults: DeviceStateDefaults,
+  registryEnv: EnvLike = process.env,
+): Promise<DeviceStateDefaults | undefined> {
+  if (!hasDeviceStateDefaults(defaults)) return undefined;
+  const record = await getSession(id, registryEnv);
+  if (record === undefined) return undefined;
+  const raw = record.meta?.[ANDROID_DEVICE_DEFAULTS_META_KEY];
+  const existing = isDeviceStateDefaults(raw) ? raw : {};
+  const merged: DeviceStateDefaults = {
+    ...(defaults.posture !== undefined ? { posture: defaults.posture } : {}),
+    ...(defaults.fold !== undefined ? { fold: defaults.fold } : {}),
+    ...(defaults.displayPreset !== undefined ? { displayPreset: defaults.displayPreset } : {}),
+    ...(defaults.rotation !== undefined ? { rotation: defaults.rotation } : {}),
+    ...existing,
+  };
+  await updateSession(
+    id,
+    { meta: { ...record.meta, [ANDROID_DEVICE_DEFAULTS_META_KEY]: merged } },
+    registryEnv,
+  );
+  return merged;
+}
+
+/** Clear recorded device defaults once the session has been explicitly reset. */
+export async function clearAndroidSessionDeviceDefaults(
+  id: string,
+  registryEnv: EnvLike = process.env,
+): Promise<void> {
+  const record = await getSession(id, registryEnv);
+  if (record === undefined || record.meta?.[ANDROID_DEVICE_DEFAULTS_META_KEY] === undefined) {
+    return;
+  }
+  const meta = { ...record.meta };
+  delete meta[ANDROID_DEVICE_DEFAULTS_META_KEY];
+  await updateSession(id, { meta }, registryEnv);
+}
+
+async function resetBeforeStop(
+  record: SessionRecord,
+  opts: AndroidSessionOpOptions,
+): Promise<void> {
+  if (androidSessionBackend(record) !== "avd") return;
+  const serial = record.android?.serial;
+  if (serial === undefined || !isEmulatorSerial(serial)) return;
+  const raw = record.meta?.[ANDROID_DEVICE_DEFAULTS_META_KEY];
+  if (!isDeviceStateDefaults(raw) || !hasDeviceStateDefaults(raw)) return;
+  await resetDeviceState({
+    serial,
+    sdk: opts.sdk,
+    env: opts.env,
+    timeoutMs: opts.timeoutMs,
+    defaults: raw,
+  }).catch(() => {});
+}
+
 async function stopAndroidEmulator(
   record: SessionRecord,
   registryEnv: EnvLike,
@@ -453,6 +533,7 @@ async function stopAndroidEmulator(
   const id = record.id;
   const android = record.android;
   if (hasRecordedDevice(record)) {
+    await resetBeforeStop(record, opts);
     let stopped: boolean;
     let failure: Error | undefined;
     try {

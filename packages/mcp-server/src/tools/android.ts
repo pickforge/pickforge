@@ -2,11 +2,19 @@ import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import {
+  applyDeviceStateChange,
   back,
+  clearAndroidSessionDeviceDefaults,
   clearLogcat,
   compactUiTree,
   DEFAULT_COMPACT_MAX_CHARS,
   DEFAULT_RAW_MAX_CHARS,
+  DEVICE_POSTURES,
+  DISPLAY_PRESETS,
+  FOLD_ACTIONS,
+  getAndroidSessionDeviceDefaults,
+  getDeviceDisplayState,
+  hasDeviceStateChange,
   getScreenDensity,
   getUiTree,
   home,
@@ -17,6 +25,9 @@ import {
   MAX_UI_TREE_MAX_CHARS,
   maybeWaitForGuestReady,
   MIN_UI_TREE_MAX_CHARS,
+  recordAndroidSessionDeviceDefaults,
+  resetDeviceState,
+  ROTATION_DEGREES,
   runAdb,
   MAX_SWIPE_COORDINATE,
   MAX_SWIPE_DURATION_MS,
@@ -24,6 +35,8 @@ import {
   swipe,
   tap,
   typeText,
+  type DeviceStateChange,
+  type RotationDegrees,
 } from "@pickforge/lab-android";
 import {
   redactSecrets,
@@ -837,6 +850,157 @@ function registerAndroidTool11(server: McpServer, ctx: ServerContext): void {
   );
 }
 
+const rotationSchema = z
+  .number()
+  .int()
+  .refine(
+    (value): value is RotationDegrees =>
+      (ROTATION_DEGREES as readonly number[]).includes(value),
+    { message: "Expected rotation 0, 90, 180, or 270" },
+  );
+
+interface DeviceStateToolArgs {
+  session?: string;
+  serial?: string;
+  fold?: (typeof FOLD_ACTIONS)[number];
+  posture?: (typeof DEVICE_POSTURES)[number];
+  displayPreset?: (typeof DISPLAY_PRESETS)[number];
+  rotation?: RotationDegrees;
+  rotate?: boolean;
+  reset?: boolean;
+}
+
+function hasDeviceMutation(args: DeviceStateToolArgs): boolean {
+  return hasDeviceStateChange(args);
+}
+
+async function handleAndroidDeviceState(
+  ctx: ServerContext,
+  target: AndroidTarget,
+  args: DeviceStateToolArgs,
+): Promise<ToolReport> {
+  const mutation = hasDeviceMutation(args);
+  if (args.reset === true && mutation) {
+    throw new Error("Pass reset=true alone, not combined with state mutations");
+  }
+  if (args.reset === true) {
+    const defaults =
+      target.sessionId === undefined
+        ? undefined
+        : await getAndroidSessionDeviceDefaults(target.sessionId, ctx.env);
+    const result = await resetDeviceState({
+      serial: target.serial,
+      env: ctx.env,
+      defaults,
+    });
+    if (target.sessionId !== undefined) {
+      await clearAndroidSessionDeviceDefaults(target.sessionId, ctx.env);
+    }
+    return {
+      data: {
+        ...targetData(target),
+        reset: true,
+        restored: result.restored,
+        state: result.state,
+      },
+    };
+  }
+  if (!mutation) {
+    const state = await getDeviceDisplayState({
+      serial: target.serial,
+      env: ctx.env,
+    });
+    return { data: { ...targetData(target), state } };
+  }
+  const change: DeviceStateChange = {
+    ...(args.fold === undefined ? {} : { fold: args.fold }),
+    ...(args.posture === undefined ? {} : { posture: args.posture }),
+    ...(args.displayPreset === undefined ? {} : { displayPreset: args.displayPreset }),
+    ...(args.rotation === undefined ? {} : { rotation: args.rotation }),
+    ...(args.rotate === true ? { rotate: true } : {}),
+  };
+  const applied = await applyDeviceStateChange({
+    serial: target.serial,
+    env: ctx.env,
+    change,
+  });
+  if (target.sessionId !== undefined) {
+    await recordAndroidSessionDeviceDefaults(
+      target.sessionId,
+      applied.defaults,
+      ctx.env,
+    );
+  }
+  return {
+    data: {
+      ...targetData(target),
+      before: applied.before,
+      state: applied.after,
+      defaults: applied.defaults,
+    },
+  };
+}
+
+function registerAndroidDeviceStateTool(
+  server: McpServer,
+  ctx: ServerContext,
+): void {
+  server.registerTool(
+    "android_device_state",
+    {
+      title: "Android device state",
+      description:
+        "Inspect or change Android emulator fold, posture, Resizable display " +
+        "preset, or screen rotation without relaunching the app, or reset " +
+        "back to the session's default device state. With no mutation flags " +
+        "and reset omitted, returns the current observed display size, " +
+        "density, rotation, and device state. Requires an AVD emulator serial " +
+        "for mutations; unsupported controls fail explicitly with an error.",
+      inputSchema: {
+        ...targetArgs,
+        fold: z
+          .enum(FOLD_ACTIONS)
+          .optional()
+          .describe('Foldable hinge state: "folded" or "unfolded"'),
+        posture: z
+          .enum(DEVICE_POSTURES)
+          .optional()
+          .describe(
+            'Foldable posture: "closed", "half-opened", "opened", "flipped", or "tent"',
+          ),
+        displayPreset: z
+          .enum(DISPLAY_PRESETS)
+          .optional()
+          .describe(
+            'Resizable AVD display preset: "phone", "unfolded", "tablet", or "desktop"',
+          ),
+        rotation: rotationSchema
+          .optional()
+          .describe("Target screen rotation in degrees: 0, 90, 180, or 270"),
+        rotate: z
+          .boolean()
+          .optional()
+          .describe("Rotate the emulator screen by one 90-degree step"),
+        reset: z
+          .boolean()
+          .optional()
+          .describe(
+            "Restore the device to its recorded pre-mutation defaults (or upright/unfolded)",
+          ),
+      },
+    },
+    (args) =>
+      runTool(async () => {
+        const target = await resolveAndroidTarget(ctx, args);
+        return withMcpEvidence(
+          ctx,
+          { sessionId: target.sessionId, tool: "android_device_state" },
+          () => handleAndroidDeviceState(ctx, target, args),
+        );
+      }),
+  );
+}
+
 export function registerAndroidTools(server: McpServer, ctx: ServerContext): void {
   registerAndroidTool1(server, ctx);
   registerAndroidTool2(server, ctx);
@@ -850,4 +1014,5 @@ export function registerAndroidTools(server: McpServer, ctx: ServerContext): voi
   registerAndroidTool9(server, ctx);
   registerAndroidTool10(server, ctx);
   registerAndroidTool11(server, ctx);
+  registerAndroidDeviceStateTool(server, ctx);
 }

@@ -1,0 +1,853 @@
+import { runCommand, type EnvLike } from "@pickforge/lab-core";
+import { assertSerial, buildDensityArgs, resolveAdb } from "./adb.js";
+import { parseWmDensity } from "./ui-tree.js";
+import { sleep } from "./util.js";
+
+export const FOLD_ACTIONS = ["folded", "unfolded"] as const;
+export type FoldAction = (typeof FOLD_ACTIONS)[number];
+
+export const DEVICE_POSTURES = [
+  "closed",
+  "half-opened",
+  "opened",
+  "flipped",
+  "tent",
+] as const;
+export type DevicePosture = (typeof DEVICE_POSTURES)[number];
+
+export const DISPLAY_PRESETS = [
+  "phone",
+  "unfolded",
+  "tablet",
+  "desktop",
+] as const;
+export type DisplayPreset = (typeof DISPLAY_PRESETS)[number];
+
+export const ROTATION_DEGREES = [0, 90, 180, 270] as const;
+export type RotationDegrees = (typeof ROTATION_DEGREES)[number];
+
+const POSTURE_IDS: Readonly<Record<DevicePosture, number>> = {
+  closed: 1,
+  "half-opened": 2,
+  opened: 3,
+  flipped: 4,
+  tent: 5,
+};
+
+const DISPLAY_PRESET_IDS: Readonly<Record<DisplayPreset, number>> = {
+  phone: 0,
+  unfolded: 1,
+  tablet: 2,
+  desktop: 3,
+};
+
+const EMULATOR_SERIAL_RE = /^emulator-\d+$/;
+const EMU_KO_LINE_RE = /^\s*KO(?::|\s|$)(.*)$/im;
+const DEFAULT_CONTROL_TIMEOUT_MS = 15_000;
+const DEFAULT_SETTLE_TIMEOUT_MS = 1_500;
+const DEFAULT_SETTLE_POLL_MS = 150;
+const MAX_ROTATE_STEPS = 4;
+
+export interface DeviceDisplayState {
+  width: number | null;
+  height: number | null;
+  physicalWidth: number | null;
+  physicalHeight: number | null;
+  density: number | null;
+  rotation: RotationDegrees | null;
+  deviceState: string | null;
+  displayPreset: DisplayPreset | null;
+}
+
+export interface DeviceStateDefaults {
+  posture?: DevicePosture;
+  fold?: FoldAction;
+  displayPreset?: DisplayPreset;
+  rotation?: RotationDegrees;
+}
+
+export interface DeviceStateChange {
+  fold?: FoldAction;
+  posture?: DevicePosture;
+  displayPreset?: DisplayPreset;
+  rotation?: RotationDegrees;
+  rotate?: boolean;
+}
+
+export interface DeviceControlTargetOptions {
+  serial: string;
+  sdk?: string | null;
+  env?: EnvLike;
+  timeoutMs?: number;
+}
+
+export interface ApplyDeviceStateOptions extends DeviceControlTargetOptions {
+  change: DeviceStateChange;
+  settleTimeoutMs?: number;
+  pollIntervalMs?: number;
+}
+
+export interface ApplyDeviceStateResult {
+  before: DeviceDisplayState;
+  after: DeviceDisplayState;
+  defaults: DeviceStateDefaults;
+}
+
+export interface ResetDeviceStateOptions extends DeviceControlTargetOptions {
+  defaults?: DeviceStateDefaults;
+  settleTimeoutMs?: number;
+  pollIntervalMs?: number;
+}
+
+export interface ResetDeviceStateResult {
+  restored: string[];
+  state: DeviceDisplayState;
+}
+
+export class UnsupportedDeviceControlError extends Error {
+  readonly control: string;
+  readonly serial: string;
+  readonly reason: string;
+
+  constructor(control: string, serial: string, reason: string) {
+    super(
+      `Unsupported Android device control "${control}" on ${serial}: ${reason}`,
+    );
+    this.name = "UnsupportedDeviceControlError";
+    this.control = control;
+    this.serial = serial;
+    this.reason = reason;
+  }
+}
+
+export function isEmulatorSerial(serial: string): boolean {
+  return EMULATOR_SERIAL_RE.test(serial);
+}
+
+export function assertEmulatorSerial(serial: string, control: string): void {
+  assertSerial(serial);
+  if (!isEmulatorSerial(serial)) {
+    throw new UnsupportedDeviceControlError(
+      control,
+      serial,
+      "emulator console controls require an Android AVD emulator serial (emulator-<port>)",
+    );
+  }
+}
+
+export function buildEmuFoldArgs(serial: string): string[] {
+  assertEmulatorSerial(serial, "fold");
+  return ["-s", serial, "emu", "fold"];
+}
+
+export function buildEmuUnfoldArgs(serial: string): string[] {
+  assertEmulatorSerial(serial, "unfold");
+  return ["-s", serial, "emu", "unfold"];
+}
+
+export function buildEmuPostureArgs(
+  serial: string,
+  posture: DevicePosture,
+): string[] {
+  assertEmulatorSerial(serial, "posture");
+  const id = POSTURE_IDS[posture];
+  if (id === undefined) {
+    throw new Error(
+      `Invalid posture "${String(posture)}": expected one of ${DEVICE_POSTURES.join(", ")}`,
+    );
+  }
+  return ["-s", serial, "emu", "posture", String(id)];
+}
+
+export function buildEmuResizeDisplayArgs(
+  serial: string,
+  preset: DisplayPreset,
+): string[] {
+  assertEmulatorSerial(serial, "displayPreset");
+  const id = DISPLAY_PRESET_IDS[preset];
+  if (id === undefined) {
+    throw new Error(
+      `Invalid displayPreset "${String(preset)}": expected one of ${DISPLAY_PRESETS.join(", ")}`,
+    );
+  }
+  return ["-s", serial, "emu", "resize-display", String(id)];
+}
+
+export function buildEmuRotateArgs(serial: string): string[] {
+  assertEmulatorSerial(serial, "rotate");
+  return ["-s", serial, "emu", "rotate"];
+}
+
+export function buildWmSizeArgs(serial: string): string[] {
+  assertSerial(serial);
+  return ["-s", serial, "shell", "wm", "size"];
+}
+
+export function buildDeviceStateArgs(serial: string): string[] {
+  assertSerial(serial);
+  return ["-s", serial, "shell", "cmd", "device_state", "state"];
+}
+
+export function buildWindowDisplaysArgs(serial: string): string[] {
+  assertSerial(serial);
+  return ["-s", serial, "shell", "dumpsys", "window", "displays"];
+}
+
+/**
+ * Emulator console commands (`adb emu ...`) often exit with code 0 even when
+ * the console rejected the request with a `KO: ...` line.
+ */
+export function parseEmuConsoleError(
+  stdout: string,
+  stderr: string,
+): string | null {
+  const match = EMU_KO_LINE_RE.exec(`${stdout}\n${stderr}`);
+  if (match === null) return null;
+  const detail = match[1].trim();
+  return detail === "" ? "emulator rejected console command" : detail;
+}
+
+export interface ParsedWmSize {
+  width: number;
+  height: number;
+  physicalWidth: number;
+  physicalHeight: number;
+}
+
+function parseSizeLine(
+  output: string,
+  label: string,
+): { width: number; height: number } | null {
+  const re = new RegExp(`^\\s*${label}\\s+size:\\s*(\\d+)x(\\d+)`, "im");
+  const match = re.exec(output);
+  if (match === null) return null;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+    return null;
+  }
+  return { width, height };
+}
+
+export function parseWmSize(output: string): ParsedWmSize | null {
+  const physical = parseSizeLine(output, "Physical");
+  const override = parseSizeLine(output, "Override");
+  const effective = override ?? physical;
+  if (effective === null) return null;
+  const base = physical ?? effective;
+  return {
+    width: effective.width,
+    height: effective.height,
+    physicalWidth: base.width,
+    physicalHeight: base.height,
+  };
+}
+
+function rotationIndexToDegrees(index: number): RotationDegrees | null {
+  switch (index) {
+    case 0:
+      return 0;
+    case 1:
+      return 90;
+    case 2:
+      return 180;
+    case 3:
+      return 270;
+    default:
+      return null;
+  }
+}
+
+export function parseRotationDegrees(output: string): RotationDegrees | null {
+  const named = /\bmCurrentRotation=ROTATION_(0|90|180|270)\b/i.exec(output);
+  if (named !== null) {
+    return Number(named[1]) as RotationDegrees;
+  }
+  const numeric =
+    /\bmCurrentRotation=([0-3])\b/i.exec(output) ??
+    /\bSurfaceOrientation:\s*([0-3])\b/i.exec(output) ??
+    /\brotation\s+([0-3])\b/i.exec(output);
+  if (numeric !== null) {
+    return rotationIndexToDegrees(Number(numeric[1]));
+  }
+  return null;
+}
+
+export function parseDeviceStateOutput(output: string): string | null {
+  const committed = /Committed state:\s*\d+:([A-Za-z0-9_-]+)/i.exec(output);
+  if (committed !== null) return committed[1].toUpperCase();
+  const named = /DeviceState\{[^}]*name='([^']+)'/i.exec(output);
+  if (named !== null) return named[1].toUpperCase();
+  const simple = /^\s*State:\s*\d+:([A-Za-z0-9_-]+)/im.exec(output);
+  if (simple !== null) return simple[1].toUpperCase();
+  return null;
+}
+
+const STATE_TO_POSTURE: Readonly<Record<string, DevicePosture>> = {
+  CLOSED: "closed",
+  FOLDED: "closed",
+  HALF_OPENED: "half-opened",
+  "HALF-OPENED": "half-opened",
+  OPENED: "opened",
+  UNFOLDED: "opened",
+  FLIPPED: "flipped",
+  TENT: "tent",
+  REAR_DISPLAY: "flipped",
+};
+
+export function deviceStateToPosture(
+  deviceState: string | null,
+): DevicePosture | undefined {
+  if (deviceState === null) return undefined;
+  return STATE_TO_POSTURE[deviceState.trim().toUpperCase()];
+}
+
+interface ResizablePresetGeometry {
+  preset: DisplayPreset;
+  shortSide: number;
+  longSide: number;
+  density: number;
+}
+
+const RESIZABLE_PRESET_GEOMETRIES: readonly ResizablePresetGeometry[] = [
+  { preset: "phone", shortSide: 1080, longSide: 2400, density: 420 },
+  { preset: "phone", shortSide: 1080, longSide: 2340, density: 420 },
+  { preset: "unfolded", shortSide: 1840, longSide: 2208, density: 420 },
+  { preset: "tablet", shortSide: 1200, longSide: 1920, density: 320 },
+  { preset: "tablet", shortSide: 1600, longSide: 2560, density: 320 },
+  { preset: "desktop", shortSide: 1080, longSide: 1920, density: 320 },
+  { preset: "desktop", shortSide: 1080, longSide: 1920, density: 160 },
+];
+
+export function inferResizablePreset(
+  state: Pick<DeviceDisplayState, "width" | "height" | "density">,
+): DisplayPreset | null {
+  if (state.width === null || state.height === null || state.density === null) {
+    return null;
+  }
+  const shortSide = Math.min(state.width, state.height);
+  const longSide = Math.max(state.width, state.height);
+  const matched = RESIZABLE_PRESET_GEOMETRIES.find(
+    (entry) =>
+      entry.shortSide === shortSide &&
+      entry.longSide === longSide &&
+      entry.density === state.density,
+  );
+  return matched?.preset ?? null;
+}
+
+export function rotationStepsClockwise(
+  from: RotationDegrees,
+  to: RotationDegrees,
+): number {
+  return ((to - from + 360) % 360) / 90;
+}
+
+export function hasDeviceStateDefaults(
+  defaults: DeviceStateDefaults | undefined,
+): boolean {
+  if (defaults === undefined) return false;
+  return (
+    defaults.posture !== undefined ||
+    defaults.fold !== undefined ||
+    defaults.displayPreset !== undefined ||
+    defaults.rotation !== undefined
+  );
+}
+
+export function isDeviceStateDefaults(
+  value: unknown,
+): value is DeviceStateDefaults {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  if (
+    record.posture !== undefined &&
+    !DEVICE_POSTURES.includes(record.posture as DevicePosture)
+  ) {
+    return false;
+  }
+  if (
+    record.fold !== undefined &&
+    !FOLD_ACTIONS.includes(record.fold as FoldAction)
+  ) {
+    return false;
+  }
+  if (
+    record.displayPreset !== undefined &&
+    !DISPLAY_PRESETS.includes(record.displayPreset as DisplayPreset)
+  ) {
+    return false;
+  }
+  if (
+    record.rotation !== undefined &&
+    !ROTATION_DEGREES.includes(record.rotation as RotationDegrees)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function defaultFoldOrPosture(
+  before: DeviceDisplayState,
+): Pick<DeviceStateDefaults, "posture" | "fold"> {
+  const posture = deviceStateToPosture(before.deviceState);
+  if (posture !== undefined) return { posture };
+  return { fold: "unfolded" };
+}
+
+export function mergeDeviceStateDefaults(
+  existing: DeviceStateDefaults | undefined,
+  before: DeviceDisplayState,
+  change: DeviceStateChange,
+): DeviceStateDefaults {
+  const next: DeviceStateDefaults = { ...existing };
+  if (
+    (change.fold !== undefined || change.posture !== undefined) &&
+    next.posture === undefined &&
+    next.fold === undefined
+  ) {
+    Object.assign(next, defaultFoldOrPosture(before));
+  }
+  if (change.displayPreset !== undefined && next.displayPreset === undefined) {
+    next.displayPreset = before.displayPreset ?? "phone";
+  }
+  if (
+    (change.rotation !== undefined || change.rotate === true) &&
+    next.rotation === undefined &&
+    before.rotation !== null
+  ) {
+    next.rotation = before.rotation;
+  }
+  return next;
+}
+
+async function execAdbControl(
+  opts: DeviceControlTargetOptions,
+  args: string[],
+): Promise<{ ok: boolean; code: number | null; stdout: string; stderr: string }> {
+  const adb = resolveAdb(opts);
+  const result = await runCommand(adb, args, {
+    env: opts.env,
+    timeoutMs: opts.timeoutMs ?? DEFAULT_CONTROL_TIMEOUT_MS,
+  });
+  return {
+    ok: result.ok,
+    code: result.code,
+    stdout: result.stdout,
+    stderr: result.stderr,
+  };
+}
+
+async function runEmuControl(
+  opts: DeviceControlTargetOptions,
+  control: string,
+  args: string[],
+): Promise<void> {
+  const result = await execAdbControl(opts, args);
+  const ko = parseEmuConsoleError(result.stdout, result.stderr);
+  if (ko !== null) {
+    throw new UnsupportedDeviceControlError(control, opts.serial, ko);
+  }
+  if (!result.ok) {
+    const detail = (result.stderr || result.stdout).trim() || `exit ${result.code}`;
+    throw new Error(`adb emu ${control} failed on ${opts.serial}: ${detail}`);
+  }
+}
+
+export async function getDeviceDisplayState(
+  opts: DeviceControlTargetOptions,
+): Promise<DeviceDisplayState> {
+  assertSerial(opts.serial);
+  const [sizeRes, densityRes, displayRes, stateRes] = await Promise.all([
+    execAdbControl(opts, buildWmSizeArgs(opts.serial)),
+    execAdbControl(opts, buildDensityArgs(opts.serial)),
+    execAdbControl(opts, buildWindowDisplaysArgs(opts.serial)),
+    execAdbControl(opts, buildDeviceStateArgs(opts.serial)),
+  ]);
+  const size = sizeRes.ok ? parseWmSize(sizeRes.stdout) : null;
+  const density = densityRes.ok ? parseWmDensity(densityRes.stdout) : null;
+  const rotation = displayRes.ok ? parseRotationDegrees(displayRes.stdout) : null;
+  const deviceState = stateRes.ok ? parseDeviceStateOutput(stateRes.stdout) : null;
+  const base = {
+    width: size?.width ?? null,
+    height: size?.height ?? null,
+    physicalWidth: size?.physicalWidth ?? null,
+    physicalHeight: size?.physicalHeight ?? null,
+    density,
+    rotation,
+    deviceState,
+  };
+  return { ...base, displayPreset: inferResizablePreset(base) };
+}
+
+export function hasDeviceStateChange(change: DeviceStateChange): boolean {
+  return [
+    change.fold,
+    change.posture,
+    change.displayPreset,
+    change.rotation,
+    change.rotate === true ? true : undefined,
+  ].some((value) => value !== undefined);
+}
+
+function assertValidChange(change: DeviceStateChange): void {
+  if (!hasDeviceStateChange(change)) {
+    throw new Error(
+      "Specify at least one device state change (fold, posture, displayPreset, rotation, or rotate)",
+    );
+  }
+  if (change.fold !== undefined && change.posture !== undefined) {
+    throw new Error("Pass either fold or posture, not both");
+  }
+  if (change.rotation !== undefined && change.rotate === true) {
+    throw new Error("Pass either rotation or rotate, not both");
+  }
+}
+
+const OBSERVED_STATE_KEYS = [
+  "width",
+  "height",
+  "density",
+  "rotation",
+  "deviceState",
+] as const;
+
+function stateChanged(
+  before: DeviceDisplayState,
+  after: DeviceDisplayState,
+): boolean {
+  return OBSERVED_STATE_KEYS.some((key) => before[key] !== after[key]);
+}
+
+function expectedPostureFor(change: DeviceStateChange): DevicePosture | undefined {
+  if (change.posture !== undefined) return change.posture;
+  if (change.fold === "folded") return "closed";
+  if (change.fold === "unfolded") return "opened";
+  return undefined;
+}
+
+function matchesExpectedState(
+  state: DeviceDisplayState,
+  change: DeviceStateChange,
+): boolean {
+  const expectedPosture = expectedPostureFor(change);
+  if (
+    expectedPosture !== undefined &&
+    deviceStateToPosture(state.deviceState) !== expectedPosture
+  ) {
+    return false;
+  }
+  if (
+    change.displayPreset !== undefined &&
+    state.displayPreset !== change.displayPreset
+  ) {
+    return false;
+  }
+  if (change.rotation !== undefined && state.rotation !== change.rotation) {
+    return false;
+  }
+  return expectedPosture !== undefined || change.displayPreset !== undefined || change.rotation !== undefined;
+}
+
+async function waitForDisplaySettle(
+  opts: DeviceControlTargetOptions,
+  before: DeviceDisplayState,
+  change: DeviceStateChange,
+  settleTimeoutMs: number,
+  pollIntervalMs: number,
+): Promise<DeviceDisplayState> {
+  const deadline = Date.now() + Math.max(0, settleTimeoutMs);
+  let current = await getDeviceDisplayState(opts);
+  while (Date.now() < deadline) {
+    if (matchesExpectedState(current, change) || stateChanged(before, current)) {
+      return current;
+    }
+    await sleep(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
+    current = await getDeviceDisplayState(opts);
+  }
+  return current;
+}
+
+async function waitForRotationStep(
+  opts: DeviceControlTargetOptions,
+  previous: RotationDegrees | null,
+  settleTimeoutMs: number,
+  pollIntervalMs: number,
+): Promise<RotationDegrees | null> {
+  const deadline = Date.now() + Math.max(0, settleTimeoutMs);
+  let current = (await getDeviceDisplayState(opts)).rotation;
+  while (Date.now() < deadline && current === previous) {
+    await sleep(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
+    current = (await getDeviceDisplayState(opts)).rotation;
+  }
+  return current;
+}
+
+async function applyTargetRotation(
+  opts: DeviceControlTargetOptions,
+  target: RotationDegrees,
+  initial: RotationDegrees | null,
+  settleTimeoutMs: number,
+  pollIntervalMs: number,
+): Promise<void> {
+  if (initial === null) {
+    throw new UnsupportedDeviceControlError(
+      "rotation",
+      opts.serial,
+      "current display rotation could not be read from dumpsys window displays",
+    );
+  }
+  if (initial === target) return;
+  let observed: RotationDegrees | null = initial;
+  for (let step = 0; step < MAX_ROTATE_STEPS; step += 1) {
+    await runEmuControl(opts, "rotate", buildEmuRotateArgs(opts.serial));
+    observed = await waitForRotationStep(
+      opts,
+      observed,
+      settleTimeoutMs,
+      pollIntervalMs,
+    );
+    if (observed === target) return;
+  }
+  throw new UnsupportedDeviceControlError(
+    "rotation",
+    opts.serial,
+    `emulator did not reach rotation ${target} (observed ${observed ?? "unknown"})`,
+  );
+}
+
+async function applyFoldOrPosture(
+  opts: DeviceControlTargetOptions,
+  change: Pick<DeviceStateChange, "fold" | "posture">,
+): Promise<void> {
+  if (change.fold === "folded") {
+    await runEmuControl(opts, "fold", buildEmuFoldArgs(opts.serial));
+  } else if (change.fold === "unfolded") {
+    await runEmuControl(opts, "unfold", buildEmuUnfoldArgs(opts.serial));
+  } else if (change.posture !== undefined) {
+    await runEmuControl(
+      opts,
+      "posture",
+      buildEmuPostureArgs(opts.serial, change.posture),
+    );
+  }
+}
+
+async function restoreRecordedDefaults(
+  opts: DeviceControlTargetOptions,
+  defaults: DeviceStateDefaults,
+  settleTimeoutMs: number,
+  pollIntervalMs: number,
+): Promise<string[]> {
+  const restored: string[] = [];
+  if (defaults.displayPreset !== undefined) {
+    await runEmuControl(
+      opts,
+      "displayPreset",
+      buildEmuResizeDisplayArgs(opts.serial, defaults.displayPreset),
+    );
+    restored.push(`displayPreset=${defaults.displayPreset}`);
+  }
+  if (defaults.posture !== undefined) {
+    await runEmuControl(
+      opts,
+      "posture",
+      buildEmuPostureArgs(opts.serial, defaults.posture),
+    );
+    restored.push(`posture=${defaults.posture}`);
+  } else if (defaults.fold !== undefined) {
+    await applyFoldOrPosture(opts, { fold: defaults.fold });
+    restored.push(`fold=${defaults.fold}`);
+  }
+  if (defaults.rotation !== undefined) {
+    const current = await getDeviceDisplayState(opts);
+    await applyTargetRotation(
+      opts,
+      defaults.rotation,
+      current.rotation,
+      settleTimeoutMs,
+      pollIntervalMs,
+    );
+    restored.push(`rotation=${defaults.rotation}`);
+  }
+  return restored;
+}
+
+function primaryControlName(change: DeviceStateChange): string {
+  if (change.displayPreset !== undefined) return "displayPreset";
+  if (change.posture !== undefined) return "posture";
+  if (change.fold !== undefined) return "fold";
+  if (change.rotation !== undefined) return "rotation";
+  return "rotate";
+}
+
+interface ApplyTiming {
+  settleTimeoutMs: number;
+  pollIntervalMs: number;
+}
+
+async function applyRotationStep(
+  opts: DeviceControlTargetOptions,
+  before: DeviceDisplayState,
+  change: DeviceStateChange,
+  applied: DeviceStateDefaults,
+  timing: ApplyTiming,
+): Promise<void> {
+  if (change.rotation !== undefined) {
+    const current = hasDeviceStateDefaults(applied)
+      ? await getDeviceDisplayState(opts)
+      : before;
+    await applyTargetRotation(
+      opts,
+      change.rotation,
+      current.rotation,
+      timing.settleTimeoutMs,
+      timing.pollIntervalMs,
+    );
+    if (before.rotation !== null) applied.rotation = before.rotation;
+  } else if (change.rotate === true) {
+    await runEmuControl(opts, "rotate", buildEmuRotateArgs(opts.serial));
+    if (before.rotation !== null) applied.rotation = before.rotation;
+  }
+}
+
+export async function applyDeviceStateChange(
+  opts: ApplyDeviceStateOptions,
+): Promise<ApplyDeviceStateResult> {
+  const { change } = opts;
+  assertValidChange(change);
+  assertEmulatorSerial(opts.serial, primaryControlName(change));
+
+  const timing: ApplyTiming = {
+    settleTimeoutMs: opts.settleTimeoutMs ?? DEFAULT_SETTLE_TIMEOUT_MS,
+    pollIntervalMs: opts.pollIntervalMs ?? DEFAULT_SETTLE_POLL_MS,
+  };
+  const before = await getDeviceDisplayState(opts);
+  const applied: DeviceStateDefaults = {};
+
+  try {
+    if (change.displayPreset !== undefined) {
+      await runEmuControl(
+        opts,
+        "displayPreset",
+        buildEmuResizeDisplayArgs(opts.serial, change.displayPreset),
+      );
+      applied.displayPreset = before.displayPreset ?? "phone";
+    }
+    if (change.fold !== undefined || change.posture !== undefined) {
+      await applyFoldOrPosture(opts, change);
+      Object.assign(applied, defaultFoldOrPosture(before));
+    }
+    await applyRotationStep(opts, before, change, applied, timing);
+  } catch (error) {
+    if (hasDeviceStateDefaults(applied)) {
+      await restoreRecordedDefaults(
+        opts,
+        applied,
+        timing.settleTimeoutMs,
+        timing.pollIntervalMs,
+      ).catch(() => {});
+    }
+    throw error;
+  }
+
+  const after = await waitForDisplaySettle(
+    opts,
+    before,
+    change,
+    timing.settleTimeoutMs,
+    timing.pollIntervalMs,
+  );
+  return {
+    before,
+    after,
+    defaults: mergeDeviceStateDefaults(undefined, before, change),
+  };
+}
+
+export async function resetDeviceState(
+  opts: ResetDeviceStateOptions,
+): Promise<ResetDeviceStateResult> {
+  assertEmulatorSerial(opts.serial, "reset");
+  const settleTimeoutMs = opts.settleTimeoutMs ?? DEFAULT_SETTLE_TIMEOUT_MS;
+  const pollIntervalMs = opts.pollIntervalMs ?? DEFAULT_SETTLE_POLL_MS;
+
+  if (hasDeviceStateDefaults(opts.defaults)) {
+    const before = await getDeviceDisplayState(opts);
+    const restored = await restoreRecordedDefaults(
+      opts,
+      opts.defaults!,
+      settleTimeoutMs,
+      pollIntervalMs,
+    );
+    const state = await waitForDisplaySettle(
+      opts,
+      before,
+      {
+        displayPreset: opts.defaults!.displayPreset,
+        posture: opts.defaults!.posture,
+        fold: opts.defaults!.fold,
+        rotation: opts.defaults!.rotation,
+      },
+      settleTimeoutMs,
+      pollIntervalMs,
+    );
+    return { restored, state };
+  }
+
+  const before = await getDeviceDisplayState(opts);
+  const restored: string[] = [];
+  const posture = deviceStateToPosture(before.deviceState);
+  if (posture !== undefined && posture !== "opened") {
+    await runEmuControl(opts, "unfold", buildEmuUnfoldArgs(opts.serial));
+    restored.push("fold=unfolded");
+  }
+  if (before.rotation !== null && before.rotation !== 0) {
+    await applyTargetRotation(opts, 0, before.rotation, settleTimeoutMs, pollIntervalMs);
+    restored.push("rotation=0");
+  }
+  const state =
+    restored.length === 0
+      ? before
+      : await waitForDisplaySettle(
+          opts,
+          before,
+          { fold: posture !== undefined && posture !== "opened" ? "unfolded" : undefined, rotation: 0 },
+          settleTimeoutMs,
+          pollIntervalMs,
+        );
+  return { restored, state };
+}
+
+export async function withDeviceState<T>(
+  opts: ApplyDeviceStateOptions,
+  run: (applied: ApplyDeviceStateResult) => Promise<T>,
+): Promise<T> {
+  const applied = await applyDeviceStateChange(opts);
+  let result!: T;
+  let runError: unknown;
+  let failed = false;
+  try {
+    result = await run(applied);
+  } catch (error) {
+    failed = true;
+    runError = error;
+  }
+  try {
+    await resetDeviceState({
+      serial: opts.serial,
+      sdk: opts.sdk,
+      env: opts.env,
+      timeoutMs: opts.timeoutMs,
+      settleTimeoutMs: opts.settleTimeoutMs,
+      pollIntervalMs: opts.pollIntervalMs,
+      defaults: applied.defaults,
+    });
+  } catch (resetError) {
+    if (!failed) throw resetError;
+  }
+  if (failed) throw runError;
+  return result;
+}

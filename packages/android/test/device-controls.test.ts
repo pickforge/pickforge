@@ -1,0 +1,549 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  ANDROID_DEVICE_DEFAULTS_META_KEY,
+  applyDeviceStateChange,
+  buildDeviceStateArgs,
+  buildEmuFoldArgs,
+  buildEmuPostureArgs,
+  buildEmuResizeDisplayArgs,
+  buildEmuRotateArgs,
+  buildEmuUnfoldArgs,
+  buildWindowDisplaysArgs,
+  buildWmSizeArgs,
+  clearAndroidSessionDeviceDefaults,
+  clearSdkLookupCache,
+  destroyAndroidSession,
+  deviceStateToPosture,
+  getAndroidSessionDeviceDefaults,
+  getDeviceDisplayState,
+  inferResizablePreset,
+  isEmulatorSerial,
+  mergeDeviceStateDefaults,
+  parseDeviceStateOutput,
+  parseEmuConsoleError,
+  parseRotationDegrees,
+  parseWmSize,
+  recordAndroidSessionDeviceDefaults,
+  resetDeviceState,
+  rotationStepsClockwise,
+  UnsupportedDeviceControlError,
+  withDeviceState,
+} from "../src/index.js";
+import { createSession, getSession } from "@pickforge/lab-core";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  clearSdkLookupCache();
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+interface FakeEmulatorState {
+  profile: "foldable" | "resizable" | "phone";
+  width: number;
+  height: number;
+  density: number;
+  rotation: 0 | 90 | 180 | 270;
+  deviceState: string | null;
+  formDraft: string;
+  history: string[];
+  koOn?: Partial<Record<"fold" | "unfold" | "posture" | "resize-display" | "rotate", string>>;
+}
+
+function makeFakeSdk(initial: FakeEmulatorState): {
+  sdk: string;
+  stateFile: string;
+  readState: () => FakeEmulatorState;
+} {
+  const sdk = makeTempDir("pickforge-devctrl-sdk-");
+  const platformTools = path.join(sdk, "platform-tools");
+  fs.mkdirSync(platformTools, { recursive: true });
+  const stateFile = path.join(sdk, "emu-state.json");
+  const historyFile = path.join(sdk, "emu-history.log");
+  fs.writeFileSync(stateFile, JSON.stringify(initial), "utf8");
+  fs.writeFileSync(historyFile, "", "utf8");
+
+  const adbScript = `#!/usr/bin/env node
+const fs = require("node:fs");
+const statePath = ${JSON.stringify(stateFile)};
+const historyPath = ${JSON.stringify(historyFile)};
+const args = process.argv.slice(2);
+const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+const save = () => {
+  const tmp = statePath + "." + process.pid + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(state), "utf8");
+  fs.renameSync(tmp, statePath);
+};
+
+let i = 0;
+let serial = "";
+if (args[i] === "-s") {
+  serial = args[i + 1] || "";
+  i += 2;
+}
+const cmd = args.slice(i);
+fs.appendFileSync(historyPath, serial + ":" + cmd.join(" ") + "\\n", "utf8");
+
+if (cmd[0] === "emu") {
+  const sub = cmd[1];
+  if (sub === "kill") {
+    process.stdout.write("OK: killing emulator, bye bye\\n");
+    process.exit(0);
+  }
+  if (state.koOn && state.koOn[sub]) {
+    process.stdout.write("KO: " + state.koOn[sub] + "\\n");
+    process.exit(0);
+  }
+  if (sub === "fold") {
+    if (state.profile !== "foldable") {
+      process.stdout.write("KO: Failed to set posture\\n");
+      process.exit(0);
+    }
+    state.width = 1080;
+    state.height = 2092;
+    state.density = 420;
+    state.deviceState = "CLOSED";
+    save();
+    process.stdout.write("OK\\n");
+    process.exit(0);
+  }
+  if (sub === "unfold") {
+    if (state.profile !== "foldable") {
+      process.stdout.write("KO: Failed to set posture\\n");
+      process.exit(0);
+    }
+    state.width = 2208;
+    state.height = 1840;
+    state.density = 420;
+    state.deviceState = "OPENED";
+    save();
+    process.stdout.write("OK\\n");
+    process.exit(0);
+  }
+  if (sub === "posture") {
+    if (state.profile !== "foldable") {
+      process.stdout.write("KO: Failed to set posture\\n");
+      process.exit(0);
+    }
+    const map = { "1": "CLOSED", "2": "HALF_OPENED", "3": "OPENED", "4": "FLIPPED", "5": "TENT" };
+    const next = map[cmd[2]];
+    if (!next) {
+      process.stdout.write("KO: invalid posture\\n");
+      process.exit(0);
+    }
+    state.deviceState = next;
+    if (next === "CLOSED") {
+      state.width = 1080;
+      state.height = 2092;
+    } else {
+      state.width = 2208;
+      state.height = 1840;
+    }
+    save();
+    process.stdout.write("OK\\n");
+    process.exit(0);
+  }
+  if (sub === "resize-display") {
+    if (state.profile !== "resizable") {
+      process.stdout.write("KO: Failed to resize display\\n");
+      process.exit(0);
+    }
+    const presets = {
+      "0": [1080, 2400, 420],
+      "1": [2208, 1840, 420],
+      "2": [1920, 1200, 320],
+      "3": [1920, 1080, 320],
+    };
+    const next = presets[cmd[2]];
+    if (!next) {
+      process.stdout.write("KO: invalid display preset\\n");
+      process.exit(0);
+    }
+    [state.width, state.height, state.density] = next;
+    save();
+    process.stdout.write("OK\\n");
+    process.exit(0);
+  }
+  if (sub === "rotate") {
+    const order = [0, 90, 180, 270];
+    state.rotation = order[(order.indexOf(state.rotation) + 1) % 4];
+    save();
+    process.stdout.write("OK\\n");
+    process.exit(0);
+  }
+}
+
+if (cmd[0] === "shell") {
+  const joined = cmd.slice(1).join(" ");
+  if (joined === "wm size") {
+    const rotated = state.rotation === 90 || state.rotation === 270;
+    const w = rotated ? state.height : state.width;
+    const h = rotated ? state.width : state.height;
+    process.stdout.write("Physical size: " + w + "x" + h + "\\n");
+    process.exit(0);
+  }
+  if (joined === "wm density") {
+    process.stdout.write("Physical density: " + state.density + "\\n");
+    process.exit(0);
+  }
+  if (joined === "dumpsys window displays") {
+    process.stdout.write("  Display: mDisplayId=0\\n    mCurrentRotation=ROTATION_" + state.rotation + "\\n");
+    process.exit(0);
+  }
+  if (joined === "cmd device_state state") {
+    if (state.deviceState === null) {
+      process.stderr.write("Can't find service: device_state\\n");
+      process.exit(1);
+    }
+    process.stdout.write("Committed state: 3:" + state.deviceState + "\\n");
+    process.exit(0);
+  }
+  if (joined.startsWith("uiautomator dump")) {
+    process.stdout.write("UI hierchary dumped to: /sdcard/pickforge-lab-ui.xml\\n");
+    process.exit(0);
+  }
+  if (joined.startsWith("cat /sdcard/pickforge-lab-ui.xml")) {
+    const layout = state.width >= 1800 ? "two-pane" : "single-pane";
+    process.stdout.write(
+      '<hierarchy rotation="' + (state.rotation / 90) + '">' +
+      '<node class="android.widget.FrameLayout" resource-id="com.demo:id/root" bounds="[0,0][' + state.width + ',' + state.height + ']">' +
+      '<node class="android.widget.TextView" text="' + layout + '" bounds="[0,0][200,100]"/>' +
+      '<node class="android.widget.EditText" text="' + state.formDraft + '" bounds="[0,120][400,220]"/>' +
+      '</node></hierarchy>'
+    );
+    process.exit(0);
+  }
+  if (joined.startsWith("rm -f /sdcard/pickforge-lab-ui.xml")) {
+    process.exit(0);
+  }
+}
+process.exit(0);
+`;
+  const adbPath = path.join(platformTools, "adb");
+  fs.writeFileSync(adbPath, adbScript, { mode: 0o755 });
+  return {
+    sdk,
+    stateFile,
+    readState: () => {
+      const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8")) as FakeEmulatorState;
+      const lines = fs
+        .readFileSync(historyFile, "utf8")
+        .split("\n")
+        .filter((line) => line.length > 0);
+      return { ...parsed, history: lines };
+    },
+  };
+}
+
+describe("android device-controls unit builders and parsers (#355)", () => {
+  it("builds argv arrays and rejects non-emulator serials for emu controls", () => {
+    expect(isEmulatorSerial("emulator-5554")).toBe(true);
+    expect(isEmulatorSerial("192.168.56.101:5555")).toBe(false);
+    expect(buildEmuFoldArgs("emulator-5554")).toEqual(["-s", "emulator-5554", "emu", "fold"]);
+    expect(buildEmuUnfoldArgs("emulator-5554")).toEqual(["-s", "emulator-5554", "emu", "unfold"]);
+    expect(buildEmuPostureArgs("emulator-5554", "half-opened")).toEqual([
+      "-s",
+      "emulator-5554",
+      "emu",
+      "posture",
+      "2",
+    ]);
+    expect(buildEmuResizeDisplayArgs("emulator-5554", "tablet")).toEqual([
+      "-s",
+      "emulator-5554",
+      "emu",
+      "resize-display",
+      "2",
+    ]);
+    expect(buildEmuRotateArgs("emulator-5554")).toEqual(["-s", "emulator-5554", "emu", "rotate"]);
+    expect(buildWmSizeArgs("192.168.56.101:5555")).toEqual([
+      "-s",
+      "192.168.56.101:5555",
+      "shell",
+      "wm",
+      "size",
+    ]);
+    expect(buildDeviceStateArgs("emulator-5554")).toEqual([
+      "-s",
+      "emulator-5554",
+      "shell",
+      "cmd",
+      "device_state",
+      "state",
+    ]);
+    expect(buildWindowDisplaysArgs("emulator-5554")).toEqual([
+      "-s",
+      "emulator-5554",
+      "shell",
+      "dumpsys",
+      "window",
+      "displays",
+    ]);
+
+    expect(() => buildEmuFoldArgs("192.168.56.101:5555")).toThrow(
+      UnsupportedDeviceControlError,
+    );
+  });
+
+  it("parses console errors, wm size, rotation, device_state, and resizable presets", () => {
+    expect(parseEmuConsoleError("KO: Failed to set posture\n", "")).toBe(
+      "Failed to set posture",
+    );
+    expect(parseEmuConsoleError("OK\n", "")).toBeNull();
+
+    expect(
+      parseWmSize("Physical size: 1080x2400\nOverride size: 1920x1200\n"),
+    ).toEqual({
+      width: 1920,
+      height: 1200,
+      physicalWidth: 1080,
+      physicalHeight: 2400,
+    });
+    expect(parseRotationDegrees("  mCurrentRotation=ROTATION_270\n")).toBe(270);
+    expect(parseRotationDegrees("SurfaceOrientation: 1\n")).toBe(90);
+    expect(parseDeviceStateOutput("Committed state: 2:HALF_OPENED\n")).toBe(
+      "HALF_OPENED",
+    );
+    expect(deviceStateToPosture("HALF_OPENED")).toBe("half-opened");
+    expect(
+      inferResizablePreset({ width: 1920, height: 1200, density: 320 }),
+    ).toBe("tablet");
+    expect(rotationStepsClockwise(90, 0)).toBe(3);
+
+    const merged = mergeDeviceStateDefaults(
+      { posture: "opened" },
+      {
+        width: 1080,
+        height: 2092,
+        physicalWidth: 1080,
+        physicalHeight: 2092,
+        density: 420,
+        rotation: 0,
+        deviceState: "CLOSED",
+        displayPreset: null,
+      },
+      { fold: "unfolded", rotation: 90 },
+    );
+    expect(merged).toEqual({ posture: "opened", rotation: 0 });
+  });
+});
+
+describe("android device-controls live fake-adb behavior (#355)", () => {
+  it("folds, changes posture, rotates, and preserves app state on a foldable AVD", async () => {
+    const fake = makeFakeSdk({
+      profile: "foldable",
+      width: 2208,
+      height: 1840,
+      density: 420,
+      rotation: 0,
+      deviceState: "OPENED",
+      formDraft: "unsaved-checkout-draft",
+      history: [],
+    });
+
+    const folded = await applyDeviceStateChange({
+      serial: "emulator-5554",
+      sdk: fake.sdk,
+      change: { fold: "folded" },
+      settleTimeoutMs: 50,
+    });
+    expect(folded.before.deviceState).toBe("OPENED");
+    expect(folded.after.deviceState).toBe("CLOSED");
+    expect(folded.after.width).toBe(1080);
+    expect(folded.after.height).toBe(2092);
+    expect(folded.defaults).toEqual({ posture: "opened" });
+
+    const tabletop = await applyDeviceStateChange({
+      serial: "emulator-5554",
+      sdk: fake.sdk,
+      change: { posture: "half-opened", rotation: 90 },
+      settleTimeoutMs: 50,
+    });
+    expect(tabletop.after.deviceState).toBe("HALF_OPENED");
+    expect(tabletop.after.rotation).toBe(90);
+    // App state was never cleared by relaunching.
+    expect(fake.readState().formDraft).toBe("unsaved-checkout-draft");
+
+    const restored = await resetDeviceState({
+      serial: "emulator-5554",
+      sdk: fake.sdk,
+      defaults: { posture: "opened", rotation: 0 },
+      settleTimeoutMs: 50,
+    });
+    expect(restored.state.deviceState).toBe("OPENED");
+    expect(restored.state.rotation).toBe(0);
+    expect(restored.state.width).toBe(2208);
+  });
+
+  it("switches Resizable AVD display presets and resets cleanly", async () => {
+    const fake = makeFakeSdk({
+      profile: "resizable",
+      width: 1080,
+      height: 2400,
+      density: 420,
+      rotation: 0,
+      deviceState: null,
+      formDraft: "draft",
+      history: [],
+    });
+
+    const tablet = await applyDeviceStateChange({
+      serial: "emulator-5554",
+      sdk: fake.sdk,
+      change: { displayPreset: "tablet" },
+      settleTimeoutMs: 50,
+    });
+    expect(tablet.after.width).toBe(1920);
+    expect(tablet.after.height).toBe(1200);
+    expect(tablet.after.density).toBe(320);
+    expect(tablet.after.displayPreset).toBe("tablet");
+    expect(tablet.defaults).toEqual({ displayPreset: "phone" });
+
+    await resetDeviceState({
+      serial: "emulator-5554",
+      sdk: fake.sdk,
+      defaults: tablet.defaults,
+      settleTimeoutMs: 50,
+    });
+    const back = await getDeviceDisplayState({
+      serial: "emulator-5554",
+      sdk: fake.sdk,
+    });
+    expect(back.displayPreset).toBe("phone");
+    expect(back.width).toBe(1080);
+  });
+
+  it("fails explicitly on unsupported operations and rolls back partial multi-field changes", async () => {
+    const fake = makeFakeSdk({
+      profile: "resizable",
+      width: 1080,
+      height: 2400,
+      density: 420,
+      rotation: 0,
+      deviceState: null,
+      formDraft: "draft",
+      history: [],
+    });
+
+    await expect(
+      applyDeviceStateChange({
+        serial: "emulator-5554",
+        sdk: fake.sdk,
+        change: { displayPreset: "tablet", fold: "folded" },
+        settleTimeoutMs: 50,
+      }),
+    ).rejects.toThrow(UnsupportedDeviceControlError);
+
+    // Partial displayPreset change must have rolled back to phone.
+    const afterFailure = await getDeviceDisplayState({
+      serial: "emulator-5554",
+      sdk: fake.sdk,
+    });
+    expect(afterFailure.displayPreset).toBe("phone");
+    expect(afterFailure.width).toBe(1080);
+  });
+
+  it("resets device state in withDeviceState even when the check throws", async () => {
+    const fake = makeFakeSdk({
+      profile: "foldable",
+      width: 2208,
+      height: 1840,
+      density: 420,
+      rotation: 0,
+      deviceState: "OPENED",
+      formDraft: "draft",
+      history: [],
+    });
+
+    await expect(
+      withDeviceState(
+        {
+          serial: "emulator-5554",
+          sdk: fake.sdk,
+          change: { fold: "folded", rotation: 90 },
+          settleTimeoutMs: 50,
+        },
+        async (applied) => {
+          expect(applied.after.deviceState).toBe("CLOSED");
+          expect(applied.after.rotation).toBe(90);
+          throw new Error("assertion failed while folded");
+        },
+      ),
+    ).rejects.toThrow("assertion failed while folded");
+
+    const after = await getDeviceDisplayState({
+      serial: "emulator-5554",
+      sdk: fake.sdk,
+    });
+    expect(after.deviceState).toBe("OPENED");
+    expect(after.rotation).toBe(0);
+  });
+
+  it("resets recorded session device defaults before emulator kill on destroyAndroidSession", async () => {
+    const fake = makeFakeSdk({
+      profile: "foldable",
+      width: 2208,
+      height: 1840,
+      density: 420,
+      rotation: 0,
+      deviceState: "OPENED",
+      formDraft: "draft",
+      history: [],
+    });
+    const stateHome = makeTempDir("pickforge-devctrl-home-");
+    const registryEnv = { PICKFORGE_HOME: stateHome };
+    const record = await createSession(
+      {
+        type: "android",
+        projectDir: stateHome,
+        status: "running",
+        android: {
+          avdName: "pixel-fold",
+          serial: "emulator-5554",
+          consolePort: 5554,
+        },
+      },
+      registryEnv,
+    );
+
+    const applied = await applyDeviceStateChange({
+      serial: "emulator-5554",
+      sdk: fake.sdk,
+      change: { fold: "folded", rotation: 90 },
+      settleTimeoutMs: 50,
+    });
+    await recordAndroidSessionDeviceDefaults(record.id, applied.defaults, registryEnv);
+    expect(await getAndroidSessionDeviceDefaults(record.id, registryEnv)).toEqual({
+      posture: "opened",
+      rotation: 0,
+    });
+    expect(
+      (await getSession(record.id, registryEnv))?.meta?.[ANDROID_DEVICE_DEFAULTS_META_KEY],
+    ).toEqual({ posture: "opened", rotation: 0 });
+
+    await destroyAndroidSession(record.id, registryEnv, { sdk: fake.sdk });
+
+    const finalState = fake.readState();
+    expect(finalState.deviceState).toBe("OPENED");
+    expect(finalState.rotation).toBe(0);
+    const killIdx = finalState.history.findIndex((h) => h.endsWith("emu kill"));
+    const postureIdx = finalState.history.findIndex((h) => h.endsWith("emu posture 3"));
+    expect(postureIdx).toBeGreaterThanOrEqual(0);
+    expect(killIdx).toBeGreaterThan(postureIdx);
+
+    // clearAndroidSessionDeviceDefaults on destroyed session is a safe no-op.
+    await clearAndroidSessionDeviceDefaults(record.id, registryEnv);
+  });
+});
