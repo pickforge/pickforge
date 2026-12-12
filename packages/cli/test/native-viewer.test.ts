@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,7 +10,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createSession, updateSession, processIdentityMatches, withSessionVncLock, readHumanLease, sessionDataDir,
-  HumanLeaseHeldError, releaseHumanLease,
+  HumanLeaseHeldError, releaseHumanLease, acquireAgentPermit, releaseAgentPermit,
 } from "@pickforge/lab-core";
 import {
   startXvfb, stopXvfb, findOnPath, startNativeViewerHost, findNativeViewerHost,
@@ -23,6 +25,7 @@ import { unusedTestDisplay } from "../../desktop-linux/test/test-resources.js";
 import { detectNativeViewer, nativeViewerVersion, nativeViewerProtocolVersion, nativeViewerLauncher } from "../src/viewer/native.js";
 import { readViewerLines } from "../src/viewer/native-host.js";
 
+const execFileAsync = promisify(execFile);
 const cliEntry = fileURLToPath(new URL("../dist/pickforge-lab.js", import.meta.url));
 const available = findOnPath("Xvfb") !== null;
 let root: string;
@@ -143,13 +146,115 @@ describe.skipIf(!available)("native viewer host", () => {
     await releaseHumanLease(sessionId, takeover.leaseId, env);
   }, 20_000);
 
-  it("replaces a live host from a different CLI version", async () => {
-    const binary = fakes.installViewer({ version: "0.0.0" });
+  it("replaces a live host from a different CLI version when no lease is held", async () => {
+    const binary = fakes.installViewer({ version: "0.0.0", ignoreShutdown: true });
     const previous = await startNativeViewerHost({ sessionId, cliEntry, binary, version: "0.0.0", env });
-    const next = await start();
+    let observedReservation: Awaited<ReturnType<typeof readHumanLease>>;
+    let done = false;
+    const poll = (async () => {
+      while (!done && observedReservation === undefined) {
+        const lease = await readHumanLease(sessionId, env).catch(() => undefined);
+        if (lease?.reservationOnly === true) observedReservation = lease;
+        else await sleep(15);
+      }
+    })();
+    const next = await start().finally(() => { done = true; });
+    await poll;
+    expect(observedReservation).toBeDefined();
+    expect(observedReservation?.reservationOnly).toBe(true);
+    expect(observedReservation?.inputTransport).toBeUndefined();
     expect(next.pid).not.toBe(previous.pid);
     expect(next.version).toBe(nativeViewerVersion);
     expect(processIdentityMatches({ pid: previous.pid, startTicks: previous.startTicks })).toBe(false);
+    expect(await readHumanLease(sessionId, env)).toBeUndefined();
+  }, 20_000);
+
+  it("keeps a malformed lease fail-closed while a live native viewer exists, and clears it once stopped (#371)", async () => {
+    const binary = fakes.installViewer({ version: "0.0.0" });
+    const previous = await startNativeViewerHost({ sessionId, cliEntry, binary, version: "0.0.0", env });
+    const leaseFile = path.join(path.dirname(sessionViewerDir(sessionId, env)), "human.lease.json");
+    fs.writeFileSync(leaseFile, "{malformed", "utf8");
+    await expect(start()).rejects.toThrow("Could not recover stale human lease");
+    expect(processIdentityMatches({ pid: previous.pid, startTicks: previous.startTicks })).toBe(true);
+    expect(fs.readFileSync(leaseFile, "utf8")).toBe("{malformed");
+
+    // Once the live viewer host exits, recovery safely clears the malformed lease.
+    await stopNativeViewerHost(sessionId, env);
+    const next = await start();
+    expect(next.version).toBe(nativeViewerVersion);
+    expect(await readHumanLease(sessionId, env)).toBeUndefined();
+  }, 20_000);
+
+  it("refuses to replace a version-mismatched host that holds a live human lease (#371)", async () => {
+    const binary = fakes.installViewer({ version: "0.0.0" });
+    const previous = await startNativeViewerHost({
+      sessionId, cliEntry, binary, version: "0.0.0", env, control: true,
+    });
+    await expect.poll(() => readHumanLease(sessionId, env), { timeout: 5_000 })
+      .toMatchObject({ inputTransport: "viewer", ownerPid: previous.pid });
+    const heldLease = (await readHumanLease(sessionId, env))!;
+    await expect(start()).rejects.toBeInstanceOf(HumanLeaseHeldError);
+    // Read-only `watch` must also propagate HumanLeaseHeldError instead of attaching to the old host.
+    fakes.installViewer({ version: nativeViewerVersion });
+    const cli = await execFileAsync(process.execPath, [cliEntry, "watch", "--session", sessionId, "--json"], { env })
+      .then(() => ({ ok: true, out: "" }))
+      .catch((error: { stdout?: string; stderr?: string }) => ({ ok: false, out: `${error.stdout ?? ""}${error.stderr ?? ""}` }));
+    expect(cli.ok).toBe(false);
+    expect(cli.out).toContain("already under human control");
+    expect(processIdentityMatches({ pid: previous.pid, startTicks: previous.startTicks })).toBe(true);
+    expect(processIdentityMatches({ pid: previous.viewerPid, startTicks: previous.viewerStartTicks })).toBe(true);
+    expect(await readHumanLease(sessionId, env)).toMatchObject({
+      leaseId: heldLease.leaseId, ownerPid: previous.pid,
+    });
+    await stopNativeViewerHost(sessionId, env);
+  }, 20_000);
+
+  it("replaces a version-mismatched read-only host while an active agent permit is held (#371)", async () => {
+    const binary = fakes.installViewer({ version: "0.0.0" });
+    const previous = await startNativeViewerHost({ sessionId, cliEntry, binary, version: "0.0.0", env });
+    const permit = await acquireAgentPermit(sessionId, env);
+    try {
+      const next = await start();
+      expect(next.pid).not.toBe(previous.pid);
+      expect(next.version).toBe(nativeViewerVersion);
+      expect(processIdentityMatches({ pid: previous.pid, startTicks: previous.startTicks })).toBe(false);
+    } finally {
+      await releaseAgentPermit(permit);
+    }
+  }, 20_000);
+
+  it("replaces a version-mismatched read-only host while a separate VNC lease is held (#371)", async () => {
+    const binary = fakes.installViewer({ version: "0.0.0" });
+    const previous = await startNativeViewerHost({ sessionId, cliEntry, binary, version: "0.0.0", env });
+    const vncLease = await startHumanTakeover(sessionId, { transport: "x11vnc", registryEnv: env, env });
+    try {
+      const next = await start();
+      expect(next.pid).not.toBe(previous.pid);
+      expect(next.version).toBe(nativeViewerVersion);
+      expect(processIdentityMatches({ pid: previous.pid, startTicks: previous.startTicks })).toBe(false);
+      expect(await readHumanLease(sessionId, env)).toMatchObject({
+        leaseId: vncLease.leaseId, ownerPid: process.pid,
+      });
+    } finally {
+      await releaseHumanLease(sessionId, vncLease.leaseId, env);
+    }
+  }, 20_000);
+
+  it("refuses to replace a version-mismatched read-only host while an unrelated viewer lease is held (#371)", async () => {
+    const binary = fakes.installViewer({ version: "0.0.0" });
+    const previous = await startNativeViewerHost({ sessionId, cliEntry, binary, version: "0.0.0", env });
+    const otherViewerLease = await startHumanTakeover(sessionId, { transport: "viewer", registryEnv: env, env });
+    try {
+      await expect(start()).rejects.toBeInstanceOf(HumanLeaseHeldError);
+      expect(processIdentityMatches({ pid: previous.pid, startTicks: previous.startTicks })).toBe(true);
+      expect(await readHumanLease(sessionId, env)).toMatchObject({
+        leaseId: otherViewerLease.leaseId,
+        inputTransport: "viewer",
+      });
+    } finally {
+      await releaseHumanLease(sessionId, otherViewerLease.leaseId, env);
+      await stopNativeViewerHost(sessionId, env);
+    }
   }, 20_000);
 
   it("rejects unknown, prototype, input, grant and takeover socket operations", async () => {

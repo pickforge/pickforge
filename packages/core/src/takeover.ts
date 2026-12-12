@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isEvidenceEnabled, loadConfig } from "./config.js";
@@ -189,6 +190,18 @@ export interface HumanLease {
   vncPid?: number;
   vncStartTimeTicks?: number;
   vncPort?: number;
+  /**
+   * True when this file is a short-lived atomic replacement guard rather than
+   * active human control (#371). Older hosts still see the exclusive lease file
+   * and cannot take control mid-shutdown, while agent permits are left alone.
+   */
+  reservationOnly?: boolean;
+  /**
+   * True when the owner serializes heartbeat renewals through the session lease
+   * coordination lock (`withHumanLeaseCoordLock`) and publishes `vncPid` into
+   * the lease before updating the desktop record (#371).
+   */
+  coordinatedRenewal?: boolean;
 }
 
 /** A short-lived marker an agent action holds while it may deliver input. */
@@ -241,6 +254,15 @@ export class HumanLeaseHeldError extends Error {
     );
     this.name = "HumanLeaseHeldError";
     this.lease = lease;
+  }
+}
+
+/** Thrown when a competing lease disappears between EEXIST and inspection; safe to retry. */
+export class HumanLeaseContentionError extends Error {
+  readonly code = "human_lease_contention";
+  constructor(sessionId: string) {
+    super(`Transient contention acquiring the human lease for session ${sessionId}; retry`);
+    this.name = "HumanLeaseContentionError";
   }
 }
 
@@ -332,6 +354,8 @@ function optionalLeaseMetadata(c: Record<string, unknown> & TransportMetadata): 
   if (typeof c.vncPid === "number") lease.vncPid = c.vncPid;
   if (typeof c.vncStartTimeTicks === "number") lease.vncStartTimeTicks = c.vncStartTimeTicks;
   if (typeof c.vncPort === "number") lease.vncPort = c.vncPort;
+  if (c.reservationOnly === true) lease.reservationOnly = true;
+  if (c.coordinatedRenewal === true) lease.coordinatedRenewal = true;
   return lease;
 }
 
@@ -457,6 +481,11 @@ export interface AcquireHumanLeaseOptions extends TransportMetadata {
   vncStartTimeTicks?: number;
   vncPort?: number;
   /**
+   * Publish an atomic replacement reservation without draining or blocking
+   * agent permits (#371).
+   */
+  reservationOnly?: boolean;
+  /**
    * @internal Test hook, awaited right after the lease is durably created but
    * before draining begins. Lets a test hold the lease open while a peer
    * races it, proving a live lease is never stolen from under itself.
@@ -482,6 +511,7 @@ function buildHumanLease(
     expiresAt: new Date(now.getTime() + ttlMs).toISOString(),
     ttlMs,
     heartbeatMs,
+    coordinatedRenewal: true,
   };
   if (ownerStartTicks !== undefined) lease.ownerStartTicks = ownerStartTicks;
   if (opts.inputTransport !== undefined) lease.inputTransport = opts.inputTransport;
@@ -492,6 +522,7 @@ function buildHumanLease(
     lease.vncStartTimeTicks = opts.vncStartTimeTicks;
   }
   if (opts.vncPort !== undefined) lease.vncPort = opts.vncPort;
+  if (opts.reservationOnly === true) lease.reservationOnly = true;
   return lease;
 }
 
@@ -512,9 +543,7 @@ async function createExclusiveHumanLeaseFile(
       // Vanished between our failed create and this read (a peer released
       // it). Safe to retry from the caller's side; report as contention
       // rather than silently looping here.
-      throw new Error(
-        `Transient contention acquiring the human lease for session ${sessionId}; retry`,
-      );
+      throw new HumanLeaseContentionError(sessionId);
     }
     const existing = parseHumanLease(raw);
     if (existing !== undefined && !isHumanLeaseStale(existing, now)) {
@@ -583,7 +612,9 @@ export async function acquireHumanLease(
   const claim = await publishHumanLease(sessionId, env, opts);
   try {
     if (opts._afterCreate !== undefined) await opts._afterCreate();
-    await drainAgentPermits(claim.permits, opts.drainTimeoutMs ?? HUMAN_LEASE_DRAIN_TIMEOUT_MS);
+    if (opts.reservationOnly !== true) {
+      await drainAgentPermits(claim.permits, opts.drainTimeoutMs ?? HUMAN_LEASE_DRAIN_TIMEOUT_MS);
+    }
     const verified = await withSessionDirectory(sessionId, env, false, async (_dir, _permits, verify, root) => {
       await verify();
       await assertInputOpen(sessionId, env, root.resolve(), "running");
@@ -616,6 +647,63 @@ export async function clearStaleHumanLease(
     (dir) => unlinkIfMatches(dir.resolve(HUMAN_LEASE_FILE), expectedRaw)) ?? false;
 }
 
+const LEASE_COORD_LOCK_TIMEOUT_MS = 5_000;
+
+function leaseCoordLockAddress(dir: DirHandle): string {
+  const uid = process.getuid?.() ?? 0;
+  const key = crypto
+    .createHash("sha256")
+    .update(`${uid}\0${dir.stat.dev}\0${dir.stat.ino}`)
+    .digest("hex")
+    .slice(0, 32);
+  return `\0pickforge-human-lease-${key}`;
+}
+
+async function tryBindLeaseCoordLock(address: string): Promise<net.Server | undefined> {
+  return new Promise<net.Server | undefined>((resolve, reject) => {
+    const server = net.createServer((socket) => socket.destroy());
+    server.unref();
+    server.once("error", (error: NodeJS.ErrnoException) => {
+      server.close();
+      if (error.code === "EADDRINUSE") resolve(undefined);
+      else reject(error);
+    });
+    server.listen({ path: address }, () => resolve(server));
+  });
+}
+
+async function withDirLeaseCoordLock<T>(dir: DirHandle, op: () => Promise<T>): Promise<T> {
+  const address = leaseCoordLockAddress(dir);
+  const deadline = Date.now() + LEASE_COORD_LOCK_TIMEOUT_MS;
+  let server: net.Server | undefined;
+  while (Date.now() < deadline) {
+    server = await tryBindLeaseCoordLock(address);
+    if (server !== undefined) break;
+    await delay(10);
+  }
+  if (server === undefined) {
+    throw new Error(`Timed out acquiring human lease coordination lock for ${dir.dir}`);
+  }
+  try {
+    return await op();
+  } finally {
+    await new Promise<void>((resolve) => server!.close(() => resolve()));
+  }
+}
+
+/**
+ * Serialize human-lease renewals and stale-lease recovery on a kernel-managed
+ * abstract Unix socket bound to the session directory inode (#371).
+ */
+export async function withHumanLeaseCoordLock<T>(
+  sessionId: string,
+  env: EnvLike,
+  op: () => Promise<T>,
+): Promise<T | undefined> {
+  assertSafeSessionId(sessionId);
+  return withSessionDirectory(sessionId, env, false, (dir) => withDirLeaseCoordLock(dir, op));
+}
+
 /**
  * Renew a held lease's TTL (and optionally patch in VNC metadata once
  * writable VNC has actually started). Verifies the caller still owns
@@ -632,29 +720,32 @@ export async function renewHumanLease(
 ): Promise<HumanLease | undefined> {
   assertSafeSessionId(sessionId);
   if (!validTransportMetadata({ ...patch })) throw new Error("Invalid human lease transport metadata");
-  return withSessionDirectory(sessionId, env, false, async (dir, _permits, verify) => {
-    const leasePath = dir.resolve(HUMAN_LEASE_FILE);
-    const raw = await readTextIfPresent(leasePath);
-    const current = raw === undefined ? undefined : parseHumanLease(raw);
-    if (current === undefined || current.leaseId !== leaseId) return undefined;
-    // A late renewal must not resurrect a lease after its TTL or process
-    // identity expired, including while stale-lease recovery is in flight.
-    if (isHumanLeaseStale(current, now)) return undefined;
-    const updated: HumanLease = {
-      ...current,
-      expiresAt: new Date(now.getTime() + current.ttlMs).toISOString(),
-    };
-    if (patch.inputTransport !== undefined) updated.inputTransport = patch.inputTransport;
-    if (patch.viewerPid !== undefined) updated.viewerPid = patch.viewerPid;
-    if (patch.viewerStartTicks !== undefined) updated.viewerStartTicks = patch.viewerStartTicks;
-    if (patch.vncPid !== undefined) updated.vncPid = patch.vncPid;
-    if (patch.vncStartTimeTicks !== undefined) updated.vncStartTimeTicks = patch.vncStartTimeTicks;
-    if (patch.vncPort !== undefined) updated.vncPort = patch.vncPort;
-    await dir.writeFileAtomic(HUMAN_LEASE_FILE, `${JSON.stringify(updated)}\n`);
-    const confirmedRaw = await readVerifiedLease(dir, verify);
-    const confirmed = confirmedRaw === undefined ? undefined : parseHumanLease(confirmedRaw);
-    return confirmed?.leaseId === leaseId ? confirmed : undefined;
-  });
+  return withSessionDirectory(sessionId, env, false, (dir, _permits, verify) =>
+    withDirLeaseCoordLock(dir, async () => {
+      const leasePath = dir.resolve(HUMAN_LEASE_FILE);
+      const raw = await readTextIfPresent(leasePath);
+      const current = raw === undefined ? undefined : parseHumanLease(raw);
+      if (current === undefined || current.leaseId !== leaseId) return undefined;
+      // A late renewal must not resurrect a lease after its TTL or process
+      // identity expired, including while stale-lease recovery is in flight.
+      if (isHumanLeaseStale(current, now)) return undefined;
+      const updated: HumanLease = {
+        ...current,
+        expiresAt: new Date(now.getTime() + current.ttlMs).toISOString(),
+        coordinatedRenewal: true,
+      };
+      if (patch.inputTransport !== undefined) updated.inputTransport = patch.inputTransport;
+      if (patch.viewerPid !== undefined) updated.viewerPid = patch.viewerPid;
+      if (patch.viewerStartTicks !== undefined) updated.viewerStartTicks = patch.viewerStartTicks;
+      if (patch.vncPid !== undefined) updated.vncPid = patch.vncPid;
+      if (patch.vncStartTimeTicks !== undefined) updated.vncStartTimeTicks = patch.vncStartTimeTicks;
+      if (patch.vncPort !== undefined) updated.vncPort = patch.vncPort;
+      await dir.writeFileAtomic(HUMAN_LEASE_FILE, `${JSON.stringify(updated)}\n`);
+      const confirmedRaw = await readVerifiedLease(dir, verify);
+      const confirmed = confirmedRaw === undefined ? undefined : parseHumanLease(confirmedRaw);
+      return confirmed?.leaseId === leaseId ? confirmed : undefined;
+    }),
+  );
 }
 
 /** Release a held lease by id (compare-and-delete). Best-effort/idempotent. */
@@ -731,7 +822,7 @@ export async function getTakeoverStatus(
 ): Promise<TakeoverStatusResult> {
   assertSafeSessionId(sessionId);
   const lease = await readHumanLease(sessionId, env);
-  if (lease === undefined) return { sessionId, active: false };
+  if (lease === undefined || lease.reservationOnly === true) return { sessionId, active: false };
   if (isHumanLeaseStale(lease)) return { sessionId, active: false, lease, stale: true };
   return { sessionId, active: true, lease };
 }
@@ -747,7 +838,9 @@ export async function checkHumanLeaseBusy(
   env: EnvLike = process.env,
 ): Promise<HumanLease | undefined> {
   const lease = await readHumanLease(sessionId, env);
-  return lease !== undefined && !isHumanLeaseStale(lease) ? lease : undefined;
+  return lease !== undefined && !isHumanLeaseStale(lease) && lease.reservationOnly !== true
+    ? lease
+    : undefined;
 }
 
 async function inputIsClosed(id: string, root: string): Promise<boolean> {

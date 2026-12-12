@@ -241,6 +241,20 @@ export async function startHumanTakeover(
     }
 
     try {
+      // Persist the writable VNC identity in the lease BEFORE updating the
+      // session record so a crash in between still lets recovery identify and
+      // stop the takeover's VNC server without mistaking it for `--vnc-control` (#371).
+      const patched = await renewHumanLease(id, lease.leaseId, registryEnv, {
+        vncPid: vnc.pid,
+        vncStartTimeTicks: vnc.startTimeTicks,
+        vncPort: vnc.port,
+      });
+      if (patched === undefined) {
+        throw new Error(
+          `Human lease ${lease.leaseId} for session ${id} went stale before its writable VNC could be recorded`,
+        );
+      }
+      lease.expiresAt = patched.expiresAt;
       await updateSession(
         id,
         {
@@ -254,17 +268,6 @@ export async function startHumanTakeover(
         },
         registryEnv,
       );
-      const patched = await renewHumanLease(id, lease.leaseId, registryEnv, {
-        vncPid: vnc.pid,
-        vncStartTimeTicks: vnc.startTimeTicks,
-        vncPort: vnc.port,
-      });
-      if (patched === undefined) {
-        throw new Error(
-          `Human lease ${lease.leaseId} for session ${id} went stale before its writable VNC could be recorded`,
-        );
-      }
-      lease.expiresAt = patched.expiresAt;
     } catch (error) {
       await stopOwnedSessionVnc(id, {
         ...desktop,

@@ -11,6 +11,7 @@ import {
   destroySessionRecord,
   retainSessionLogs,
   getSession,
+  identityIsAlive,
   isHumanLeaseStale,
   isPidAlive,
   isProcessGroupAlive,
@@ -24,6 +25,7 @@ import {
   stopProcessGroupVerified,
   updateSession,
   withAgentPermit,
+  withHumanLeaseCoordLock,
   withSessionStartupPermit,
   withSessionVncLock,
   stopSessionAgentInput,
@@ -61,7 +63,7 @@ import {
   type VncHandle,
   type VncPartialStart,
 } from "./vnc.js";
-import { stopSessionViewer } from "./viewer-state.js";
+import { readViewerHostFileIfPresent, stopSessionViewer } from "./viewer-state.js";
 
 export {
   SESSION_VNC_LOCK_TIMEOUT_MS,
@@ -218,6 +220,7 @@ function runningDesktopInfo(
     homePolicy: state.homePolicy,
     runtimeDir: state.runtime.runtimeDir,
     containment: state.containment,
+    vncControl: state.vnc !== undefined && !viewOnly,
     width: xvfb.width,
     height: xvfb.height,
   };
@@ -585,66 +588,211 @@ async function stopStaleViewerOwner(lease: HumanLease): Promise<void> {
  * already depends on this file's VNC primitives). Assumes the caller already
  * holds the session's VNC lock (`withSessionVncLock`).
  */
+function leaseOwnsDesktopVnc(desktop: DesktopSessionInfo, lease: HumanLease | undefined): boolean {
+  if (lease?.vncPid === undefined || desktop.vncPid === undefined) return false;
+  if (lease.vncPid !== desktop.vncPid) return false;
+  return (
+    lease.vncStartTimeTicks === undefined ||
+    desktop.vncStartTimeTicks === undefined ||
+    lease.vncStartTimeTicks === desktop.vncStartTimeTicks
+  );
+}
+
+async function stopStaleVncRecord(
+  id: string,
+  desktop: DesktopSessionInfo,
+  pid: number,
+  startTicks: number | undefined,
+): Promise<void> {
+  if (startTicks === undefined || identityIsAlive(pid, startTicks)) {
+    await stopOwnedSessionVnc(id, { ...desktop, vncPid: pid, vncStartTimeTicks: startTicks });
+  }
+}
+
+function isLegacyViewerOwnerAlive(lease: HumanLease): boolean {
+  const ownerAlive = lease.ownerStartTicks === undefined
+    ? isPidAlive(lease.ownerPid) || isProcessGroupAlive(lease.ownerPid)
+    : identityIsAlive(lease.ownerPid, lease.ownerStartTicks);
+  const viewerAlive = lease.viewerPid !== undefined &&
+    identityIsAlive(lease.viewerPid, lease.viewerStartTicks);
+  return ownerAlive || viewerAlive;
+}
+
+async function clearDesktopVncFields(
+  id: string,
+  desktop: DesktopSessionInfo,
+  registryEnv: EnvLike,
+): Promise<void> {
+  await updateSession(
+    id,
+    {
+      desktop: {
+        ...desktop,
+        vncPid: undefined,
+        vncStartTimeTicks: undefined,
+        vncViewOnly: undefined,
+      },
+    },
+    registryEnv,
+  ).catch(() => {});
+}
+
+async function cleanupStaleVncTransport(
+  id: string,
+  record: SessionRecord,
+  desktop: DesktopSessionInfo,
+  lease: HumanLease | undefined,
+  registryEnv: EnvLike,
+): Promise<void> {
+  if (desktop.vncPid !== undefined && desktop.vncViewOnly !== true) {
+    if (leaseOwnsDesktopVnc(desktop, lease)) {
+      await stopStaleVncRecord(id, desktop, desktop.vncPid, desktop.vncStartTimeTicks);
+      await clearDesktopVncFields(id, desktop, registryEnv);
+      return;
+    }
+    if (lease?.vncPid !== undefined) {
+      await stopStaleVncRecord(id, desktop, lease.vncPid, lease.vncStartTimeTicks);
+      return;
+    }
+    // Coordinated leases always record `vncPid` in the lease before updating
+    // `desktop`, and `desktop.vncControl === true` explicitly marks `--vnc-control`.
+    if (lease?.coordinatedRenewal === true || desktop.vncControl === true) {
+      return;
+    }
+    if (!hasLiveWritableVnc(desktop)) {
+      await clearDesktopVncFields(id, desktop, registryEnv);
+      return;
+    }
+    // Legacy takeover crashed between `updateSession` and `renewHumanLease` (#371):
+    // stop the orphan when the session is known not to be `--vnc-control`; fail
+    // closed when ownership of a pre-existing desktop VNC server is ambiguous.
+    if (record.type === "browser" || desktop.vncControl === false) {
+      await stopStaleVncRecord(id, desktop, desktop.vncPid, desktop.vncStartTimeTicks);
+      await clearDesktopVncFields(id, desktop, registryEnv);
+      return;
+    }
+    throw new Error(
+      `Cannot recover stale takeover for ${id}: writable x11vnc (pid ${desktop.vncPid}) ownership is ambiguous`,
+    );
+  }
+  if (lease?.vncPid !== undefined) {
+    // Crash occurred after recording vncPid in the lease but before updating
+    // the desktop record; stop the takeover's VNC without touching unrelated records (#371).
+    await stopStaleVncRecord(id, desktop, lease.vncPid, lease.vncStartTimeTicks);
+  }
+}
+
+async function cleanupStaleLeaseTransport(
+  id: string,
+  record: SessionRecord,
+  lease: HumanLease | undefined,
+  registryEnv: EnvLike,
+): Promise<boolean> {
+  const desktop = record.desktop;
+  if (lease?.inputTransport === "viewer") {
+    // An older viewer host does not acquire `withHumanLeaseCoordLock` during
+    // heartbeat renewal, so defer destructive recovery while it is still alive
+    // until it exits or releases control (#371).
+    if (lease.coordinatedRenewal !== true) {
+      if (isLegacyViewerOwnerAlive(lease)) return false;
+    } else {
+      await stopStaleViewerOwner(lease);
+    }
+    if (desktop?.xvfbPid !== undefined && desktop.xvfbStartTimeTicks !== undefined &&
+        processIdentityMatches({ pid: desktop.xvfbPid, startTicks: desktop.xvfbStartTimeTicks })) {
+      // Input cleanup cannot keep a stopped viewer's stale lease active.
+      await releaseStuckInput(desktop.display, registryEnv).catch(() => {});
+    }
+    return true;
+  }
+  if (desktop === undefined) return true;
+  await cleanupStaleVncTransport(id, record, desktop, lease, registryEnv);
+  return true;
+}
+
+function hasLiveWritableVnc(desktop: DesktopSessionInfo | undefined): boolean {
+  if (desktop?.vncPid === undefined || desktop.vncViewOnly === true) return false;
+  return identityIsAlive(desktop.vncPid, desktop.vncStartTimeTicks);
+}
+
+function viewerHostRecordAlive(raw: string): boolean {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const pid = parsed.pid;
+    const startTicks = parsed.startTicks;
+    const viewerPid = parsed.viewerPid;
+    const viewerStartTicks = parsed.viewerStartTicks;
+    if (typeof pid !== "number" || typeof viewerPid !== "number") return true;
+    const hostAlive = identityIsAlive(pid, typeof startTicks === "number" ? startTicks : undefined);
+    const viewerAlive = identityIsAlive(
+      viewerPid,
+      typeof viewerStartTicks === "number" ? viewerStartTicks : undefined,
+    );
+    return hostAlive || viewerAlive;
+  } catch {
+    // Fail closed if readiness metadata cannot be parsed while lease is malformed.
+    return true;
+  }
+}
+
+async function hasLiveNativeViewer(id: string, registryEnv: EnvLike): Promise<boolean> {
+  try {
+    const raw = await readViewerHostFileIfPresent(id, registryEnv);
+    if (raw === undefined) return false;
+    return viewerHostRecordAlive(raw);
+  } catch {
+    // Fail closed on unsafe permissions, symlink, FIFO, or unreadable viewer state (#371).
+    return true;
+  }
+}
+
 export async function recoverStaleTakeoverLocked(
   id: string,
   record: SessionRecord,
   registryEnv: EnvLike,
 ): Promise<{ recovered: boolean }> {
   const initial = await readHumanLease(id, registryEnv);
-  if (initial === undefined) return { recovered: false };
-  if (!isHumanLeaseStale(initial)) return { recovered: false };
-
-  // TOCTOU guard (pickforge/pickforge#21 P1-C): the cheap check above can be
-  // arbitrarily stale by the time we act — a live owner's heartbeat may have
-  // renewed the lease in the gap. Re-read immediately before the destructive
-  // VNC stop and re-check staleness on THAT read; a lease that is no longer
-  // stale (renewed) is left completely untouched. `leaseId` alone cannot
-  // detect a renewal (it never changes), so the final release below
-  // compare-and-deletes on the exact raw bytes captured here, not just the id.
-  const snapshot = await readHumanLeaseRaw(id, registryEnv);
-  if (snapshot === undefined) return { recovered: false };
-  if (snapshot.lease !== undefined && !isHumanLeaseStale(snapshot.lease)) {
+  if (initial !== undefined && !isHumanLeaseStale(initial)) {
     return { recovered: false };
   }
 
-  const desktop = record.desktop;
-  if (snapshot.lease?.inputTransport === "viewer") {
-    await stopStaleViewerOwner(snapshot.lease);
-    if (desktop?.xvfbPid !== undefined && desktop.xvfbStartTimeTicks !== undefined &&
-        processIdentityMatches({ pid: desktop.xvfbPid, startTicks: desktop.xvfbStartTimeTicks })) {
-      // Input cleanup cannot keep a stopped viewer's stale lease active.
-      await releaseStuckInput(desktop.display, registryEnv).catch(() => {});
+  // Coordinate the final stale check, transport stop, and compare-and-delete
+  // with `renewHumanLease` so an in-flight heartbeat renewal cannot race with
+  // signaling the live owner (#371).
+  const result = await withHumanLeaseCoordLock(id, registryEnv, async () => {
+    const snapshot = await readHumanLeaseRaw(id, registryEnv);
+    if (snapshot === undefined) return { recovered: false };
+    if (snapshot.lease !== undefined && !isHumanLeaseStale(snapshot.lease)) {
+      return { recovered: false };
     }
-  } else if (desktop !== undefined && desktop.vncPid !== undefined && desktop.vncViewOnly !== true) {
-    await stopOwnedSessionVnc(id, desktop).catch(() => {});
-    await updateSession(
-      id,
-      {
-        desktop: {
-          ...desktop,
-          vncPid: undefined,
-          vncStartTimeTicks: undefined,
-          vncViewOnly: undefined,
-        },
-      },
-      registryEnv,
-    ).catch(() => {});
-  }
 
-  await recordTakeoverEvidence(record.projectDir, id, "takeover_recovered", {
-    env: registryEnv,
-    status: "error",
+    if (snapshot.lease?.reservationOnly === true) {
+      const cleared = await clearStaleHumanLease(id, snapshot.raw, registryEnv);
+      return { recovered: cleared };
+    }
+    if (snapshot.lease === undefined) {
+      if (hasLiveWritableVnc(record.desktop) || await hasLiveNativeViewer(id, registryEnv)) {
+        // Cannot verify whether a live writable VNC server or live native viewer
+        // holds active human input while the lease file is malformed; keep the
+        // malformed lease in place until the transport exits (#371).
+        return { recovered: false };
+      }
+      const cleared = await clearStaleHumanLease(id, snapshot.raw, registryEnv);
+      return { recovered: cleared };
+    }
+
+    const cleaned = await cleanupStaleLeaseTransport(id, record, snapshot.lease, registryEnv);
+    if (!cleaned) return { recovered: false };
+
+    await recordTakeoverEvidence(record.projectDir, id, "takeover_recovered", {
+      env: registryEnv,
+      status: "error",
+    });
+
+    await clearStaleHumanLease(id, snapshot.raw, registryEnv);
+    return { recovered: true };
   });
-
-  // Compare-and-delete on the exact bytes captured at the final stale check
-  // above, not merely `leaseId` (which a renewal never changes). If the file
-  // changed again since — another renewal slipped in during the VNC stop
-  // itself — it is left alone rather than deleted out from under a possibly
-  // now-live claim. The VNC-stop decision above was correct at the instant it
-  // was made (two consecutive stale reads); this bounds the residual race to
-  // the width of `stopOwnedSessionVnc` alone, down from the whole function.
-  await clearStaleHumanLease(id, snapshot.raw, registryEnv);
-  return { recovered: true };
+  return result ?? { recovered: false };
 }
 
 export async function ensureSessionVnc(

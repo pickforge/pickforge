@@ -25,6 +25,10 @@ vi.mock("@pickforge/lab-core", async (importOriginal) => {
     processIdentityMatches: vi.fn(
       ({ pid, startTicks }: { pid: number; startTicks: number }) => startTicks === pid,
     ),
+    identityIsAlive: vi.fn(
+      (pid: number, startTicks?: number) =>
+        actual.isPidAlive(pid) && (startTicks === undefined || startTicks === pid),
+    ),
     readHumanLeaseRaw: vi.fn(actual.readHumanLeaseRaw),
   };
 });
@@ -35,6 +39,7 @@ import { releaseStuckInput } from "../src/stuck-input.js";
 import {
   HumanLeaseHeldError,
   acquireAgentPermit,
+  acquireHumanLease,
   releaseAgentPermit,
   releaseHumanLease,
   createSession,
@@ -810,5 +815,140 @@ describe("takeover hooks (#380)", () => {
     expect(beforeRelease).not.toHaveBeenCalled();
     expect(await readHumanLease(id, env)).toMatchObject({ leaseId: current.leaseId });
     await endHumanTakeover(current, { registryEnv: env, env, reason: "return" });
+  });
+
+  it("recovers stale replacement reservations without X11 input cleanup on current or older hosts (#371)", async () => {
+    const id = await createDesktop();
+    const reservation = await acquireHumanLease(id, env, {
+      reservationOnly: true,
+      ttlMs: 25,
+    });
+    expect(reservation.inputTransport).toBeUndefined();
+    const leasePath = path.join(sessionDataDir(id, env), "human.lease.json");
+    const expired = { ...reservation, expiresAt: new Date(Date.now() - 5_000).toISOString() };
+    await fs.promises.writeFile(leasePath, JSON.stringify(expired), "utf8");
+
+    vi.mocked(releaseStuckInput).mockClear();
+    expect(await recoverStaleHumanLease(id, env)).toEqual({ recovered: true });
+    expect(releaseStuckInput).not.toHaveBeenCalled();
+    expect(await readHumanLease(id, env)).toBeUndefined();
+
+    // Simulate an older host that ignores `reservationOnly`: with `inputTransport`
+    // unset, recovery still avoids running viewer input cleanup.
+    const { reservationOnly: _omitted, ...legacyView } = expired;
+    await fs.promises.writeFile(leasePath, JSON.stringify(legacyView), "utf8");
+    expect(await recoverStaleHumanLease(id, env)).toEqual({ recovered: true });
+    expect(releaseStuckInput).not.toHaveBeenCalled();
+    expect(await readHumanLease(id, env)).toBeUndefined();
+  });
+
+  it("recovers a legacy takeover crashed between desktop update and lease patch when non-vnc-control, and refuses ambiguous legacy ownership (#371)", async () => {
+    // 1. Session known not to be `--vnc-control` (`vncControl: false`): legacy lease
+    // without `vncPid` or `coordinatedRenewal` must stop the orphaned writable VNC.
+    const port1 = await freeLoopbackPort();
+    const orphan1 = await startVnc({
+      display: ":42",
+      port: port1,
+      logDir: path.join(root, "legacy-orphan-1"),
+      env,
+      viewOnly: false,
+    });
+    const id1 = await createDesktop({
+      vncPid: orphan1.pid,
+      vncStartTimeTicks: orphan1.startTimeTicks,
+      vncPort: port1,
+      vncViewOnly: false,
+      vncControl: false,
+    });
+    const leasePath1 = path.join(sessionDataDir(id1, env), "human.lease.json");
+    await fs.promises.mkdir(sessionDataDir(id1, env), { recursive: true });
+    const legacyLease1 = {
+      leaseId: "legacy-crash-1",
+      sessionId: id1,
+      ownerPid: 999_999,
+      createdAt: new Date(Date.now() - 60_000).toISOString(),
+      expiresAt: new Date(Date.now() - 1_000).toISOString(),
+      ttlMs: 30_000,
+      heartbeatMs: 5_000,
+    };
+    await fs.promises.writeFile(leasePath1, `${JSON.stringify(legacyLease1)}\n`, "utf8");
+
+    expect(await recoverStaleHumanLease(id1, env)).toEqual({ recovered: true });
+    expect(isPidAlive(orphan1.pid)).toBe(false);
+    expect(await readHumanLease(id1, env)).toBeUndefined();
+    expect((await getSession(id1, env))?.desktop?.vncPid).toBeUndefined();
+
+    // 2. Pre-existing session with `vncControl === undefined`: legacy lease missing
+    // `vncPid` is ambiguous vs `--vnc-control`, so recovery must error and keep records.
+    const port2 = await freeLoopbackPort();
+    const orphan2 = await startVnc({
+      display: ":42",
+      port: port2,
+      logDir: path.join(root, "legacy-orphan-2"),
+      env,
+      viewOnly: false,
+    });
+    try {
+      const id2 = await createDesktop({
+        vncPid: orphan2.pid,
+        vncStartTimeTicks: orphan2.startTimeTicks,
+        vncPort: port2,
+        vncViewOnly: false,
+      });
+      const leasePath2 = path.join(sessionDataDir(id2, env), "human.lease.json");
+      await fs.promises.mkdir(sessionDataDir(id2, env), { recursive: true });
+      const legacyLease2 = { ...legacyLease1, leaseId: "legacy-crash-2", sessionId: id2 };
+      await fs.promises.writeFile(leasePath2, `${JSON.stringify(legacyLease2)}\n`, "utf8");
+
+      await expect(recoverStaleHumanLease(id2, env)).rejects.toThrow(/ownership is ambiguous/);
+      expect(isPidAlive(orphan2.pid)).toBe(true);
+      expect((await readHumanLease(id2, env))?.leaseId).toBe("legacy-crash-2");
+    } finally {
+      await stopPid(orphan2.pid);
+    }
+  });
+
+  it("recovers a malformed lease in a session that never opened a viewer (#371)", async () => {
+    const id = await createDesktop();
+    const leasePath = path.join(sessionDataDir(id, env), "human.lease.json");
+    await fs.promises.mkdir(sessionDataDir(id, env), { recursive: true });
+    await fs.promises.writeFile(leasePath, "{not-valid-json", "utf8");
+    // No `viewer/` directory exists in this session.
+    expect(fs.existsSync(path.join(sessionDataDir(id, env), "viewer"))).toBe(false);
+
+    expect(await recoverStaleHumanLease(id, env)).toEqual({ recovered: true });
+    expect(fs.existsSync(leasePath)).toBe(false);
+  });
+
+  it("defers destructive recovery for a still-running legacy viewer owner so a late heartbeat survives (#371)", async () => {
+    const id = await createDesktop();
+    const leasePath = path.join(sessionDataDir(id, env), "human.lease.json");
+    await fs.promises.mkdir(sessionDataDir(id, env), { recursive: true });
+    const legacyViewerLease = {
+      leaseId: "legacy-viewer-1",
+      sessionId: id,
+      ownerPid: process.pid,
+      ownerStartTicks: process.pid,
+      inputTransport: "viewer" as const,
+      createdAt: new Date(Date.now() - 60_000).toISOString(),
+      expiresAt: new Date(Date.now() - 1_000).toISOString(),
+      ttlMs: 30_000,
+      heartbeatMs: 5_000,
+    };
+    await fs.promises.writeFile(leasePath, `${JSON.stringify(legacyViewerLease)}\n`, "utf8");
+
+    // Simulate a legacy heartbeat that finishes publishing right after the final stale read.
+    const renewed = { ...legacyViewerLease, expiresAt: new Date(Date.now() + 30_000).toISOString() };
+    const readHumanLeaseRawMock = readHumanLeaseRaw as unknown as ReturnType<typeof vi.fn>;
+    readHumanLeaseRawMock.mockImplementationOnce(async () => {
+      const staleRaw = `${JSON.stringify(legacyViewerLease)}\n`;
+      await fs.promises.writeFile(leasePath, `${JSON.stringify(renewed)}\n`, "utf8");
+      return { raw: staleRaw, lease: legacyViewerLease };
+    });
+
+    expect(await recoverStaleHumanLease(id, env)).toEqual({ recovered: false });
+    const after = await readHumanLease(id, env);
+    expect(after?.leaseId).toBe("legacy-viewer-1");
+    expect(Date.parse(after!.expiresAt)).toBeGreaterThan(Date.now());
   });
 });
