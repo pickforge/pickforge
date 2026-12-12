@@ -769,7 +769,7 @@ fn monorepo_and_hybrid_projects_require_explicit_pack_while_flutter_android_subd
     .unwrap();
     std::fs::write(
         jvm_gradle.join("build.gradle.kts"),
-        "// Removed com.android.application\n/* /* nested */ id(\"com.android.library\") */\nplugins { id(\"java\") }\nval example = \"id 'com.android.application'\"\nval rawDoc = \"\"\"id(\"com.android.application\")\"\"\"\n",
+        "// Removed com.android.application\n/* /* nested */ id(\"com.android.library\") */\nplugins { id(\"java\"); id(\"com.android.${\"custom.\"}application\") }\nval example = \"id 'com.android.application'\"\nval rawDoc = \"\"\"id(\"com.android.application\")\"\"\"\n",
     )
     .unwrap();
     let jvm_init = pickforge(temp.path(), &["claude"])

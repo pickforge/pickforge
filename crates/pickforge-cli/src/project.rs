@@ -417,6 +417,7 @@ fn push_gradle_triple_char(
     } else if quote == '"' && ch == '$' && chars.peek() == Some(&'{') {
         chars.next();
         skip_gradle_interp(chars, is_kotlin, depth);
+        value.push('\0');
     } else {
         value.push(ch);
     }
@@ -472,6 +473,7 @@ fn read_gradle_string(
         } else if quote == '"' && ch == '$' && chars.peek() == Some(&'{') {
             chars.next();
             skip_gradle_interp(chars, is_kotlin, depth);
+            value.push('\0');
         } else if ch == quote {
             break;
         } else {
@@ -531,6 +533,7 @@ fn read_groovy_slashy_string(
         } else if ch == '$' && chars.peek() == Some(&'{') {
             chars.next();
             skip_gradle_interp(chars, false, depth);
+            value.push('\0');
         } else if ch == '/' {
             break;
         } else {
@@ -551,6 +554,7 @@ fn read_groovy_dollar_slashy(
         } else if ch == '$' && chars.peek() == Some(&'{') {
             chars.next();
             skip_gradle_interp(chars, false, depth);
+            value.push('\0');
         } else if ch == '/' && chars.peek() == Some(&'$') {
             chars.next();
             break;
