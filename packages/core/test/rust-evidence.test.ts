@@ -45,6 +45,9 @@ it("confines screenshots and ignores absent evidence, unsafe roots and run links
   const rust = await listRustEvidenceRuns(catalog);
   expect(rust).toHaveLength(3);
   expect(rust[0]!.screenshots).toEqual(["artifacts/before-home-abcd.png"]);
+  expect(rust[0]!.missingScreenshots).toEqual([
+    "(invalid screenshot path)", "link.png", "missing.png",
+  ]);
   const badRoot = new RunCatalog([{ dir: root, expectedRealDir: project }]);
   expect(await listRustEvidenceRuns(badRoot)).toEqual([]);
   const duplicated = new RunCatalog([...catalog.roots, ...catalog.roots]);
@@ -58,7 +61,9 @@ it("rejects linked artifact directories and invalid identity fields", async () =
   fs.symlinkSync(path.join(rustDir, "artifacts"), path.join(other, "artifacts"));
   fs.writeFileSync(path.join(other, "evidence.json"), JSON.stringify(rustDocument("other-rust")));
   const read = () => withDirHandle(DirHandle.open(other), readRustEvidenceRun);
-  expect(await read()).toMatchObject({ state: "valid", screenshots: [] });
+  expect(await read()).toMatchObject({
+    state: "valid", screenshots: [], missingScreenshots: ["artifacts/before-home-abcd.png"],
+  });
   for (const patch of [{ runId: "wrong" }, { outcome: ["passed"] }, { createdAt: "bad" }, { projectId: 4 }]) {
     fs.writeFileSync(path.join(other, "evidence.json"), JSON.stringify({ ...rustDocument("other-rust"), ...patch }));
     expect(await read()).toMatchObject({ state: "corrupt" });
@@ -87,7 +92,7 @@ it("reads a real schema v3 run recorded by the Rust CLI", async () => {
   const dir = copyRustFixture(path.dirname(rustDir), "v3");
   const run = await readRustEvidenceRun(dir);
   expect(run).toMatchObject({
-    state: "valid", outcome: "passed", stepCount: 1, captures: [], artifacts: [],
+    state: "valid", outcome: "passed", stepCount: 1, captures: [], artifacts: [], missingScreenshots: [],
     screenshots: ["artifacts/before-initial-frame-a874ead9968c.png", "artifacts/after-reloaded-frame-fdb14ef3ce60.png"],
   });
   const report = renderRustEvidenceReport(run!).join("\n");
@@ -136,9 +141,9 @@ it("marks listed text artifacts missing when a partial run lacks their files and
   fs.rmSync(path.join(dir, "artifacts/before-logcat-921da56f023f.txt"));
   const doc = JSON.parse(fs.readFileSync(path.join(dir, "evidence.json"), "utf8"));
   doc.before.artifacts[0].path = "../evidence.json";
-  doc.after.artifacts[2].reason = `token=${plantedSecret}`;
+  doc.after.artifacts[2].reason = `token=${plantedSecret}\nCookie: sid=secret-cookie-1\nCookie: sid=secret-cookie-2`;
   doc.after.artifacts[2].label = "Desk\u001b]0;pwned\u0007top";
-  doc.after.capture.appBuild = `password=${plantedSecret}`;
+  doc.after.capture.appBuild = `password=demo\u001bTAIL password=${plantedSecret}`;
   doc.after.capture.observed = { rotation: 90, nested: { a: 1 }, "bad key": 1, fontScale: Number.MAX_VALUE };
   fs.writeFileSync(path.join(dir, "evidence.json"), JSON.stringify(doc));
   const run = await readRustEvidenceRun(dir);
@@ -146,8 +151,47 @@ it("marks listed text artifacts missing when a partial run lacks their files and
   expect(run!.artifacts.slice(0, 2).map(item => item.status)).toEqual(["missing", "missing"]);
   expect(run!.captures[1]!.observed).toEqual({ rotation: 90, fontScale: Number.MAX_VALUE });
   expect(JSON.stringify(run)).not.toContain(plantedSecret);
+  expect(JSON.stringify(run)).not.toContain("secret-cookie-1");
+  expect(JSON.stringify(run)).not.toContain("secret-cookie-2");
+  expect(JSON.stringify(run)).not.toContain("TAIL");
   const report = renderRustEvidenceReport(run!).join("\n");
   expect(report).toContain("- before: UI tree (tree from android-ui-tree): missing ../evidence.json");
   expect(report).toContain("Desk ]0;pwned top");
+  expect(report).not.toContain("secret-cookie-1");
+  expect(report).not.toContain("secret-cookie-2");
   expect(report).not.toMatch(/[\u0000-\u0009\u000b-\u001f]/);
+});
+
+it("shows a deleted screenshot as missing in the run object and the report (#390)", async () => {
+  const { rustDir } = await mixedRuns(project);
+  const dir = copyRustFixture(path.dirname(rustDir), "v4");
+  const shot = "artifacts/after-unfolded-fdb14ef3ce60.png";
+  fs.rmSync(path.join(dir, shot));
+  const doc = JSON.parse(fs.readFileSync(path.join(dir, "evidence.json"), "utf8"));
+  const otherSecret = `ghp_${"y".repeat(36)}`;
+  fs.writeFileSync(path.join(dir, `artifacts/${otherSecret}.png`), "png");
+  doc.before.artifacts.push({ kind: "screenshot", label: "PresentSecret", path: `artifacts/${otherSecret}.png` });
+  doc.before.artifacts.push({ kind: "screenshot", label: "Leak", path: `artifacts/token\u0000=${plantedSecret}\u001b]0;x\u0007.png` });
+  doc.before.artifacts.push({ kind: "screenshot", label: "SafeSecret", path: `artifacts/${plantedSecret}.png` });
+  fs.writeFileSync(path.join(dir, "evidence.json"), JSON.stringify(doc));
+  const run = await readRustEvidenceRun(dir);
+  expect(run?.state).toBe("valid");
+  expect(run!.screenshots).toEqual(["artifacts/[REDACTED].png"]);
+  expect(run!.missingScreenshots).toEqual([
+    "(invalid screenshot path)",
+    "artifacts/[REDACTED].png",
+    shot,
+  ]);
+  expect(JSON.stringify(run)).not.toContain(plantedSecret);
+  expect(JSON.stringify(run)).not.toContain(otherSecret);
+  const report = renderRustEvidenceReport(run!).join("\n");
+  expect(report).toContain("- artifacts/[REDACTED].png");
+  expect(report).toContain("- missing (invalid screenshot path)");
+  expect(report).toContain("- missing artifacts/[REDACTED].png");
+  expect(report).toContain(`- missing ${shot}`);
+  expect(report).not.toContain(plantedSecret);
+  expect(report).not.toContain(otherSecret);
+  expect(report).not.toMatch(/[\u0000-\u0009\u000b-\u001f]/);
+  const listed = (await listArtifactRuns(await openRunCatalog(project, env))).find(item => item.runId === run!.runId);
+  expect(listed?.artifacts).toBe(4);
 });
