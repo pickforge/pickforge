@@ -355,8 +355,10 @@ export function ensureContainmentScope(
 /** The environment every contained process must carry. */
 export function containmentEnv(
   scope: ContainmentScope,
-): Record<string, string> {
-  return { [TOKEN_ENV]: scope.token };
+): Record<string, string | undefined> {
+  // Clear NODE_OPTIONS so an inherited preload/flag cannot hijack the Node
+  // containment supervisor when callers spread `{ ...process.env, ...containmentEnv(scope) }`.
+  return { [TOKEN_ENV]: scope.token, NODE_OPTIONS: undefined };
 }
 
 function readProcStatFields(pid: number): string[] | undefined {

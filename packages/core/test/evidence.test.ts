@@ -941,6 +941,15 @@ describe("begin claim recovery", () => {
     if (resolution.status !== "active") throw new Error("expected active");
     expect(resolution.pointer.runId).toBe(run.runId);
   });
+
+  it("treats a pointer whose manifest.json is JSON null as stale instead of throwing", async () => {
+    const { run } = await beginEvidenceRun(project, "desk-null00");
+    await fs.promises.writeFile(path.join(run.dir, "manifest.json"), "null\n");
+    const resolution = await resolveActivePointer(project, "desk-null00");
+    expect(resolution.status).toBe("stale");
+    if (resolution.status !== "stale") throw new Error("expected stale");
+    expect(resolution.pointer?.runId).toBe(run.runId);
+  });
 });
 
 describe("finalized-run retention", () => {
