@@ -67,6 +67,8 @@ interface FakeEmulatorState {
   failRotateOnStep?: number;
   rotateCount?: number;
   freezeState?: boolean;
+  hideRotation?: boolean;
+  dropReplyOn?: Partial<Record<"fold" | "unfold" | "posture" | "resize-display" | "rotate", boolean>>;
 }
 
 function makeFakeSdk(initial: FakeEmulatorState): {
@@ -123,6 +125,10 @@ if (cmd[0] === "emu") {
     state.density = 420;
     state.deviceState = "CLOSED";
     save();
+    if (state.dropReplyOn && state.dropReplyOn.fold) {
+      process.stderr.write("error: device offline\\n");
+      process.exit(1);
+    }
     process.stdout.write("OK\\n");
     process.exit(0);
   }
@@ -214,6 +220,10 @@ if (cmd[0] === "shell") {
     process.exit(0);
   }
   if (joined === "dumpsys window displays") {
+    if (state.hideRotation) {
+      process.stdout.write("  Display: mDisplayId=0\\n");
+      process.exit(0);
+    }
     process.stdout.write("  Display: mDisplayId=0\\n    mCurrentRotation=ROTATION_" + state.rotation + "\\n");
     process.exit(0);
   }
@@ -351,6 +361,17 @@ describe("android device-controls unit builders and parsers (#355)", () => {
     expect(
       inferResizablePreset({ width: 1600, height: 2000, density: 360 }, customPresets),
     ).toBe("unfolded");
+    // Built-in unfolded geometry must not match when unfolded was overridden in config.ini.
+    expect(
+      inferResizablePreset({ width: 1768, height: 2208, density: 420 }, customPresets),
+    ).toBeNull();
+    // Duplicate configured geometries are ambiguous and must return null.
+    const dupPresets = parseResizableConfigs(
+      "hw.resizable.configs = phone-0-1080-2400-420, foldable-1-1080-2400-420\n",
+    );
+    expect(
+      inferResizablePreset({ width: 1080, height: 2400, density: 420 }, dupPresets),
+    ).toBeNull();
     expect(rotationStepsClockwise(90, 0)).toBe(3);
 
     // First fold baseline wins as a single hinge unit over later posture reads.
@@ -707,5 +728,114 @@ describe("android device-controls live fake-adb behavior (#355)", () => {
     expect(resetRes.state.deviceState).toBe("OPENED");
     expect(resetRes.state.rotation).toBe(0);
     expect(await getAndroidSessionDeviceDefaults(record.id, registryEnv)).toBeUndefined();
+  });
+
+  it("handles lost console replies, missing baselines, and teardown reset failures safely (#355 R2)", async () => {
+    // Missing rotation rejects combined { displayPreset, rotation } before resize runs.
+    const noRotFake = makeFakeSdk({
+      profile: "resizable",
+      width: 1080,
+      height: 2400,
+      density: 420,
+      rotation: 0,
+      deviceState: null,
+      formDraft: "draft",
+      history: [],
+      hideRotation: true,
+    });
+    await expect(
+      applyDeviceStateChange({
+        serial: "emulator-5554",
+        sdk: noRotFake.sdk,
+        change: { displayPreset: "tablet", rotation: 90 },
+        settleTimeoutMs: 50,
+      }),
+    ).rejects.toThrow(UnsupportedDeviceControlError);
+    expect(
+      noRotFake.readState().history.some((line) => line.includes("resize-display")),
+    ).toBe(false);
+
+    // Unknown hinge posture rejects fold before sending emu fold.
+    const noHingeFake = makeFakeSdk({
+      profile: "foldable",
+      width: 1080,
+      height: 2092,
+      density: 420,
+      rotation: 0,
+      deviceState: null,
+      formDraft: "draft",
+      history: [],
+    });
+    await expect(
+      applyDeviceStateChange({
+        serial: "emulator-5554",
+        sdk: noHingeFake.sdk,
+        change: { fold: "folded" },
+        settleTimeoutMs: 50,
+      }),
+    ).rejects.toThrow(UnsupportedDeviceControlError);
+    expect(
+      noHingeFake.readState().history.some((line) => line.includes("emu fold")),
+    ).toBe(false);
+
+    // Lost console reply (adb fails after guest mutated) still rolls back to OPENED.
+    const droppedFake = makeFakeSdk({
+      profile: "foldable",
+      width: 2208,
+      height: 1840,
+      density: 420,
+      rotation: 0,
+      deviceState: "OPENED",
+      formDraft: "draft",
+      history: [],
+      dropReplyOn: { fold: true },
+    });
+    await expect(
+      applyDeviceStateChange({
+        serial: "emulator-5554",
+        sdk: droppedFake.sdk,
+        change: { fold: "folded" },
+        settleTimeoutMs: 50,
+      }),
+    ).rejects.toThrow(/adb emu fold failed/);
+    expect(droppedFake.readState().deviceState).toBe("OPENED");
+
+    // Teardown reset failure on a writable live emulator aborts before emu kill and keeps defaults.
+    const stuckFake = makeFakeSdk({
+      profile: "foldable",
+      width: 1080,
+      height: 2092,
+      density: 420,
+      rotation: 0,
+      deviceState: "CLOSED",
+      formDraft: "draft",
+      history: [],
+      koOn: { posture: "reset rejected" },
+    });
+    const stateHome = makeTempDir("pickforge-devctrl-teardown-fail-");
+    const registryEnv = { PICKFORGE_HOME: stateHome };
+    const rec = await createSession(
+      {
+        type: "android",
+        projectDir: stateHome,
+        status: "running",
+        android: {
+          avdName: "pixel-fold",
+          serial: "emulator-5554",
+          consolePort: 5554,
+        },
+        meta: { [ANDROID_DEVICE_DEFAULTS_META_KEY]: { posture: "opened" } },
+      },
+      registryEnv,
+    );
+    await expect(
+      destroyAndroidSession(rec.id, registryEnv, { sdk: stuckFake.sdk }),
+    ).rejects.toThrow(/Failed to reset device state/);
+    expect(stuckFake.readState().history.some((h) => h.endsWith("emu kill"))).toBe(
+      false,
+    );
+    expect(await getAndroidSessionDeviceDefaults(rec.id, registryEnv)).toEqual({
+      posture: "opened",
+    });
   });
 });

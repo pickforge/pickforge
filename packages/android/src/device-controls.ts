@@ -418,19 +418,23 @@ const RESIZABLE_PRESET_GEOMETRIES: readonly ResizablePresetGeometry[] = [
   { preset: "desktop", shortSide: 1080, longSide: 1920, density: 320 },
 ];
 
-function matchPresetGeometry(
+function uniqueMatchingPreset(
   geometries: readonly ResizablePresetGeometry[],
   shortSide: number,
   longSide: number,
   density: number,
 ): DisplayPreset | null {
-  const matched = geometries.find(
-    (entry) =>
+  const matched = new Set<DisplayPreset>();
+  for (const entry of geometries) {
+    if (
       entry.shortSide === shortSide &&
       entry.longSide === longSide &&
-      entry.density === density,
-  );
-  return matched?.preset ?? null;
+      entry.density === density
+    ) {
+      matched.add(entry.preset);
+    }
+  }
+  return matched.size === 1 ? [...matched][0]! : null;
 }
 
 export function inferResizablePreset(
@@ -442,10 +446,14 @@ export function inferResizablePreset(
   }
   const shortSide = Math.min(state.width, state.height);
   const longSide = Math.max(state.width, state.height);
-  return (
-    matchPresetGeometry(configuredGeometries, shortSide, longSide, state.density) ??
-    matchPresetGeometry(RESIZABLE_PRESET_GEOMETRIES, shortSide, longSide, state.density)
-  );
+  const configuredPresets = new Set(configuredGeometries.map((entry) => entry.preset));
+  const effective: ResizablePresetGeometry[] = [
+    ...configuredGeometries,
+    ...RESIZABLE_PRESET_GEOMETRIES.filter(
+      (entry) => !configuredPresets.has(entry.preset),
+    ),
+  ];
+  return uniqueMatchingPreset(effective, shortSide, longSide, state.density);
 }
 
 export function rotationStepsClockwise(
@@ -505,8 +513,7 @@ function defaultFoldOrPosture(
   before: DeviceDisplayState,
 ): Pick<DeviceStateDefaults, "posture" | "fold"> {
   const posture = deviceStateToPosture(before.deviceState);
-  if (posture !== undefined) return { posture };
-  return { fold: "unfolded" };
+  return posture === undefined ? {} : { posture };
 }
 
 /**
@@ -746,7 +753,7 @@ async function applyTargetRotation(
   target: RotationDegrees,
   initial: RotationDegrees | null,
   timing: ApplyTiming,
-  onFirstRotate?: () => void,
+  hooks?: { onBeforeFirstRotate?: () => void; onFirstRotateRejected?: () => void },
 ): Promise<void> {
   if (initial === null) {
     throw new UnsupportedDeviceControlError(
@@ -757,12 +764,15 @@ async function applyTargetRotation(
   }
   if (initial === target) return;
   let observed: RotationDegrees | null = initial;
-  let notified = false;
   for (let step = 0; step < MAX_ROTATE_STEPS; step += 1) {
-    await runEmuControl(opts, "rotate", buildEmuRotateArgs(opts.serial));
-    if (!notified) {
-      notified = true;
-      onFirstRotate?.();
+    if (step === 0) hooks?.onBeforeFirstRotate?.();
+    try {
+      await runEmuControl(opts, "rotate", buildEmuRotateArgs(opts.serial));
+    } catch (error) {
+      if (step === 0 && error instanceof UnsupportedDeviceControlError) {
+        hooks?.onFirstRotateRejected?.();
+      }
+      throw error;
     }
     observed = await waitForRotationStep(
       opts,
@@ -846,15 +856,68 @@ function assertRestorableBeforeState(
     throw new UnsupportedDeviceControlError(
       "displayPreset",
       opts.serial,
-      "current display geometry does not match a known Resizable preset, so the original preset cannot be restored",
+      "current display geometry does not uniquely match a known Resizable preset, so the original preset cannot be restored",
     );
   }
-  if (change.rotate === true && before.rotation === null) {
+  if (
+    (change.fold !== undefined || change.posture !== undefined) &&
+    deviceStateToPosture(before.deviceState) === undefined
+  ) {
     throw new UnsupportedDeviceControlError(
-      "rotate",
+      change.posture !== undefined ? "posture" : "fold",
+      opts.serial,
+      "current foldable posture could not be read from cmd device_state state, so the original posture cannot be restored",
+    );
+  }
+  if (
+    (change.rotate === true || change.rotation !== undefined) &&
+    before.rotation === null
+  ) {
+    throw new UnsupportedDeviceControlError(
+      change.rotation !== undefined ? "rotation" : "rotate",
       opts.serial,
       "current display rotation could not be read from dumpsys window displays",
     );
+  }
+}
+
+async function applyDisplayPresetStep(
+  opts: DeviceControlTargetOptions,
+  before: DeviceDisplayState,
+  change: DeviceStateChange,
+  applied: DeviceStateDefaults,
+): Promise<void> {
+  if (change.displayPreset === undefined) return;
+  applied.displayPreset = before.displayPreset!;
+  try {
+    await runEmuControl(
+      opts,
+      "displayPreset",
+      buildEmuResizeDisplayArgs(opts.serial, change.displayPreset),
+    );
+  } catch (error) {
+    if (error instanceof UnsupportedDeviceControlError) {
+      delete applied.displayPreset;
+    }
+    throw error;
+  }
+}
+
+async function applyHingeStep(
+  opts: DeviceControlTargetOptions,
+  before: DeviceDisplayState,
+  change: DeviceStateChange,
+  applied: DeviceStateDefaults,
+): Promise<void> {
+  if (change.fold === undefined && change.posture === undefined) return;
+  applied.posture = deviceStateToPosture(before.deviceState)!;
+  try {
+    await applyFoldOrPosture(opts, change);
+  } catch (error) {
+    if (error instanceof UnsupportedDeviceControlError) {
+      delete applied.posture;
+    }
+    throw error;
   }
 }
 
@@ -869,18 +932,24 @@ async function applyRotationStep(
     const current = hasDeviceStateDefaults(applied)
       ? await getDeviceDisplayState(opts)
       : before;
-    await applyTargetRotation(
-      opts,
-      change.rotation,
-      current.rotation,
-      timing,
-      () => {
+    await applyTargetRotation(opts, change.rotation, current.rotation, timing, {
+      onBeforeFirstRotate: () => {
         if (before.rotation !== null) applied.rotation = before.rotation;
       },
-    );
+      onFirstRotateRejected: () => {
+        delete applied.rotation;
+      },
+    });
   } else if (change.rotate === true) {
-    await runEmuControl(opts, "rotate", buildEmuRotateArgs(opts.serial));
     if (before.rotation !== null) applied.rotation = before.rotation;
+    try {
+      await runEmuControl(opts, "rotate", buildEmuRotateArgs(opts.serial));
+    } catch (error) {
+      if (error instanceof UnsupportedDeviceControlError) {
+        delete applied.rotation;
+      }
+      throw error;
+    }
   }
 }
 
@@ -930,18 +999,8 @@ export async function applyDeviceStateChange(
 
   const applied: DeviceStateDefaults = {};
   try {
-    if (change.displayPreset !== undefined) {
-      await runEmuControl(
-        opts,
-        "displayPreset",
-        buildEmuResizeDisplayArgs(opts.serial, change.displayPreset),
-      );
-      applied.displayPreset = before.displayPreset!;
-    }
-    if (change.fold !== undefined || change.posture !== undefined) {
-      await applyFoldOrPosture(opts, change);
-      Object.assign(applied, defaultFoldOrPosture(before));
-    }
+    await applyDisplayPresetStep(opts, before, change, applied);
+    await applyHingeStep(opts, before, change, applied);
     await applyRotationStep(opts, before, change, applied, timing);
     const after = await waitForDisplaySettle(
       opts,

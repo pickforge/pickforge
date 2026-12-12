@@ -632,23 +632,64 @@ export async function resetAndroidSessionDeviceState(
   );
 }
 
+function pendingResetTarget(record: SessionRecord):
+  | { serial: string; avdName?: string; readOnly: boolean; defaults: DeviceStateDefaults }
+  | undefined {
+  if (androidSessionBackend(record) !== "avd") return undefined;
+  const android = record.android;
+  const serial = android?.serial;
+  if (serial === undefined || !isEmulatorSerial(serial)) return undefined;
+  const raw = record.meta?.[ANDROID_DEVICE_DEFAULTS_META_KEY];
+  if (!isDeviceStateDefaults(raw) || !hasDeviceStateDefaults(raw)) return undefined;
+  // A dead emulator cannot save a quickboot snapshot, so skip reset.
+  if (android?.emulatorPid !== undefined && !isPidAlive(android.emulatorPid)) {
+    return undefined;
+  }
+  return {
+    serial,
+    avdName: android?.avdName,
+    readOnly: android?.readOnly === true,
+    defaults: raw,
+  };
+}
+
 async function resetBeforeStop(
   record: SessionRecord,
+  registryEnv: EnvLike,
   opts: AndroidSessionOpOptions,
 ): Promise<void> {
-  if (androidSessionBackend(record) !== "avd") return;
-  const serial = record.android?.serial;
-  if (serial === undefined || !isEmulatorSerial(serial)) return;
-  const raw = record.meta?.[ANDROID_DEVICE_DEFAULTS_META_KEY];
-  if (!isDeviceStateDefaults(raw) || !hasDeviceStateDefaults(raw)) return;
-  await resetDeviceState({
-    serial,
-    avdName: record.android?.avdName,
-    sdk: opts.sdk,
-    env: opts.env,
-    timeoutMs: opts.timeoutMs,
-    defaults: raw,
-  }).catch(() => {});
+  const target = pendingResetTarget(record);
+  if (target === undefined) return;
+  try {
+    await resetDeviceState({
+      serial: target.serial,
+      avdName: target.avdName,
+      sdk: opts.sdk,
+      env: opts.env,
+      timeoutMs: opts.timeoutMs,
+      defaults: target.defaults,
+    });
+  } catch (error) {
+    // A read-only emulator never writes quickboot snapshots; do not block stop.
+    if (target.readOnly) return;
+    await updateSession(
+      record.id,
+      {
+        status: "error",
+        meta: {
+          ...record.meta,
+          [REAPER_CLEANUP_PENDING_META_KEY]: true,
+        },
+      },
+      registryEnv,
+    ).catch(() => {});
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Failed to reset device state of android session ${record.id} ` +
+        `before stop (preserving session to avoid saving mutated quickboot state): ${message}`,
+      { cause: error },
+    );
+  }
 }
 
 async function stopAndroidEmulator(
@@ -659,7 +700,7 @@ async function stopAndroidEmulator(
   const id = record.id;
   const android = record.android;
   if (hasRecordedDevice(record)) {
-    await resetBeforeStop(record, opts);
+    await resetBeforeStop(record, registryEnv, opts);
     let stopped: boolean;
     let failure: Error | undefined;
     try {
