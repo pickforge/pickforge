@@ -25,7 +25,7 @@ import {
   type HyprlandClient, type Rect,
 } from "./hyprland.js";
 import {
-  StackMembership, groupSupersedes, stackFanned, stackLayout, FOLD_COOLDOWN_MS, LEAVE_DEBOUNCE_MS, STACK_PEEK,
+  StackMembership, groupSupersedes, stackCards, stackLayout, FOLD_COOLDOWN_MS, LEAVE_DEBOUNCE_MS, STACK_PEEK,
   type StackMember, type StackUpdate,
 } from "./stack.js";
 
@@ -146,6 +146,7 @@ class NativeHost {
   private foldedAt = Number.NEGATIVE_INFINITY;
   private hovering = false;
   private hoverTimer?: NodeJS.Timeout;
+  private sentStackInfo?: { count: number; fanned: boolean; front: boolean };
   private readonly xvfb: { pid: number; startTicks: number };
   private sentTitle: string;
 
@@ -428,9 +429,18 @@ class NativeHost {
     this.hovering = false;
   }
 
+  private syncStackInfo(count: number, fanned: boolean, front: boolean): void {
+    const clamped = Math.min(256, Math.max(1, Math.trunc(count)));
+    const prev = this.sentStackInfo;
+    if (prev !== undefined && prev.count === clamped && prev.fanned === fanned && prev.front === front) return;
+    this.sentStackInfo = { count: clamped, fanned, front };
+    this.send({ cmd: "setStackInfo", count: clamped, fanned, front });
+  }
+
   private async markAway(): Promise<void> {
     this.clearHover();
     this.ownRect = undefined;
+    this.syncStackInfo(1, false, true);
     await this.stackWrite({ mode: "away", hover: false });
   }
 
@@ -572,10 +582,14 @@ class NativeHost {
     } else self = recorded;
     self = await this.syncRestackGroup(stack, self);
     const nextMembers = members.map((member) => (member.launchId === self.launchId ? self : member));
-    const fanned = stackFanned(nextMembers, self);
+    const cards = stackCards(nextMembers, self);
+    const fanned = cards.some((member) => member.hover);
     if (this.fanned && !fanned) this.foldedAt = Date.now();
     this.fanned = fanned;
-    if (this.mode !== "thumbnail" || self.mode !== "thumbnail") return;
+    const inStack = this.mode === "thumbnail" && self.mode === "thumbnail";
+    const front = inStack && cards[0]?.launchId === self.launchId;
+    this.syncStackInfo(inStack ? cards.length : 1, inStack && fanned, front);
+    if (!inStack) return;
     await this.moveThumbnailCard(nextMembers, self);
   }
 
@@ -606,19 +620,24 @@ class NativeHost {
     if (this.hoverTimer !== undefined) clearTimeout(this.hoverTimer);
     this.hoverTimer = undefined;
     if (!inside) {
+      if (!this.hovering) return;
       this.hoverTimer = setTimeout(() => this.setHover(false), LEAVE_DEBOUNCE_MS);
+      this.hoverTimer.unref();
       return;
     }
-    if (this.mode !== "thumbnail") return;
+    if (this.mode !== "thumbnail" || this.userHidden) return;
     // A fold moves cards under a still pointer; a hover right after it waits.
     const wait = this.foldedAt + FOLD_COOLDOWN_MS - Date.now();
-    if (wait > 0) this.hoverTimer = setTimeout(() => this.setHover(true), wait);
-    else this.setHover(true);
+    if (wait > 0) {
+      this.hoverTimer = setTimeout(() => this.setHover(true), wait);
+      this.hoverTimer.unref();
+    } else this.setHover(true);
   }
 
   private setHover(hover: boolean): void {
     this.hoverTimer = undefined;
-    if (this.hovering === hover || this.stopped || (hover && this.mode !== "thumbnail")) return;
+    if (this.hovering === hover || this.stopped) return;
+    if (hover && (this.mode !== "thumbnail" || this.userHidden)) return;
     this.hovering = hover;
     void this.stackWrite({ hover });
   }

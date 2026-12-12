@@ -576,3 +576,107 @@ fn attention_update_while_hidden_keeps_capture_paused_until_shown() {
     assert!(!app.control.is_paused());
     assert!(app.banner.is_some());
 }
+
+#[test]
+fn hover_animation_eases_and_settles_with_zero_idle_wakeups() {
+    let mut app = app_with(Some("desk-1a2b3c \u{b7} my-app"), Some("Checkout flow"));
+    app.size = PhysicalSize::new(384, 216);
+    app.relayout();
+    let t0 = Instant::now();
+    assert_eq!(app.hover_anim.value, 0.0);
+    assert_eq!(app.tick_hover(t0), None);
+
+    app.set_card_hover(true, t0);
+    let mid = t0 + Duration::from_millis(70);
+    let next = app.tick_hover(mid).expect("still animating at midpoint");
+    assert!(app.hover_anim.value > 0.5 && app.hover_anim.value < 1.0);
+    assert!(next > mid);
+
+    // Settled animation returns None so the event loop sleeps.
+    let done = t0 + HOVER_ANIM_DURATION;
+    assert_eq!(app.tick_hover(done), None);
+    assert_eq!(app.hover_anim.value, 1.0);
+
+    // Leaving reverses smoothly and settles back to 0.0.
+    app.set_card_hover(false, done);
+    assert!(app.tick_hover(done + Duration::from_millis(40)).is_some());
+    assert!(app.hover_anim.value > 0.0 && app.hover_anim.value < 1.0);
+    assert_eq!(app.tick_hover(done + HOVER_ANIM_DURATION), None);
+    assert_eq!(app.hover_anim.value, 0.0);
+}
+
+#[test]
+fn stack_info_and_frame_activity_drive_strip_badge_and_status() {
+    let mut app = app_with(Some("desk-1a2b3c \u{b7} my-app"), Some("Checkout flow"));
+    app.size = PhysicalSize::new(384, 216);
+    app.relayout();
+    assert_eq!(app.strip.as_ref().unwrap().status, StripStatus::Idle);
+    assert!(app.strip.as_ref().unwrap().badge.is_none());
+
+    // Front card of a 3-card collapsed stack shows +2.
+    app.on_command(Command::SetStackInfo {
+        count: 3,
+        fanned: false,
+        front: true,
+    });
+    assert_eq!(
+        app.strip
+            .as_ref()
+            .unwrap()
+            .badge
+            .as_ref()
+            .map(|b| b.text.as_str()),
+        Some("+2")
+    );
+
+    // Fanned stack or back card hides the collapsed count pill.
+    app.on_command(Command::SetStackInfo {
+        count: 3,
+        fanned: true,
+        front: true,
+    });
+    assert!(app.strip.as_ref().unwrap().badge.is_none());
+    app.on_command(Command::SetStackInfo {
+        count: 3,
+        fanned: false,
+        front: false,
+    });
+    assert!(app.strip.as_ref().unwrap().badge.is_none());
+
+    // Live frame switches status to Active and returns to Idle after ACTIVITY_WINDOW.
+    let t0 = Instant::now();
+    app.note_frame_activity(t0);
+    assert_eq!(app.strip.as_ref().unwrap().status, StripStatus::Active);
+    let expires = app.tick_activity(t0 + Duration::from_millis(500)).unwrap();
+    assert_eq!(expires, t0 + ACTIVITY_WINDOW);
+    assert_eq!(app.tick_activity(expires), None);
+    assert_eq!(app.strip.as_ref().unwrap().status, StripStatus::Idle);
+
+    // Attention while hidden preserves the hollow hidden status ring on the restore strip.
+    app.on_command(Command::SetHidden { hidden: true });
+    app.on_command(Command::Attention {
+        message: "Sign in while hidden".into(),
+    });
+    assert_eq!(app.strip.as_ref().unwrap().status, StripStatus::Hidden);
+    app.on_command(Command::SetHidden { hidden: false });
+    assert_eq!(app.strip.as_ref().unwrap().status, StripStatus::Attention);
+
+    // Session-ended takes priority cleanly.
+    app.on_command(Command::SessionEnded);
+    assert_eq!(app.strip.as_ref().unwrap().status, StripStatus::Ended);
+
+    // Unlabeled thumbnails still show the title strip and status dot even when standalone or fanned.
+    let mut bare = app_with(None, None);
+    bare.size = PhysicalSize::new(384, 216);
+    bare.relayout();
+    assert_eq!(bare.strip.as_ref().unwrap().status, StripStatus::Idle);
+    bare.note_frame_activity(t0);
+    assert_eq!(bare.strip.as_ref().unwrap().status, StripStatus::Active);
+    bare.on_command(Command::SetStackInfo {
+        count: 3,
+        fanned: true,
+        front: true,
+    });
+    assert!(bare.strip.is_some());
+    assert!(bare.strip.as_ref().unwrap().badge.is_none());
+}

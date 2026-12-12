@@ -11,7 +11,7 @@ pub const MAX_LINE: usize = 64 * 1024;
 /// Host/viewer protocol version checked by `detectNativeViewer` alongside `--version`.
 /// Bump whenever CLI flags, events, or commands change so a source CLI build never
 /// accepts an older release binary that reports the same package version (#491).
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -171,6 +171,12 @@ pub enum Command {
     SetHidden {
         hidden: bool,
     },
+    /// Collapsed PiP stack membership on this monitor (#535).
+    SetStackInfo {
+        count: u32,
+        fanned: bool,
+        front: bool,
+    },
     /// An agent click completed at this session pixel.
     Pulse {
         x: u32,
@@ -263,6 +269,22 @@ pub fn parse_command(line: &[u8]) -> Result<Command, ParseError> {
                 .get("hidden")
                 .and_then(Value::as_bool)
                 .ok_or(ParseError::BadField("hidden"))?,
+        },
+        "setStackInfo" => Command::SetStackInfo {
+            count: object
+                .get("count")
+                .and_then(Value::as_u64)
+                .filter(|&n| (1..=256).contains(&n))
+                .map(|n| n as u32)
+                .ok_or(ParseError::BadField("count"))?,
+            fanned: object
+                .get("fanned")
+                .and_then(Value::as_bool)
+                .ok_or(ParseError::BadField("fanned"))?,
+            front: object
+                .get("front")
+                .and_then(Value::as_bool)
+                .ok_or(ParseError::BadField("front"))?,
         },
         "control" => control(object)?,
         "pulse" => Command::Pulse {
@@ -867,6 +889,69 @@ mod tests {
             encode_event(&Event::Hidden { hidden: false }),
             "{\"event\":\"hidden\",\"hidden\":false}\n"
         );
+    }
+
+    #[test]
+    fn parses_set_stack_info() {
+        assert_eq!(
+            parse_command(
+                br#"{"cmd":"setStackInfo","count":3,"fanned":false,"front":true,"extra":1}"#
+            ),
+            Ok(Command::SetStackInfo {
+                count: 3,
+                fanned: false,
+                front: true
+            })
+        );
+        assert_eq!(
+            parse_command(br#"{"cmd":"setStackInfo","count":1,"fanned":true,"front":false}"#),
+            Ok(Command::SetStackInfo {
+                count: 1,
+                fanned: true,
+                front: false
+            })
+        );
+        for (line, field) in [
+            (
+                r#"{"cmd":"setStackInfo","fanned":false,"front":true}"#,
+                "count",
+            ),
+            (
+                r#"{"cmd":"setStackInfo","count":0,"fanned":false,"front":true}"#,
+                "count",
+            ),
+            (
+                r#"{"cmd":"setStackInfo","count":-1,"fanned":false,"front":true}"#,
+                "count",
+            ),
+            (
+                r#"{"cmd":"setStackInfo","count":257,"fanned":false,"front":true}"#,
+                "count",
+            ),
+            (
+                r#"{"cmd":"setStackInfo","count":"2","fanned":false,"front":true}"#,
+                "count",
+            ),
+            (r#"{"cmd":"setStackInfo","count":2,"front":true}"#, "fanned"),
+            (
+                r#"{"cmd":"setStackInfo","count":2,"fanned":"no","front":true}"#,
+                "fanned",
+            ),
+            (
+                r#"{"cmd":"setStackInfo","count":2,"fanned":false}"#,
+                "front",
+            ),
+            (
+                r#"{"cmd":"setStackInfo","count":2,"fanned":false,"front":1}"#,
+                "front",
+            ),
+        ] {
+            assert_eq!(
+                parse_command(line.as_bytes()),
+                Err(ParseError::BadField(field)),
+                "{line}"
+            );
+        }
     }
 
     fn lines(input: &[u8], capacity: usize) -> Vec<Line> {

@@ -16,7 +16,7 @@ export const nativeViewerVersion = (() => {
  * same package version (#491). Must match `PROTOCOL_VERSION` in
  * `crates/pickforge-viewer/src/protocol.rs`.
  */
-export const nativeViewerProtocolVersion = 3;
+export const nativeViewerProtocolVersion = 4;
 
 const VIEWER_BINARIES = ["brontes-viewer", "pickforge-viewer"] as const;
 
