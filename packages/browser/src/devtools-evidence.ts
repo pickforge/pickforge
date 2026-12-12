@@ -502,6 +502,46 @@ function redactRawJsonContainers(
 
 const ESCAPED_QUOTE_RE = /\\["u]/i;
 
+const SIMPLE_JSON_ESCAPES: Readonly<Record<string, string>> = {
+  '"': '"',
+  "\\": "\\",
+  "/": "/",
+  b: "\b",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  t: "\t",
+};
+
+function decodeEscapeAt(inner: string, i: number): { ch: string; step: number } {
+  const next = inner[i + 1];
+  if (next === undefined) return { ch: "", step: 1 };
+  if (next === "u") {
+    const hex = inner.slice(i + 2, i + 6);
+    if (/^[0-9a-f]{4}$/i.test(hex)) {
+      return { ch: String.fromCharCode(Number.parseInt(hex, 16)), step: 6 };
+    }
+    return { ch: "", step: 2 };
+  }
+  const simple = SIMPLE_JSON_ESCAPES[next];
+  return simple !== undefined ? { ch: simple, step: 2 } : { ch: next, step: 2 };
+}
+
+function unescapeJsonStringBestEffort(inner: string): string {
+  let out = "";
+  for (let i = 0; i < inner.length; ) {
+    if (inner[i] !== "\\") {
+      out += inner[i]!;
+      i += 1;
+      continue;
+    }
+    const decoded = decodeEscapeAt(inner, i);
+    out += decoded.ch;
+    i += decoded.step;
+  }
+  return out;
+}
+
 function tryRedactQuotedCandidate(
   value: string,
   start: number,
@@ -510,8 +550,11 @@ function tryRedactQuotedCandidate(
 ): string | undefined {
   const slice = value.slice(start, end + 1);
   if (!ESCAPED_QUOTE_RE.test(slice)) return undefined;
-  const replaced = tryRedactJsonSlice(slice, depth);
-  return replaced === undefined || replaced === slice ? undefined : replaced;
+  const strict = tryRedactJsonSlice(slice, depth);
+  if (strict !== undefined) return strict === slice ? undefined : strict;
+  const decoded = unescapeJsonStringBestEffort(slice.slice(1, -1));
+  const redacted = redactStructuredString(decoded, depth + 1);
+  return redacted === decoded ? undefined : JSON.stringify(redacted);
 }
 
 const INCOMPLETE_UNICODE_TAIL_RE = /\\u[0-9a-f]{0,3}$/i;
@@ -559,8 +602,8 @@ function tryRedactTruncatedQuotedString(
   const raw = value.slice(start, limit);
   if (!ESCAPED_QUOTE_RE.test(raw)) return undefined;
   const repaired = trimIncompleteJsonEscape(raw);
-  const decoded = decodeJsonKey(`${repaired}"`);
-  if (decoded === undefined) return undefined;
+  const decoded =
+    decodeJsonKey(`${repaired}"`) ?? unescapeJsonStringBestEffort(repaired.slice(1));
   const redacted = redactStructuredString(decoded, depth + 1);
   if (redacted === decoded) return undefined;
   return { replaced: JSON.stringify(redacted).slice(0, -1), limit };
